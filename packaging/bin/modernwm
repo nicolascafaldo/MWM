@@ -1,0 +1,728 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 022
+
+# ModernWM Wayland Compositor Launcher (modernwm-main v0.1.0)
+# Validated on Fedora 44 - 45 (Linux kernel >= 7.1.0, wlroots 0.20)
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ -x "$SCRIPT_DIR/../../build/modernwm-compositor" ]; then
+  DEFAULT_COMPOSITOR="$SCRIPT_DIR/../../build/modernwm-compositor"
+elif command -v modernwm-compositor >/dev/null 2>&1; then
+  DEFAULT_COMPOSITOR="$(command -v modernwm-compositor)"
+else
+  DEFAULT_COMPOSITOR="/usr/bin/modernwm-compositor"
+fi
+
+COMPOSITOR_BIN="${MODERNWM_COMPOSITOR:-$DEFAULT_COMPOSITOR}"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/modernwm"
+
+MODE="compositor"
+STARTUP_CMD=""
+RENDERER_OVERRIDE=""
+BACKEND_OVERRIDE=""
+DRM_DEVICES_OVERRIDE=""
+DRM_NO_MODIFIERS=0
+DRM_NO_ATOMIC=0
+ALLOW_SOFTWARE=0
+ALLOW_NO_DEVICES=0
+DIRECT_TTY=""
+XWAYLAND_BIN=""
+IPC_CMD=""
+CFG_CLI_FLAG=""
+WP_ARGS=()
+EXTRA_ARGS=()
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --config|--tui)
+      MODE="config"
+      shift
+      ;;
+    --cli)
+      CFG_CLI_FLAG="--cli"
+      shift
+      ;;
+    --wallpaper)
+      MODE="wallpaper"
+      WP_ARGS=(--set-wallpaper "${2:?Missing image path or 'none' for --wallpaper}")
+      shift 2
+      if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+        WP_ARGS+=("$1")
+        shift
+      fi
+      ;;
+    --wallpaper-mode)
+      MODE="wallpaper"
+      WP_ARGS=(--wallpaper-mode "${2:?Missing mode for --wallpaper-mode}")
+      shift 2
+      ;;
+    --wallpaper-color)
+      MODE="wallpaper"
+      WP_ARGS=(--wallpaper-color "${2:?Missing hex color or 'none' for --wallpaper-color}")
+      shift 2
+      ;;
+    --session)
+      MODE="session"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --launcher)
+      MODE="launcher"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --bar)
+      MODE="bar"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --menu)
+      MODE="menu"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --lock)
+      MODE="lock"
+      shift
+      ;;
+    --notify)
+      MODE="notify"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --screenshot)
+      MODE="screenshot"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --clip)
+      MODE="clip"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --sandbox)
+      MODE="sandbox"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --waykey)
+      MODE="waykey"
+      shift
+      EXTRA_ARGS=("$@")
+      break
+      ;;
+    --outputs)
+      MODE="ipc"
+      IPC_CMD="get_outputs"
+      shift
+      ;;
+    --output-set)
+      MODE="ipc"
+      shift
+      IPC_CMD="output_set $*"
+      break
+      ;;
+    --backlight)
+      MODE="ipc"
+      shift
+      IPC_CMD="backlight $*"
+      break
+      ;;
+    --media)
+      MODE="ipc"
+      shift
+      IPC_CMD="media $*"
+      break
+      ;;
+    --ipc)
+      MODE="ipc"
+      IPC_CMD="${2:-get_version}"
+      if [ $# -ge 2 ]; then shift 2; else shift; fi
+      ;;
+    --renderer)
+      RENDERER_OVERRIDE="${2:?Missing value for --renderer}"
+      shift 2
+      ;;
+    -b|--backend|--backends)
+      BACKEND_OVERRIDE="${2:?Missing value for $1}"
+      shift 2
+      ;;
+    --drm-devices)
+      DRM_DEVICES_OVERRIDE="${2:?Missing value for --drm-devices}"
+      shift 2
+      ;;
+    --no-modifiers)
+      DRM_NO_MODIFIERS=1
+      shift
+      ;;
+    --no-atomic)
+      DRM_NO_ATOMIC=1
+      shift
+      ;;
+    --allow-software)
+      ALLOW_SOFTWARE=1
+      shift
+      ;;
+    --no-devices)
+      ALLOW_NO_DEVICES=1
+      shift
+      ;;
+    --tty)
+      DIRECT_TTY="${2:?Missing value for --tty}"
+      shift 2
+      ;;
+    --xwayland)
+      XWAYLAND_BIN="${2:?Missing value for --xwayland}"
+      shift 2
+      ;;
+    -s|--startup)
+      STARTUP_CMD="${2:?Missing value for $1}"
+      shift 2
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: modernwm [OPTIONS]
+
+Default mode launches the native Wayland compositor (modernwm-compositor).
+Nested automatically inside GNOME/KDE/Sway, or DRM/KMS directly on a TTY.
+
+Options:
+  -s, --startup CMD        Launch Wayland client command on compositor startup
+  -b, --backend BACKEND    Override WLR_BACKENDS (drm,libinput, wayland, x11, headless)
+      --renderer BACKEND   Select wlroots renderer (auto, gles2, vulkan, pixman)
+      --drm-devices LIST   Pin GPU order (WLR_DRM_DEVICES, e.g. /dev/dri/card1:/dev/dri/card0)
+      --no-modifiers       Disable DRM framebuffer modifiers (WLR_DRM_NO_MODIFIERS=1)
+      --no-atomic          Force legacy KMS instead of atomic modeset (WLR_DRM_NO_ATOMIC=1)
+      --allow-software     Allow pixman CPU fallback on nomodeset/VMs (WLR_RENDERER_ALLOW_SOFTWARE=1)
+      --no-devices         Allow startup with zero libinput devices (WLR_LIBINPUT_NO_DEVICES=1)
+      --tty PATH           Override TTY device node for DRM/seatd (WLR_DIRECT_TTY=/dev/ttyX)
+      --xwayland PATH      Override Xwayland binary path (WLR_XWAYLAND=/path/to/Xwayland)
+      --ipc CMD            Query running ModernWM JSON IPC socket (e.g. get_config, get_workspaces, get_wallpaper, set_wallpaper, reload)
+      --wallpaper PATH [MODE]  Set built-in wallpaper (MODE: fill|fit|stretch|center|tile|solid)
+      --wallpaper-mode MODE    Change built-in wallpaper scaling mode
+      --wallpaper-color HEX    Set wallpaper solid/letterbox hex color (or 'none')
+      --config             Open ModernWM Configuration (mwm-config-cli)
+      --cli                Force terminal TUI mode when launching --config
+      --session [ARGS]     Run display-manager session entry (SDDM/GDM/greetd) with persistent logging
+      --launcher [ARGS]    Open App Launcher via unified mbar (graphical overlay or --cli/--list/--run)
+      --bar [ARGS]         Launch unified Wayland shell: status bar + menu + launcher (mbar)
+      --menu [ARGS]        Toggle Wayland system menu via unified mbar (mbar --menu)
+      --lock               Lock the current Wayland session (mlock)
+      --notify [ARGS]      Run native Wayland notification daemon or --send CLI (mnotify)
+      --screenshot [ARGS]  Capture full-screen or region screenshot (mshot)
+      --clip [ARGS]        Native Wayland clipboard & history manager (mclip)
+      --sandbox [ARGS]     Run zero-dependency namespace+Landlock workspace sandbox (msandbox)
+      --waykey [ARGS]      Manage unified Polkit & Secret Service keyring (waykey)
+      --outputs            List connected displays and modes via compositor IPC
+      --output-set ARGS    Configure display mode/scale/transform (e.g. DP-1 2560x1440@144 1.0)
+      --backlight [ARGS]   Query or adjust display backlight (e.g. get, +5%, -5%, 70%)
+      --media [ACTION]     Control MPRIS media playback (play-pause, next, prev, stop)
+  -h, --help               Show this help message
+
+Keybinds inside ModernWM compositor:
+  Alt+Return             Spawn terminal (foot / alacritty / ptyxis / kitty)
+  Alt+W                  Launch default Wayland browser
+  Alt+E                  Launch file manager
+  Alt+D                  Toggle Graphical Application Launcher (mbar --toggle-launcher)
+  Alt+M                  Toggle System Menu (mbar --toggle-menu)
+  Alt+T                  Launch ModernWM Configuration (mwm-config-cli)
+  Alt+K / Alt+Shift+K    Close active window cleanly / SIGKILL active window
+  Alt+G                  Cycle Autotiler layout (Dwindle / Fibonacci / Master / Centered-Master / Columns / Monocle / Float)
+  Alt+V                  Toggle active window floating vs autotiled
+  Alt+Shift+S            Cycle current workspace sandbox mode (off / ephemeral / persistent)
+  Alt+F                  Toggle active window fullscreen / monocle
+  Alt+Left / Alt+Right   Cycle focused window in current workspace
+  Alt+1..9               Switch directly between Workspaces 1..9
+  Alt+Shift+1..9         Move focused window to Workspace 1..9
+  Alt+R                  Reload modernwm.config & built-in wallpaper
+  Alt+Shift+Esc          Exit ModernWM compositor cleanly
+EOF
+      exit 0
+      ;;
+    *)
+      printf '[modernwm:error] Unknown option: %s (see --help)\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+check_kernel() {
+  local raw ver_major ver_minor
+  raw="$(uname -r)"
+  ver_major="$(printf '%s' "$raw" | cut -d. -f1)"
+  ver_minor="$(printf '%s' "$raw" | cut -d. -f2 | sed 's/[^0-9].*//')"
+  if [ "${ver_major:-0}" -lt 7 ] || { [ "${ver_major:-0}" -eq 7 ] && [ "${ver_minor:-0}" -lt 1 ]; }; then
+    printf '[modernwm:warn] Kernel %s detected (ModernWM targets >= 7.1.0, tested on Fedora 45 kernel 7.3.4)\n' "$raw" >&2
+  else
+    printf '[modernwm] Kernel %s verified (>= 7.1.0)\n' "$raw"
+  fi
+}
+
+bootstrap_config_if_missing() {
+  mkdir -p "$CONFIG_DIR/plugins"
+  local default_wp=""
+  if [ -f "/usr/share/modernwm/wallpapers/alpine-dusk.png" ]; then
+    default_wp="/usr/share/modernwm/wallpapers/alpine-dusk.png"
+  elif [ -f "$SCRIPT_DIR/../../assets/wallpapers/alpine-dusk.png" ]; then
+    default_wp="$(cd "$SCRIPT_DIR/../../assets/wallpapers" && pwd)/alpine-dusk.png"
+  fi
+  if [ ! -f "$CONFIG_DIR/modernwm.config" ]; then
+    cat > "$CONFIG_DIR/modernwm.config" <<EOF
+# ~/.config/modernwm/modernwm.config
+[wallpaper]
+path = "$default_wp"
+mode = "fill"
+color = ""
+
+[workspaces]
+count = 5
+
+[renderer]
+backend = "auto"
+
+[decoration]
+rounding = 10
+blur = true
+blur_size = 10
+blur_passes = 2
+border_size = 2
+border_angle = 45
+border_style = "chromatic-ring"
+border_color_a = ""
+border_color_b = ""
+active_opacity = 0.96
+dim_inactive = true
+shadow = true
+rule = "match=/^(foot|alacritty|kitty|wezterm|ghostty|ptyxis|konsole|gnome-terminal|xterm)\$/i; blur=on; glassmorph=on; opacity=0.80; rounding=10; border=inherit; shadow=on"
+
+[tiling]
+enabled = true
+layout = "dwindle"
+gaps_in = 8
+gaps_out = 14
+master_ratio = 0.56
+spiral_ratio = 0.618
+
+[palette]
+preset = "astral-cyan"
+
+[status_bar]
+enabled = true
+floating = true
+position = "top"
+show_workspaces = true
+show_clock = true
+show_layout = false
+show_cfg = false
+show_cpu_mem = false
+show_gpu = false
+show_battery = false
+show_network = false
+show_bluetooth = false
+show_volume = false
+
+[menu]
+command = "mbar --toggle-menu"
+launcher_command = "mbar --toggle-launcher"
+
+[idle]
+lock_timeout = 600
+
+[session]
+polkit_agent = "auto"
+secret_service = "auto"
+keyring_lock_with_mlock = true
+
+[sandbox]
+net = false
+gpu = true
+audio = false
+clipboard = "isolated"
+
+[keybinds]
+terminal = "Alt+Return"
+browser = "Alt+W"
+file_manager = "Alt+E"
+launcher = "Alt+D"
+system_menu = "Alt+M"
+config_tui = "Alt+T"
+kill_active = "Alt+K"
+cycle_layout = "Alt+G"
+toggle_floating = "Alt+V"
+toggle_sandbox = "Alt+Shift+S"
+fullscreen = "Alt+F"
+reload_config = "Alt+R"
+exit_compositor = "Alt+Shift+Escape"
+EOF
+  fi
+}
+
+if [ "$MODE" = "ipc" ]; then
+  # A newline would smuggle a second IPC command.
+  case "$IPC_CMD" in
+    *$'\n'*|*$'\r'*)
+      printf '[modernwm:error] IPC command must not contain newlines.\n' >&2
+      exit 2
+      ;;
+  esac
+  SOCK="${MODERNWM_IPC_SOCK:-}"
+  if [ -z "$SOCK" ] || [ ! -S "$SOCK" ] || [ ! -O "$SOCK" ]; then
+    RT_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+    SOCK=""
+    for cand in $(ls -t "$RT_DIR"/modernwm-ipc-*.sock 2>/dev/null || true); do
+      if [ -S "$cand" ] && [ -O "$cand" ]; then SOCK="$cand"; break; fi
+    done
+  fi
+  if [ -z "$SOCK" ] || [ ! -S "$SOCK" ] || [ ! -O "$SOCK" ]; then
+    printf '[modernwm:error] No running ModernWM IPC socket found.\n' >&2
+    exit 1
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    exec python3 - "$SOCK" "$IPC_CMD" <<'PY'
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.settimeout(2.0)
+s.connect(sys.argv[1])
+s.sendall((sys.argv[2] + "\n").encode("utf-8"))
+chunks = []
+while True:
+    data = s.recv(4096)
+    if not data:
+        break
+    chunks.append(data)
+s.close()
+sys.stdout.write(b"".join(chunks).decode("utf-8", errors="replace"))
+PY
+  elif command -v socat >/dev/null 2>&1; then
+    # socat treats : , ! in an address as option separators; refuse such paths.
+    case "$SOCK" in
+      *[:,!]*) printf '[modernwm:error] Unsafe socket path for socat: %s\n' "$SOCK" >&2; exit 1 ;;
+    esac
+    printf '%s\n' "$IPC_CMD" | socat -T 2 - "UNIX-CONNECT:$SOCK"
+    exit 0
+  else
+    printf '[modernwm:error] python3 or socat is required for --ipc queries.\n' >&2
+    exit 1
+  fi
+fi
+
+ensure_modernwm_fonts() {
+  local font_src="" conf_src=""
+  if [ -d "$SCRIPT_DIR/../../assets/fonts" ]; then
+    font_src="$(cd "$SCRIPT_DIR/../../assets/fonts" && pwd)"
+  elif [ -d "/usr/share/fonts/modernwm" ]; then
+    font_src="/usr/share/fonts/modernwm"
+  fi
+  if [ -f "$SCRIPT_DIR/../wayland/99-modernwm-fonts.conf" ]; then
+    conf_src="$(cd "$SCRIPT_DIR/../wayland" && pwd)/99-modernwm-fonts.conf"
+  elif [ -f "/usr/share/fontconfig/conf.avail/99-modernwm-fonts.conf" ]; then
+    conf_src="/usr/share/fontconfig/conf.avail/99-modernwm-fonts.conf"
+  fi
+
+  local need_cache=0
+  if [ -n "$font_src" ] && [ ! -f "/usr/share/fonts/modernwm/NotoColorEmoji.ttf" ]; then
+    local user_font_dir="${XDG_DATA_HOME:-$HOME/.local/share}/fonts/modernwm"
+    if [ ! -e "$user_font_dir/NotoColorEmoji.ttf" ]; then
+      mkdir -p "$user_font_dir"
+      cp -R "$font_src"/. "$user_font_dir"/ 2>/dev/null || true
+      need_cache=1
+    fi
+  fi
+  if [ -n "$conf_src" ] && [ ! -e "/etc/fonts/conf.d/99-modernwm-fonts.conf" ]; then
+    local user_fc_dir="${XDG_CONFIG_HOME:-$HOME/.config}/fontconfig/conf.d"
+    if [ ! -e "$user_fc_dir/99-modernwm-fonts.conf" ]; then
+      mkdir -p "$user_fc_dir"
+      cp -f "$conf_src" "$user_fc_dir/99-modernwm-fonts.conf" 2>/dev/null || true
+      need_cache=1
+    fi
+  fi
+  if [ "$need_cache" -eq 1 ] && command -v fc-cache >/dev/null 2>&1; then
+    fc-cache -f >/dev/null 2>&1 || true
+  fi
+}
+
+run_helper_bin() {
+  local name="$1"
+  shift || true
+  if [ -x "$SCRIPT_DIR/../../build/$name" ]; then
+    exec "$SCRIPT_DIR/../../build/$name" "$@"
+  elif [ -x "$SCRIPT_DIR/$name" ]; then
+    exec "$SCRIPT_DIR/$name" "$@"
+  elif command -v "$name" >/dev/null 2>&1; then
+    exec "$name" "$@"
+  else
+    printf '[modernwm:error] Native %s binary not found. Run: make native\n' "$name" >&2
+    exit 1
+  fi
+}
+
+if [ "$MODE" = "session" ]; then
+  if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+    cd "$HOME" 2>/dev/null || true
+  fi
+
+  LOG_FILE=""
+  if [ ! -t 1 ] && [ ! -t 2 ]; then
+    STATE_DIR=""
+    if [ -n "${XDG_STATE_HOME:-}" ]; then
+      STATE_DIR="$XDG_STATE_HOME/modernwm"
+    elif [ -n "${HOME:-}" ]; then
+      STATE_DIR="$HOME/.local/state/modernwm"
+    fi
+    if [ -n "$STATE_DIR" ] && mkdir -p "$STATE_DIR" 2>/dev/null; then
+      LOG_FILE="$STATE_DIR/session.log"
+      if [ -L "$LOG_FILE" ]; then
+        rm -f "$LOG_FILE" 2>/dev/null || LOG_FILE=""
+      fi
+      if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ ! -L "${LOG_FILE%.log}.prev.log" ]; then
+        mv -f "$LOG_FILE" "${LOG_FILE%.log}.prev.log" 2>/dev/null || true
+      fi
+    else
+      LOG_FILE="$(mktemp "/tmp/modernwm-session-$(id -u).XXXXXX.log" 2>/dev/null || true)"
+      [ -n "$LOG_FILE" ] && chmod 0600 "$LOG_FILE" 2>/dev/null || true
+    fi
+    if [ -n "$LOG_FILE" ]; then
+      exec >"$LOG_FILE" 2>&1 || true
+    fi
+    echo "[modernwm-session] starting at $(date -Is 2>/dev/null || date) pid=$$ uid=$(id -u) tty=$(tty 2>/dev/null || echo none)"
+  fi
+
+  export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  if command -v xdg-user-dirs-update >/dev/null 2>&1; then
+    xdg-user-dirs-update >/dev/null 2>&1 || true
+  fi
+
+  case "${WLR_BACKENDS:-}" in
+    wayland|x11) ;;
+    *) unset WAYLAND_DISPLAY DISPLAY XAUTHORITY ;;
+  esac
+fi
+
+check_kernel
+bootstrap_config_if_missing
+ensure_modernwm_fonts
+
+if [ "$MODE" = "config" ]; then
+  if [ -n "$CFG_CLI_FLAG" ]; then
+    run_helper_bin mwm-config-cli "$CFG_CLI_FLAG"
+  else
+    run_helper_bin mwm-config-cli
+  fi
+elif [ "$MODE" = "wallpaper" ]; then
+  run_helper_bin mwm-config-cli "${WP_ARGS[@]}"
+elif [ "$MODE" = "launcher" ]; then
+  run_helper_bin mbar --launcher "${EXTRA_ARGS[@]}"
+elif [ "$MODE" = "bar" ]; then
+  run_helper_bin mbar "${EXTRA_ARGS[@]}"
+elif [ "$MODE" = "menu" ]; then
+  run_helper_bin mbar --menu "${EXTRA_ARGS[@]}"
+elif [ "$MODE" = "lock" ]; then
+  run_helper_bin mlock
+elif [ "$MODE" = "notify" ]; then
+  run_helper_bin mnotify "${EXTRA_ARGS[@]}"
+elif [ "$MODE" = "screenshot" ]; then
+  run_helper_bin mshot "${EXTRA_ARGS[@]}"
+elif [ "$MODE" = "clip" ]; then
+  run_helper_bin mclip "${EXTRA_ARGS[@]}"
+elif [ "$MODE" = "sandbox" ]; then
+  run_helper_bin msandbox "${EXTRA_ARGS[@]}"
+elif [ "$MODE" = "waykey" ]; then
+  run_helper_bin waykey "${EXTRA_ARGS[@]}"
+fi
+
+ensure_xdg_runtime_dir() {
+  local uid_num rt_dir
+  uid_num="$(id -u)"
+  rt_dir="${XDG_RUNTIME_DIR:-}"
+  if [ -n "$rt_dir" ] && [ -d "$rt_dir" ] && [ -O "$rt_dir" ]; then
+    chmod 0700 "$rt_dir" 2>/dev/null || true
+    export XDG_RUNTIME_DIR="$rt_dir"
+    return 0
+  fi
+  if [ -d "/run/user/$uid_num" ] && [ -O "/run/user/$uid_num" ]; then
+    chmod 0700 "/run/user/$uid_num" 2>/dev/null || true
+    export XDG_RUNTIME_DIR="/run/user/$uid_num"
+    return 0
+  fi
+  if mkdir -p "/run/user/$uid_num" 2>/dev/null && chmod 0700 "/run/user/$uid_num" 2>/dev/null; then
+    export XDG_RUNTIME_DIR="/run/user/$uid_num"
+    return 0
+  fi
+  rt_dir="$(mktemp -d "/tmp/modernwm-runtime-${uid_num}.XXXXXX")"
+  chmod 0700 "$rt_dir"
+  export XDG_RUNTIME_DIR="$rt_dir"
+  TMP_RUNTIME_DIR="$rt_dir"
+}
+TMP_RUNTIME_DIR=""
+
+launch_compositor() {
+  if [ -n "$TMP_RUNTIME_DIR" ]; then
+    trap 'rm -rf -- "$TMP_RUNTIME_DIR"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT HUP
+    "$@"
+    exit $?
+  fi
+  exec "$@"
+}
+
+if [ "$MODE" = "compositor" ] || [ "$MODE" = "session" ]; then
+  if [ ! -x "$COMPOSITOR_BIN" ]; then
+    printf '[modernwm:error] Native compositor binary not found at %s\n' "$COMPOSITOR_BIN" >&2
+    printf '[modernwm:error] Run: make deps && make\n' >&2
+    exit 1
+  fi
+
+  ensure_xdg_runtime_dir
+
+  if [ -d "$SCRIPT_DIR/../../build" ]; then
+    export PATH="$SCRIPT_DIR/../../build:$SCRIPT_DIR:$PATH"
+  fi
+  export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-ModernWM:wlroots}"
+  export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-ModernWM}"
+  export MOZ_ENABLE_WAYLAND=1
+  export GDK_BACKEND="${GDK_BACKEND:-wayland,x11,*}"
+  export CLUTTER_BACKEND="${CLUTTER_BACKEND:-wayland}"
+  export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+  export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-auto}"
+  export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland,x11}"
+  export _JAVA_AWT_WM_NONREPARENTING=1
+  export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
+  export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+
+  if [ -n "$BACKEND_OVERRIDE" ]; then
+    export WLR_BACKENDS="$BACKEND_OVERRIDE"
+  fi
+  if [ -n "$RENDERER_OVERRIDE" ]; then
+    if [ "$RENDERER_OVERRIDE" = "auto" ]; then
+      unset WLR_RENDERER
+    else
+      export WLR_RENDERER="$RENDERER_OVERRIDE"
+    fi
+  fi
+
+  COMP_ARGS=()
+  if [ "$MODE" = "session" ] && [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
+    COMP_ARGS+=("${EXTRA_ARGS[@]}")
+  fi
+  if [ -n "$BACKEND_OVERRIDE" ]; then
+    COMP_ARGS+=(-b "$BACKEND_OVERRIDE")
+  fi
+  if [ -n "$RENDERER_OVERRIDE" ]; then
+    COMP_ARGS+=(-r "$RENDERER_OVERRIDE")
+  fi
+  if [ -n "$DRM_DEVICES_OVERRIDE" ]; then
+    export WLR_DRM_DEVICES="$DRM_DEVICES_OVERRIDE"
+    COMP_ARGS+=(--drm-devices "$DRM_DEVICES_OVERRIDE")
+  fi
+  if [ "$DRM_NO_MODIFIERS" -eq 1 ]; then
+    export WLR_DRM_NO_MODIFIERS=1
+    COMP_ARGS+=(--no-modifiers)
+  fi
+  if [ "$DRM_NO_ATOMIC" -eq 1 ]; then
+    export WLR_DRM_NO_ATOMIC=1
+    COMP_ARGS+=(--no-atomic)
+  fi
+  if [ "$ALLOW_SOFTWARE" -eq 1 ]; then
+    export WLR_RENDERER_ALLOW_SOFTWARE=1
+    COMP_ARGS+=(--allow-software)
+  fi
+  if [ "$ALLOW_NO_DEVICES" -eq 1 ]; then
+    export WLR_LIBINPUT_NO_DEVICES=1
+    COMP_ARGS+=(--no-devices)
+  fi
+  if [ -n "$DIRECT_TTY" ]; then
+    export WLR_DIRECT_TTY="$DIRECT_TTY"
+    COMP_ARGS+=(--tty "$DIRECT_TTY")
+  fi
+  if [ -n "$XWAYLAND_BIN" ]; then
+    export WLR_XWAYLAND="$XWAYLAND_BIN"
+    COMP_ARGS+=(--xwayland "$XWAYLAND_BIN")
+  fi
+  if [ -n "$STARTUP_CMD" ]; then
+    COMP_ARGS+=(-s "$STARTUP_CMD")
+  fi
+
+  EFFECTIVE_BACKEND="${WLR_BACKENDS:-}"
+  case "$EFFECTIVE_BACKEND" in
+    *drm*|headless)
+      unset WAYLAND_DISPLAY DISPLAY XAUTHORITY
+      ;;
+    *)
+      if [ -n "${WAYLAND_DISPLAY:-}" ]; then
+        WD_PATH="$WAYLAND_DISPLAY"
+        [ "${WD_PATH#/}" = "$WD_PATH" ] && WD_PATH="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$WD_PATH"
+        if [ ! -S "$WD_PATH" ]; then
+          printf '[modernwm:warn] Ignoring stale WAYLAND_DISPLAY=%s (socket not found at %s)\n' \
+            "$WAYLAND_DISPLAY" "$WD_PATH" >&2
+          unset WAYLAND_DISPLAY
+        fi
+      fi
+      ;;
+  esac
+
+  if [ "$MODE" = "compositor" ]; then
+    if [ -z "$EFFECTIVE_BACKEND" ] && { [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; }; then
+      printf '[modernwm] Active host desktop detected (%s) -> opening ModernWM in a nested window.\n' "${WAYLAND_DISPLAY:-$DISPLAY}"
+      printf '[modernwm] To switch into a standalone full-screen DE session:\n'
+      printf '[modernwm]   TTY : Switch to a TTY (Ctrl+Alt+F3), log in, and run: modernwm\n'
+      printf '[modernwm]   SDDM/GDM: Run "sudo make install" and select "ModernWM (Wayland)" at login.\n'
+      launch_compositor "$COMPOSITOR_BIN" "${COMP_ARGS[@]}"
+    elif [ "$EFFECTIVE_BACKEND" = "wayland" ] || [ "$EFFECTIVE_BACKEND" = "x11" ]; then
+      printf '[modernwm] Starting nested ModernWM window (WLR_BACKENDS=%s)\n' "$EFFECTIVE_BACKEND"
+      launch_compositor "$COMPOSITOR_BIN" "${COMP_ARGS[@]}"
+    fi
+  fi
+
+  export XDG_SESSION_TYPE=wayland
+  printf '[modernwm] Starting standalone Wayland compositor (%s, WLR_BACKENDS=%s)\n' \
+    "$COMPOSITOR_BIN" "${EFFECTIVE_BACKEND:-auto}"
+
+  if [ -z "${XDG_MENU_PREFIX:-}" ] && [ -f "/etc/xdg/menus/plasma-applications.menu" ]; then
+    export XDG_MENU_PREFIX="plasma-"
+  fi
+
+  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+  fi
+
+  if command -v waykeyd >/dev/null 2>&1; then
+    export WAYKEY_CONTROL_SOCK="${XDG_RUNTIME_DIR}/waykey/control.sock"
+  fi
+
+  RUN_CMD=("$COMPOSITOR_BIN" "${COMP_ARGS[@]}")
+  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+    RUN_CMD=(dbus-run-session -- "${RUN_CMD[@]}")
+  fi
+  if [ -n "${LOG_FILE:-}" ]; then
+    echo "[modernwm-session] env: XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-} XDG_SESSION_ID=${XDG_SESSION_ID:-} XDG_SEAT=${XDG_SEAT:-} XDG_VTNR=${XDG_VTNR:-} DBUS=${DBUS_SESSION_BUS_ADDRESS:+set} WLR_BACKENDS=${WLR_BACKENDS:-auto} WLR_RENDERER=${WLR_RENDERER:-auto}"
+    echo "[modernwm-session] exec: ${RUN_CMD[*]}"
+  fi
+  if [ -z "${MODERNWM_INHIBITED:-}" ] && [ "$EFFECTIVE_BACKEND" != "headless" ] && \
+     command -v systemd-inhibit >/dev/null 2>&1 && systemd-inhibit --what=idle true >/dev/null 2>&1; then
+    export MODERNWM_INHIBITED=1
+    RUN_CMD=(systemd-inhibit --who=ModernWM --why="ModernWM manages idle & lock" --what=idle --mode=block "${RUN_CMD[@]}")
+  fi
+  if [ -n "${LOG_FILE:-}" ]; then
+    if [ -n "$TMP_RUNTIME_DIR" ]; then
+      trap 'rm -rf -- "$TMP_RUNTIME_DIR"' EXIT
+      trap 'exit 143' TERM
+      trap 'exit 130' INT HUP
+    fi
+    "${RUN_CMD[@]}"
+    RC=$?
+    echo "[modernwm-session] compositor exited with status $RC at $(date -Is 2>/dev/null || date)"
+    exit "$RC"
+  fi
+  launch_compositor "${RUN_CMD[@]}"
+fi

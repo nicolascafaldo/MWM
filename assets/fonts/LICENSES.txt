@@ -1,0 +1,15 @@
+Sidereal Bundled Font & Emoji Pack Licenses
+==========================================
+
+1. Google Noto Color Emoji (NotoColorEmoji.ttf)
+   Copyright 2013-2023 Google LLC
+   License: SIL Open Font License, Version 1.1 (OFL-1.1)
+
+2. Google Noto Sans Symbols & Noto Sans Symbols 2
+   (NotoSansSymbols-Regular.ttf, NotoSansSymbols2-Regular.ttf)
+   Copyright 2012-2020 Google LLC
+   License: SIL Open Font License, Version 1.1 (OFL-1.1)
+
+3. JetBrains Mono (JetBrainsMono-Regular.ttf, JetBrainsMono-Bold.ttf)
+   Copyright 2020-2023 JetBrains s.r.o.
+   License: SIL Open Font License, Version 1.1 (OFL-1.1)

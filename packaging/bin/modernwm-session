@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# ModernWM Wayland Display-Manager Session Entry (delegates to modernwm --session)
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -x "$SELF_DIR/modernwm" ]; then
+  exec "$SELF_DIR/modernwm" --session "$@"
+fi
+exec modernwm --session "$@"

@@ -1,0 +1,8 @@
+build/
+dist/
+node_modules/
+*.o
+*.so
+modernwm-*.tar.gz
+src/compositor/*-protocol.h
+src/compositor/*-protocol.c

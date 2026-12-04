@@ -1,0 +1,50 @@
+{
+  "actions": [
+    {
+      "id": "*",
+      "description": "Blocked: sandboxed workspace applications cannot request host privilege elevation",
+      "deny": true,
+      "risk": "high",
+      "audit": true,
+      "items": [
+        { "key": "caller.sandboxed", "op": "equals", "value": "true" }
+      ]
+    },
+    {
+      "id": "org.freedesktop.policykit.exec",
+      "description": "High-risk arbitrary command execution as root (pkexec)",
+      "risk": "high",
+      "audit": true
+    },
+    {
+      "id": "org.freedesktop.udisks2.modify-device*",
+      "description": "High-risk block device modification",
+      "risk": "high",
+      "audit": true
+    },
+    {
+      "id": "org.freedesktop.systemd1.manage-unit-files",
+      "description": "High-risk systemd unit file modification",
+      "risk": "high",
+      "audit": true
+    },
+    {
+      "id": "org.freedesktop.accounts.user-administration",
+      "description": "High-risk user account administration",
+      "risk": "high",
+      "audit": true
+    },
+    {
+      "id": "org.freedesktop.packagekit.*",
+      "description": "System package installation or update",
+      "risk": "elevated",
+      "audit": true
+    },
+    {
+      "id": "org.freedesktop.NetworkManager.settings.modify.system",
+      "description": "System-wide network configuration change",
+      "risk": "elevated",
+      "audit": true
+    }
+  ]
+}

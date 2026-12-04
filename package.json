@@ -1,0 +1,11 @@
+{
+  "name": "modernwm",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "node dev-server.mjs",
+    "build": "node --check dev-server.mjs && bash -n packaging/install.sh packaging/bin/modernwm packaging/bin/modernwm-session && gcc -std=c11 -Wall -Wextra -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L -DWAYKEY_ALLOW_TEST_CRYPTO=1 -Isrc/common -Isrc/compositor -Isrc/mbar -Isrc/mwm-config -Isrc/waykey -fsyntax-only src/common/modernwm-common.c src/common/modernwm-img.c src/common/mwm_layout.c src/common/mwm_keybind.c src/common/mwm_ipc_proto.c src/common/mwm_backlight.c src/common/mwm_mpris.c src/common/mwm_sandbox_policy.c src/mbar/mbar_launcher.c src/mwm-config/mwm-config-cli.c src/msandbox/msandbox.c src/waykey/waykey_common.c src/waykey/waykey_policy.c src/waykey/waykey_vault.c src/waykey/waykey_cli.c",
+    "lint": "node --check dev-server.mjs && bash -n packaging/install.sh packaging/bin/modernwm packaging/bin/modernwm-session && gcc -std=c11 -Wall -Wextra -Wno-unused-parameter -D_POSIX_C_SOURCE=200809L -DWAYKEY_ALLOW_TEST_CRYPTO=1 -Isrc/common -Isrc/compositor -Isrc/mbar -Isrc/mwm-config -Isrc/waykey -fsyntax-only src/common/modernwm-common.c src/common/modernwm-img.c src/common/mwm_layout.c src/common/mwm_keybind.c src/common/mwm_ipc_proto.c src/common/mwm_backlight.c src/common/mwm_mpris.c src/common/mwm_sandbox_policy.c src/mbar/mbar_launcher.c src/mwm-config/mwm-config-cli.c src/msandbox/msandbox.c src/waykey/waykey_common.c src/waykey/waykey_policy.c src/waykey/waykey_vault.c src/waykey/waykey_cli.c",
+    "clean": "rm -rf build dist modernwm-*.tar.gz"
+  }
+}

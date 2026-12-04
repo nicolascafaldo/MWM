@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=ModernWM
+GenericName=Wayland Tiling Compositor
+Comment=Modern wlroots Wayland Tiling Compositor with Chromatic Borders & Built-in Wallpaper Engine
+Exec=modernwm
+TryExec=modernwm
+Type=Application
+Terminal=false
+Categories=System;Utility;
+Keywords=wayland;compositor;tiling;desktop;modernwm;
+StartupWMClass=ModernWM

@@ -1,0 +1,577 @@
+/*
+ * waykey_common.c — Shared memory hygiene, private path resolution,
+ * msandbox PID detection, and framed 0600 control-socket client IPC.
+ */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+
+#include "waykey_common.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+static int64_t wk_now_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+}
+
+void waykey_secure_zero(void *ptr, size_t len) {
+  if (!ptr || len == 0) return;
+  volatile unsigned char *p = (volatile unsigned char *)ptr;
+  while (len--) {
+    *p++ = 0;
+  }
+  __asm__ __volatile__("" : : "r"(ptr) : "memory");
+}
+
+void waykey_lock_mem(void *ptr, size_t len) {
+  if (!ptr || len == 0) return;
+  (void)mlock(ptr, len);
+}
+
+void waykey_unlock_mem(void *ptr, size_t len) {
+  if (!ptr || len == 0) return;
+  (void)munlock(ptr, len);
+}
+
+bool waykey_validate_collection_name(const char *name) {
+  if (!name || !name[0]) return false;
+  size_t len = strlen(name);
+  if (len > 64) return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)name[i];
+    if (!(isalnum(c) || c == '_' || c == '-')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool waykey_ensure_private_dir(const char *path, uid_t expected_uid) {
+  if (!path || path[0] != '/') return false;
+  if (mkdir(path, 0700) != 0 && errno != EEXIST) {
+    return false;
+  }
+  struct stat lst;
+  if (lstat(path, &lst) != 0 || !S_ISDIR(lst.st_mode)) return false;
+  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    close(fd);
+    return false;
+  }
+  if (st.st_uid != expected_uid) {
+    if (geteuid() != 0) {
+      close(fd);
+      return false;
+    }
+    struct passwd *pw = getpwuid(expected_uid);
+    if (!pw || fchown(fd, pw->pw_uid, pw->pw_gid) != 0) {
+      close(fd);
+      return false;
+    }
+  }
+  if (fchmod(fd, 0700) != 0) {
+    close(fd);
+    return false;
+  }
+  close(fd);
+  return true;
+}
+
+bool waykey_get_control_socket_path(uid_t uid, char *out, size_t out_sz) {
+  if (!out || out_sz < 64) return false;
+  const char *env_sock = getenv("WAYKEY_CONTROL_SOCK");
+  if (env_sock && env_sock[0] == '/' && getuid() == uid && geteuid() == uid) {
+    if (strlen(env_sock) < out_sz) {
+      snprintf(out, out_sz, "%s", env_sock);
+      return true;
+    }
+  }
+
+  const char *xrd = NULL;
+  if (getuid() == uid && geteuid() == uid) {
+    xrd = getenv("XDG_RUNTIME_DIR");
+  }
+  char base[256];
+  if (xrd && xrd[0] == '/') {
+    snprintf(base, sizeof(base), "%s", xrd);
+  } else {
+    snprintf(base, sizeof(base), "/run/user/%lu", (unsigned long)uid);
+  }
+
+  int n = snprintf(out, out_sz, "%s/waykey/control.sock", base);
+  return (n > 0 && (size_t)n < out_sz);
+}
+
+static bool mkdir_p_private(const char *path, mode_t mode) {
+  if (!path || path[0] != '/') return false;
+  char tmp[512];
+  size_t len = strlen(path);
+  if (len >= sizeof(tmp)) return false;
+  memcpy(tmp, path, len + 1);
+
+  for (size_t i = 1; i < len; i++) {
+    if (tmp[i] == '/') {
+      tmp[i] = '\0';
+      const char *comp = strrchr(tmp, '/');
+      comp = comp ? comp + 1 : tmp;
+      /* Exact component match: only the modernwm directory itself (and below) is private. */
+      mode_t inter_mode = (strcmp(comp, "modernwm") == 0 || strstr(tmp, "/modernwm/") != NULL) ? 0700 : 0755;
+      if (tmp[1] != '\0' && mkdir(tmp, inter_mode) != 0 && errno != EEXIST) {
+        return false;
+      }
+      tmp[i] = '/';
+    }
+  }
+  if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
+    return false;
+  }
+  struct stat lst;
+  if (lstat(tmp, &lst) != 0 || !S_ISDIR(lst.st_mode)) return false;
+  int fd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return false;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode)) {
+    close(fd);
+    return false;
+  }
+  if (st.st_uid != geteuid() && geteuid() != 0) {
+    close(fd);
+    return false;
+  }
+  bool ok = (fchmod(fd, mode) == 0);
+  close(fd);
+  return ok;
+}
+
+bool waykey_get_vault_dir(char *out, size_t out_sz) {
+  if (!out || out_sz < 64) return false;
+  const char *override = getenv("WAYKEY_VAULT_DIR");
+  if (override && override[0] == '/') {
+    if (strlen(override) >= out_sz) return false;
+    snprintf(out, out_sz, "%s", override);
+    return mkdir_p_private(out, 0700);
+  }
+
+  const char *xdg_data = getenv("XDG_DATA_HOME");
+  const char *home = getenv("HOME");
+  if (!home || !home[0]) {
+    struct passwd *pw = getpwuid(getuid());
+    if (pw) home = pw->pw_dir;
+  }
+
+  int n = 0;
+  if (xdg_data && xdg_data[0] == '/') {
+    n = snprintf(out, out_sz, "%s/modernwm/keyring", xdg_data);
+  } else if (home && home[0] == '/') {
+    n = snprintf(out, out_sz, "%s/.local/share/modernwm/keyring", home);
+  } else {
+    return false;
+  }
+  if (n <= 0 || (size_t)n >= out_sz) return false;
+  return mkdir_p_private(out, 0700);
+}
+
+bool waykey_get_policy_path(char *out, size_t out_sz) {
+  if (!out || out_sz < 64) return false;
+  const char *env_p = getenv("WAYKEY_POLICY_PATH");
+  if (env_p && env_p[0] && access(env_p, R_OK) == 0) {
+    int n = snprintf(out, out_sz, "%s", env_p);
+    return (n > 0 && (size_t)n < out_sz);
+  }
+
+  const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
+  const char *home = getenv("HOME");
+  char candidate[512];
+  if (xdg_cfg && xdg_cfg[0] == '/') {
+    int cn = snprintf(candidate, sizeof(candidate), "%s/modernwm/waykey-policy.json", xdg_cfg);
+    if (cn > 0 && (size_t)cn < sizeof(candidate) && access(candidate, R_OK) == 0) {
+      int n = snprintf(out, out_sz, "%s", candidate);
+      return (n > 0 && (size_t)n < out_sz);
+    }
+  } else if (home && home[0] == '/') {
+    int cn = snprintf(candidate, sizeof(candidate), "%s/.config/modernwm/waykey-policy.json", home);
+    if (cn > 0 && (size_t)cn < sizeof(candidate) && access(candidate, R_OK) == 0) {
+      int n = snprintf(out, out_sz, "%s", candidate);
+      return (n > 0 && (size_t)n < out_sz);
+    }
+  }
+
+  static const char *const sys_paths[] = {
+      "/etc/modernwm/waykey-policy.json",
+      "/usr/local/share/modernwm/waykey-policy.json",
+      "/usr/share/modernwm/waykey-policy.json",
+      NULL,
+  };
+  for (int i = 0; sys_paths[i]; i++) {
+    if (access(sys_paths[i], R_OK) == 0) {
+      int n = snprintf(out, out_sz, "%s", sys_paths[i]);
+      return (n > 0 && (size_t)n < out_sz);
+    }
+  }
+  return false;
+}
+
+bool waykey_get_pid_exe(pid_t pid, char *out, size_t out_sz) {
+  if (pid <= 0 || !out || out_sz < 2) return false;
+  char linkpath[64];
+  snprintf(linkpath, sizeof(linkpath), "/proc/%ld/exe", (long)pid);
+  ssize_t n = readlink(linkpath, out, out_sz - 1);
+  if (n <= 0) {
+    /* Fallback to /proc/<pid>/comm if exe symlink is unreadable */
+    snprintf(linkpath, sizeof(linkpath), "/proc/%ld/comm", (long)pid);
+    FILE *fp = fopen(linkpath, "r");
+    if (!fp) return false;
+    if (!fgets(out, (int)out_sz, fp)) {
+      fclose(fp);
+      return false;
+    }
+    fclose(fp);
+    size_t l = strlen(out);
+    while (l > 0 && (out[l - 1] == '\n' || out[l - 1] == '\r')) out[--l] = '\0';
+    return l > 0;
+  }
+  out[n] = '\0';
+  return true;
+}
+
+bool waykey_is_pid_sandboxed(pid_t pid) {
+  if (pid <= 0) return false;
+  if (pid == getpid()) return false;
+
+  /* 1. Compare user namespace against our own (msandbox creates CLONE_NEWUSER). */
+  struct stat self_ns, peer_ns;
+  char peer_path[96];
+  snprintf(peer_path, sizeof(peer_path), "/proc/%ld/ns/user", (long)pid);
+  if (stat("/proc/self/ns/user", &self_ns) == 0 && stat(peer_path, &peer_ns) == 0) {
+    if (self_ns.st_ino != peer_ns.st_ino || self_ns.st_dev != peer_ns.st_dev) {
+      return true;
+    }
+  }
+
+  /* 2. Check /proc/<pid>/cgroup for modernwm-sandbox / msandbox scope markers. */
+  snprintf(peer_path, sizeof(peer_path), "/proc/%ld/cgroup", (long)pid);
+  FILE *fp = fopen(peer_path, "r");
+  if (fp) {
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+      if (strstr(line, "msandbox") || strstr(line, "modernwm-sandbox")) {
+        fclose(fp);
+        return true;
+      }
+    }
+    fclose(fp);
+  }
+
+  /* 3. Check /proc/<pid>/mountinfo for ModernWM sandbox vault mount points. */
+  snprintf(peer_path, sizeof(peer_path), "/proc/%ld/mountinfo", (long)pid);
+  fp = fopen(peer_path, "r");
+  if (fp) {
+    char line[512];
+    while (fgets(line, sizeof(line), fp)) {
+      if (strstr(line, "/modernwm/sandboxes/")) {
+        fclose(fp);
+        return true;
+      }
+    }
+    fclose(fp);
+  }
+
+  /* 4. Scan /proc/<pid>/environ (up to 1 MiB) for MODERNWM_SANDBOX= marker. */
+  snprintf(peer_path, sizeof(peer_path), "/proc/%ld/environ", (long)pid);
+  int fd = open(peer_path, O_RDONLY | O_CLOEXEC);
+  if (fd >= 0) {
+    size_t cap = 1048576;
+    char *buf = (char *)malloc(cap + 1);
+    if (buf) {
+      size_t total = 0;
+      while (total < cap) {
+        ssize_t n = read(fd, buf + total, cap - total);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          break;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+      }
+      buf[total] = '\0';
+      size_t off = 0;
+      bool found = false;
+      while (off < total) {
+        const char *entry = buf + off;
+        if (strncmp(entry, "MODERNWM_SANDBOX=", 17) == 0 && entry[17] != '\0' &&
+            strcmp(entry + 17, "off") != 0 && strcmp(entry + 17, "0") != 0) {
+          found = true;
+          break;
+        }
+        off += strlen(entry) + 1;
+      }
+      free(buf);
+      close(fd);
+      if (found) return true;
+    } else {
+      close(fd);
+    }
+  }
+  return false;
+}
+
+bool waykey_write_all_fd(int fd, const void *buf, size_t len, int timeout_ms) {
+  if (fd < 0 || (len > 0 && !buf)) return false;
+  const uint8_t *p = (const uint8_t *)buf;
+  size_t off = 0;
+  int64_t deadline = (timeout_ms >= 0) ? (wk_now_ms() + (int64_t)timeout_ms) : 0;
+  while (off < len) {
+    if (timeout_ms >= 0) {
+      int64_t rem = deadline - wk_now_ms();
+      if (rem <= 0) return false;
+      struct pollfd pfd = {.fd = fd, .events = POLLOUT, .revents = 0};
+      int pr = poll(&pfd, 1, (int)rem);
+      if (pr <= 0) {
+        if (pr < 0 && errno == EINTR) continue;
+        return false;
+      }
+      if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return false;
+    }
+    /* send(MSG_NOSIGNAL) avoids SIGPIPE in hosts (PAM stacks) that don't ignore it. */
+    ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+    if (n < 0 && errno == ENOTSOCK) n = write(fd, p + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    off += (size_t)n;
+  }
+  return true;
+}
+
+bool waykey_read_all_fd(int fd, void *buf, size_t len, int timeout_ms) {
+  if (fd < 0 || (len > 0 && !buf)) return false;
+  uint8_t *p = (uint8_t *)buf;
+  size_t off = 0;
+  int64_t deadline = (timeout_ms >= 0) ? (wk_now_ms() + (int64_t)timeout_ms) : 0;
+  while (off < len) {
+    if (timeout_ms >= 0) {
+      int64_t rem = deadline - wk_now_ms();
+      if (rem <= 0) return false;
+      struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+      int pr = poll(&pfd, 1, (int)rem);
+      if (pr <= 0) {
+        if (pr < 0 && errno == EINTR) continue;
+        return false;
+      }
+    }
+    ssize_t n = read(fd, p + off, len - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+      return false;
+    }
+    if (n == 0) return false;
+    off += (size_t)n;
+  }
+  return true;
+}
+
+typedef struct {
+  uint32_t magic;
+  uint32_t code; /* WaykeyCtrlOp on request, WaykeyCtrlStatus on response */
+  uint32_t payload_len;
+} WaykeyCtrlHeader;
+
+WaykeyCtrlStatus waykey_ctrl_request(uid_t target_uid,
+                                     WaykeyCtrlOp op,
+                                     const void *payload,
+                                     size_t payload_len,
+                                     uint8_t **resp_out,
+                                     size_t *resp_len_out,
+                                     int timeout_ms) {
+  if (resp_out) *resp_out = NULL;
+  if (resp_len_out) *resp_len_out = 0;
+  if (payload_len > WAYKEY_MAX_CTRL_FRAME || (payload_len > 0 && !payload)) {
+    return WAYKEY_CTRL_ERR_INVALID;
+  }
+
+  char sock_path[256];
+  if (!waykey_get_control_socket_path(target_uid, sock_path, sizeof(sock_path))) {
+    return WAYKEY_CTRL_ERR_GENERIC;
+  }
+
+  struct stat st;
+  if (lstat(sock_path, &st) != 0 || !S_ISSOCK(st.st_mode)) {
+    return WAYKEY_CTRL_ERR_GENERIC;
+  }
+  if (st.st_uid != target_uid) {
+    return WAYKEY_CTRL_ERR_DENIED;
+  }
+
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return WAYKEY_CTRL_ERR_GENERIC;
+
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  size_t sp_len = strlen(sock_path);
+  if (sp_len >= sizeof(addr.sun_path)) {
+    close(fd);
+    return WAYKEY_CTRL_ERR_INVALID;
+  }
+  memcpy(addr.sun_path, sock_path, sp_len + 1);
+
+  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    close(fd);
+    return WAYKEY_CTRL_ERR_GENERIC;
+  }
+
+  /* Verify the peer after connect(): the path could have been swapped since lstat(). */
+  struct ucred peer;
+  socklen_t peer_len = sizeof(peer);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 ||
+      peer_len != sizeof(peer) || peer.uid != target_uid) {
+    close(fd);
+    return WAYKEY_CTRL_ERR_DENIED;
+  }
+
+  WaykeyCtrlHeader req = {
+      .magic = WAYKEY_CTRL_MAGIC,
+      .code = (uint32_t)op,
+      .payload_len = (uint32_t)payload_len,
+  };
+  if (!waykey_write_all_fd(fd, &req, sizeof(req), timeout_ms) ||
+      (payload_len > 0 && !waykey_write_all_fd(fd, payload, payload_len, timeout_ms))) {
+    close(fd);
+    return WAYKEY_CTRL_ERR_GENERIC;
+  }
+
+  WaykeyCtrlHeader rep;
+  memset(&rep, 0, sizeof(rep));
+  if (!waykey_read_all_fd(fd, &rep, sizeof(rep), timeout_ms) ||
+      rep.magic != WAYKEY_CTRL_MAGIC ||
+      rep.payload_len > WAYKEY_MAX_CTRL_FRAME) {
+    close(fd);
+    return WAYKEY_CTRL_ERR_GENERIC;
+  }
+
+  if (rep.payload_len > 0) {
+    uint8_t *buf = (uint8_t *)malloc(rep.payload_len + 1);
+    if (!buf) {
+      close(fd);
+      return WAYKEY_CTRL_ERR_GENERIC;
+    }
+    waykey_lock_mem(buf, rep.payload_len + 1);
+    if (!waykey_read_all_fd(fd, buf, rep.payload_len, timeout_ms)) {
+      waykey_secure_zero(buf, rep.payload_len);
+      waykey_unlock_mem(buf, rep.payload_len + 1);
+      free(buf);
+      close(fd);
+      return WAYKEY_CTRL_ERR_GENERIC;
+    }
+    buf[rep.payload_len] = '\0';
+    if (resp_out) {
+      *resp_out = buf;
+      if (resp_len_out) *resp_len_out = rep.payload_len;
+    } else {
+      waykey_secure_zero(buf, rep.payload_len);
+      waykey_unlock_mem(buf, rep.payload_len + 1);
+      free(buf);
+    }
+  }
+
+  close(fd);
+  return (WaykeyCtrlStatus)rep.code;
+}
+
+WaykeyCtrlStatus waykey_ctrl_lock(uid_t target_uid) {
+  return waykey_ctrl_request(target_uid, WAYKEY_CTRL_LOCK, NULL, 0, NULL, NULL, 2000);
+}
+
+WaykeyCtrlStatus waykey_ctrl_unlock(uid_t target_uid, const char *collection,
+                                    const char *password, size_t password_len) {
+  if (!password || password_len == 0 || password_len > WAYKEY_MAX_PASS_LEN) {
+    return WAYKEY_CTRL_ERR_INVALID;
+  }
+  const char *col = (collection && collection[0]) ? collection : "login";
+  if (!waykey_validate_collection_name(col)) {
+    return WAYKEY_CTRL_ERR_INVALID;
+  }
+  size_t col_len = strlen(col);
+  size_t total = 2 + col_len + 2 + password_len;
+  uint8_t *buf = (uint8_t *)calloc(1, total);
+  if (!buf) return WAYKEY_CTRL_ERR_GENERIC;
+  waykey_lock_mem(buf, total);
+
+  buf[0] = (uint8_t)((col_len >> 8) & 0xFF);
+  buf[1] = (uint8_t)(col_len & 0xFF);
+  memcpy(buf + 2, col, col_len);
+  buf[2 + col_len] = (uint8_t)((password_len >> 8) & 0xFF);
+  buf[3 + col_len] = (uint8_t)(password_len & 0xFF);
+  memcpy(buf + 4 + col_len, password, password_len);
+
+  WaykeyCtrlStatus st =
+      waykey_ctrl_request(target_uid, WAYKEY_CTRL_UNLOCK, buf, total, NULL, NULL, 5000);
+  waykey_secure_zero(buf, total);
+  waykey_unlock_mem(buf, total);
+  free(buf);
+  return st;
+}
+
+static bool wk_env_val_safe(const char *v) {
+  for (const char *p = v; *p; p++) {
+    if (*p == '\n' || *p == '\r') return false;
+  }
+  return true;
+}
+
+WaykeyCtrlStatus waykey_ctrl_sync_env(uid_t target_uid,
+                                      const char *wayland_display,
+                                      const char *dbus_addr,
+                                      const char *session_id) {
+  char buf[1024];
+  size_t pos = 0;
+  buf[0] = '\0';
+  if (wayland_display && wayland_display[0]) {
+    if (!wk_env_val_safe(wayland_display)) return WAYKEY_CTRL_ERR_INVALID;
+    int n = snprintf(buf + pos, sizeof(buf) - pos, "WAYLAND_DISPLAY=%s\n", wayland_display);
+    if (n <= 0 || pos + (size_t)n >= sizeof(buf)) return WAYKEY_CTRL_ERR_INVALID;
+    pos += (size_t)n;
+  }
+  if (dbus_addr && dbus_addr[0]) {
+    if (!wk_env_val_safe(dbus_addr)) return WAYKEY_CTRL_ERR_INVALID;
+    int n = snprintf(buf + pos, sizeof(buf) - pos, "DBUS_SESSION_BUS_ADDRESS=%s\n", dbus_addr);
+    if (n <= 0 || pos + (size_t)n >= sizeof(buf)) return WAYKEY_CTRL_ERR_INVALID;
+    pos += (size_t)n;
+  }
+  if (session_id && session_id[0]) {
+    if (!wk_env_val_safe(session_id)) return WAYKEY_CTRL_ERR_INVALID;
+    int n = snprintf(buf + pos, sizeof(buf) - pos, "XDG_SESSION_ID=%s\n", session_id);
+    if (n <= 0 || pos + (size_t)n >= sizeof(buf)) return WAYKEY_CTRL_ERR_INVALID;
+    pos += (size_t)n;
+  }
+  if (pos == 0) return WAYKEY_CTRL_ERR_INVALID;
+  return waykey_ctrl_request(target_uid, WAYKEY_CTRL_SYNC_ENV, buf, pos, NULL, NULL, 2000);
+}
