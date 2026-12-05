@@ -1814,7 +1814,9 @@ void modernwm_render_window_fx(struct modernwm_server *server, int out_x, int ou
      outer corner mask captures the exact crisp wallpaper + drop shadow pixels. */
   for (int i = 0; i < server->visible_tile_count; i++) {
     const struct modernwm_tile_rect *t = &server->visible_tiles[i];
-    if (t->w <= 4 || t->h <= 4 || !t->shadow_enabled) continue;
+    /* Tiled windows get no exterior shadow: the halo extends past the tile
+     * rect and would paint over the gaps_in strip shared with a neighbour. */
+    if (t->w <= 4 || t->h <= 4 || !t->shadow_enabled || !t->floating) continue;
     int rounding = t->rounding < 0 ? 0 : (t->rounding > 28 ? 28 : t->rounding);
     int border_sz = t->border_size < 0 ? 0 : (t->border_size > 10 ? 10 : t->border_size);
     int outer_r = (rounding > 0) ? (rounding + border_sz) : 0;
@@ -1840,14 +1842,19 @@ void modernwm_render_window_fx(struct modernwm_server *server, int out_x, int ou
     int border_sz = t->border_size;
     if (border_sz < 0) border_sz = 0;
     if (border_sz > 10) border_sz = 10;
-    int outer_r = (rounding > 0) ? (rounding + border_sz) : 0;
+    /* gaps_in is the distance between tile rects, so a tiled border must be
+     * drawn inside its tile rect; expanding it outward eats border_sz from
+     * each neighbour and can erase the middle gap entirely (e.g. gaps_in=6
+     * with border_size=3 left 0px). Floating windows keep the exterior
+     * border/shadow treatment since they have no tiled neighbours. */
+    int outer_r = (t->floating && rounding > 0) ? (rounding + border_sz) : rounding;
 
     int tx = t->x - out_x;
     int ty = t->y - out_y;
-    int fx = tx - border_sz;
-    int fy = ty - border_sz;
-    int fw = t->w + border_sz * 2;
-    int fh = t->h + border_sz * 2;
+    int fx = t->floating ? tx - border_sz : tx;
+    int fy = t->floating ? ty - border_sz : ty;
+    int fw = t->floating ? t->w + border_sz * 2 : t->w;
+    int fh = t->floating ? t->h + border_sz * 2 : t->h;
 
     /* Snapshot crisp wallpaper+shadow corners into overlay before painting blur/fill */
     if (bpx) {
