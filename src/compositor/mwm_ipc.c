@@ -912,7 +912,19 @@ static int ipc_conn_readable(int fd, uint32_t mask, void *data) {
   struct ipc_conn *conn = data;
   if (conn->responded) return 0;
   if (mask & (WL_EVENT_ERROR | WL_EVENT_HANGUP)) {
-    /* peer done; process what we have */
+    /* Peer closed, possibly right after queueing a complete fire-and-forget
+     * request (e.g. the config GUI's "reload\n" with no reply wait). EPOLLHUP
+     * can arrive with those bytes still unread in the socket buffer, so drain
+     * them first -- closing here would silently discard the command. */
+    for (;;) {
+      if (conn->req_len + 1 >= sizeof(conn->req)) break;
+      ssize_t n = read(conn->fd, conn->req + conn->req_len,
+                       sizeof(conn->req) - 1 - conn->req_len);
+      if (n < 0 && errno == EINTR) continue;
+      if (n <= 0) break;
+      conn->req_len += (size_t)n;
+      if (memchr(conn->req + conn->req_len - (size_t)n, '\n', (size_t)n)) break;
+    }
     if (conn->req_len > 0) ipc_conn_start_reply(conn);
     else ipc_conn_close(conn);
     return 0;

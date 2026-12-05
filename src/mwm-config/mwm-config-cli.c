@@ -1484,7 +1484,13 @@ static bool send_ipc_command(const char *cmd, char *reply, size_t reply_cap) {
 }
 
 static bool send_ipc_reload(void) {
-  return send_ipc_command("reload", NULL, 0);
+  /* Wait for the compositor's ack: a fire-and-forget send+close can lose the
+   * request (peer closes before the compositor reads it), and a rejected
+   * peer looks identical to success. Requiring the ack lets
+   * signal_compositor_usr2() fall back to SIGUSR2 when reload didn't land. */
+  char reply[256] = "";
+  return send_ipc_command("reload", reply, sizeof(reply)) &&
+         strstr(reply, "\"ok\":true") != NULL;
 }
 
 static int signal_compositor_usr2(void) {
