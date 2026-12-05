@@ -1,7 +1,7 @@
 #ifndef MWM_SANDBOX_POLICY_H
 #define MWM_SANDBOX_POLICY_H
 
-#include "modernwm-common.h"
+#include "mwm_error.h"
 
 #include <stdbool.h>
 #include <stddef.h>

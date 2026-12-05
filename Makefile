@@ -28,6 +28,7 @@ COMMON_SRC := \
 COMP_BIN := build/modernwm-compositor
 COMP_SRC := \
 	src/compositor/mwm_session.c \
+	src/compositor/mwm_metrics.c \
 	src/compositor/mwm_config.c \
 	src/compositor/mwm_tiling.c \
 	src/compositor/mwm_shell.c \
@@ -39,16 +40,12 @@ COMP_SRC := \
 	src/common/modernwm-img.c \
 	$(COMMON_SRC)
 
+LAUNCHER_BIN := build/modernwm-launcher
+LAUNCHER_SRC := src/launcher/modernwm-launcher.c
 MBAR_BIN     := build/mbar
-MBAR_SRC     := \
-	src/mbar/mbar.c \
-	src/mbar/mbar_overlays.c \
-	src/mbar/mbar_launcher.c \
-	src/common/modernwm-common.c \
-	src/common/mwm_ipc_proto.c \
-	src/common/mwm_keybind.c \
-	src/common/mwm_backlight.c \
-	src/common/mwm_mpris.c
+MBAR_SRC     := src/mbar/mbar.c src/common/modernwm-common.c src/common/mwm_backlight.c src/common/mwm_mpris.c
+MMENU_BIN    := build/mmenu
+MMENU_SRC    := src/mmenu/mmenu.c
 MLOCK_BIN    := build/mlock
 MLOCK_SRC    := src/mlock/mlock.c src/common/modernwm-common.c src/common/modernwm-img.c src/waykey/waykey_common.c
 MNOTIFY_BIN  := build/mnotify
@@ -163,7 +160,9 @@ help:
 	@echo ""
 	@echo "Packages / Modules:"
 	@echo "  modernwm-main (v0.1.0)       Native Wayland compositor + wallpaper, backlight, MPRIS & idle engine (build/modernwm-compositor)"
-	@echo "  mwm-bar (v0.1.0)             Unified layer-shell status bar, system menu & graphical/CLI app launcher (build/mbar + mmenu/modernwm-launcher symlinks)"
+	@echo "  modernwm-launcher (v0.1.0)   CLI fuzzy app launcher (build/modernwm-launcher)"
+	@echo "  mwm-bar (v0.1.0)             Layer-shell status bar & tray (build/mbar)"
+	@echo "  mwm-menu (v0.1.0)            Layer-shell system menu (build/mmenu)"
 	@echo "  mlock (v0.1.0)               Native ext-session-lock-v1 + PAM screen locker (build/mlock)"
 	@echo "  mnotify (v0.1.0)             Native Wayland layer-shell + sd-bus notification daemon & --send CLI (build/mnotify)"
 	@echo "  mshot (v0.1.0)               Native wlr-screencopy full-screen & region screenshot tool (build/mshot)"
@@ -177,7 +176,9 @@ help:
 	@echo "  make                 Compile all native C11 ModernWM binaries"
 	@echo "  make native          Compile all native C11 binaries"
 	@echo "  make compositor      Compile only $(COMP_BIN)"
-	@echo "  make mbar            Compile unified shell $(MBAR_BIN) (aliases: make mmenu, make launcher)"
+	@echo "  make launcher        Compile only $(LAUNCHER_BIN)"
+	@echo "  make mbar            Compile only $(MBAR_BIN)"
+	@echo "  make mmenu           Compile only $(MMENU_BIN)"
 	@echo "  make mlock           Compile only $(MLOCK_BIN)"
 	@echo "  make mnotify         Compile only $(MNOTIFY_BIN)"
 	@echo "  make mshot           Compile only $(MSHOT_BIN)"
@@ -241,9 +242,9 @@ $(COMP_BIN): $(COMP_SRC) $(PROTO_H) $(PROTO_C) $(LAYER_PROTO_H) $(LAYER_PROTO_C)
 		LCMS_LIBS="$$("$(PKG_CONFIG)" --libs lcms2)"; \
 	fi; \
 	UI_CFLAGS=""; UI_LIBS=""; \
-	if "$(PKG_CONFIG)" --exists cairo 2>/dev/null; then \
-		UI_CFLAGS="-DMODERNWM_HAS_CAIRO_PANGO=1 $$("$(PKG_CONFIG)" --cflags cairo)"; \
-		UI_LIBS="$$("$(PKG_CONFIG)" --libs cairo)"; \
+	if "$(PKG_CONFIG)" --exists pangocairo cairo 2>/dev/null; then \
+		UI_CFLAGS="-DMODERNWM_HAS_CAIRO_PANGO=1 $$("$(PKG_CONFIG)" --cflags pangocairo cairo)"; \
+		UI_LIBS="$$("$(PKG_CONFIG)" --libs pangocairo cairo)"; \
 	fi; \
 	JPEG_CFLAGS=""; JPEG_LIBS=""; \
 	if "$(PKG_CONFIG)" --exists libjpeg 2>/dev/null; then \
@@ -260,16 +261,22 @@ $(COMP_BIN): $(COMP_SRC) $(PROTO_H) $(PROTO_C) $(LAYER_PROTO_H) $(LAYER_PROTO_C)
 	echo "[modernwm] Compiling native Wayland compositor against $$WLR_PKG..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(COMP_BIN)" $(COMP_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
 
+launcher: $(LAUNCHER_BIN)
+
+$(LAUNCHER_BIN): $(LAUNCHER_SRC)
+	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
+	mkdir -p build
+	@echo "[modernwm] Compiling CLI application launcher (modernwm-launcher)..."
+	"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -Isrc/compositor -o "$(LAUNCHER_BIN)" $(LAUNCHER_SRC) $(HARDEN_LDFLAGS) -lm
+
 mbar: $(MBAR_BIN)
-mmenu: $(MBAR_BIN)
-launcher: $(MBAR_BIN)
 
 $(MBAR_BIN): $(MBAR_SRC) $(PROTO_C) $(LAYER_CLIENT_PROTO_H) $(LAYER_PROTO_C)
 	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
 	@command -v "$(PKG_CONFIG)" >/dev/null 2>&1 || { echo "[modernwm:error] $(PKG_CONFIG) not found. Run 'make deps' first."; exit 1; }
 	@command -v "$(WAYLAND_SCANNER)" >/dev/null 2>&1 || { echo "[modernwm:error] $(WAYLAND_SCANNER) not found. Run 'make deps' first."; exit 1; }
-	@if ! "$(PKG_CONFIG)" --exists wayland-client pangocairo cairo xkbcommon 2>/dev/null; then \
-		echo "[modernwm:error] wayland-client, pangocairo, cairo, and xkbcommon are required for mbar. Run 'make deps' first."; \
+	@if ! "$(PKG_CONFIG)" --exists wayland-client pangocairo cairo 2>/dev/null; then \
+		echo "[modernwm:error] wayland-client, pangocairo, and cairo are required for mbar. Run 'make deps' first."; \
 		exit 1; \
 	fi; \
 	PROTO_DIR="$$("$(PKG_CONFIG)" --variable=pkgdatadir wayland-protocols 2>/dev/null || true)"; \
@@ -284,16 +291,41 @@ $(MBAR_BIN): $(MBAR_SRC) $(PROTO_C) $(LAYER_CLIENT_PROTO_H) $(LAYER_PROTO_C)
 		LAYER_XML="src/compositor/protocols/wlr-layer-shell-unstable-v1.xml"; \
 	fi; \
 	mkdir -p build; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/mbar -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon)"; \
-	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo xkbcommon) -lm"; \
+	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo)"; \
+	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo) -lm"; \
 	if "$(PKG_CONFIG)" --exists libsystemd 2>/dev/null; then \
 		BUILD_CFLAGS="$$BUILD_CFLAGS -DMODERNWM_HAS_SYSTEMD=1 $$("$(PKG_CONFIG)" --cflags libsystemd)"; \
 		LIBS="$$LIBS $$("$(PKG_CONFIG)" --libs libsystemd)"; \
 	fi; \
-	echo "[modernwm] Compiling unified Wayland shell: bar + menu + app launcher (mbar)..."; \
-	"$(CC)" $$BUILD_CFLAGS -o "$(MBAR_BIN)" $(MBAR_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS && \
-	ln -sf mbar build/mmenu && \
-	ln -sf mbar build/modernwm-launcher
+	echo "[modernwm] Compiling Wayland layer-shell status bar (mbar)..."; \
+	"$(CC)" $$BUILD_CFLAGS -o "$(MBAR_BIN)" $(MBAR_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
+
+mmenu: $(MMENU_BIN)
+
+$(MMENU_BIN): $(MMENU_SRC) $(PROTO_C) $(LAYER_CLIENT_PROTO_H) $(LAYER_PROTO_C)
+	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
+	@command -v "$(PKG_CONFIG)" >/dev/null 2>&1 || { echo "[modernwm:error] $(PKG_CONFIG) not found. Run 'make deps' first."; exit 1; }
+	@command -v "$(WAYLAND_SCANNER)" >/dev/null 2>&1 || { echo "[modernwm:error] $(WAYLAND_SCANNER) not found. Run 'make deps' first."; exit 1; }
+	@if ! "$(PKG_CONFIG)" --exists wayland-client pangocairo cairo xkbcommon 2>/dev/null; then \
+		echo "[modernwm:error] wayland-client, pangocairo, cairo, and xkbcommon are required for mmenu. Run 'make deps' first."; \
+		exit 1; \
+	fi; \
+	PROTO_DIR="$$("$(PKG_CONFIG)" --variable=pkgdatadir wayland-protocols 2>/dev/null || true)"; \
+	XDG_XML="$$PROTO_DIR/stable/xdg-shell/xdg-shell.xml"; \
+	if [ ! -f "$$XDG_XML" ]; then \
+		echo "[modernwm:error] wayland-protocols xdg-shell.xml not found. Run 'make deps' first."; \
+		exit 1; \
+	fi; \
+	WLR_PROTO_DIR="$$("$(PKG_CONFIG)" --variable=pkgdatadir wlr-protocols 2>/dev/null || true)"; \
+	LAYER_XML="$$WLR_PROTO_DIR/unstable/wlr-layer-shell-unstable-v1.xml"; \
+	if [ ! -f "$$LAYER_XML" ]; then \
+		LAYER_XML="src/compositor/protocols/wlr-layer-shell-unstable-v1.xml"; \
+	fi; \
+	mkdir -p build; \
+	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon)"; \
+	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo xkbcommon) -lm"; \
+	echo "[modernwm] Compiling Wayland layer-shell system menu (mmenu)..."; \
+	"$(CC)" $$BUILD_CFLAGS -o "$(MMENU_BIN)" $(MMENU_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
 
 mlock: $(MLOCK_BIN)
 
@@ -486,7 +518,7 @@ $(CFG_BIN): $(CFG_SRC) $(CFG_GUI_SRC)
 
 tui: config-cli
 
-native: compositor mbar mlock mnotify mshot mclip msandbox waykey config-cli
+native: compositor launcher mbar mmenu mlock mnotify mshot mclip msandbox waykey config-cli
 	@mkdir -p build && touch build/.native-stamp
 
 build: native
@@ -496,9 +528,9 @@ deps:
 
 install-native: native
 	install -Dm755 "$(COMP_BIN)" "$(DESTDIR)$(PREFIX)/bin/modernwm-compositor"
+	install -Dm755 "$(LAUNCHER_BIN)" "$(DESTDIR)$(PREFIX)/bin/modernwm-launcher"
 	install -Dm755 "$(MBAR_BIN)" "$(DESTDIR)$(PREFIX)/bin/mbar"
-	ln -sf mbar "$(DESTDIR)$(PREFIX)/bin/mmenu"
-	ln -sf mbar "$(DESTDIR)$(PREFIX)/bin/modernwm-launcher"
+	install -Dm755 "$(MMENU_BIN)" "$(DESTDIR)$(PREFIX)/bin/mmenu"
 	install -Dm755 "$(MLOCK_BIN)" "$(DESTDIR)$(PREFIX)/bin/mlock"
 	install -Dm755 "$(MNOTIFY_BIN)" "$(DESTDIR)$(PREFIX)/bin/mnotify"
 	install -Dm755 "$(MSHOT_BIN)" "$(DESTDIR)$(PREFIX)/bin/mshot"
@@ -633,9 +665,8 @@ test:
 		CRYPTO_CFLAGS="-DWAYKEY_USE_OPENSSL=1 $$("$(PKG_CONFIG)" --cflags libcrypto)"; \
 		CRYPTO_LIBS="$$("$(PKG_CONFIG)" --libs libcrypto)"; \
 	fi; \
-	"$(CC)" -std=c11 -O1 $$SAN_FLAGS -Wall -Wextra -Wno-unused-parameter -Werror $$CRYPTO_CFLAGS -Isrc/common -Isrc/compositor -Isrc/mbar -Isrc/waykey \
+	"$(CC)" -std=c11 -O1 $$SAN_FLAGS -Wall -Wextra -Wno-unused-parameter -Werror $$CRYPTO_CFLAGS -Isrc/common -Isrc/compositor -Isrc/waykey \
 		tests/test_modernwm.c src/common/modernwm-img.c $(COMMON_SRC) \
-		src/mbar/mbar_launcher.c \
 		src/waykey/waykey_common.c src/waykey/waykey_policy.c src/waykey/waykey_vault.c $$CRYPTO_LIBS -lm -o build/test_modernwm && \
 	if [ -n "$$SAN_FLAGS" ]; then \
 		ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 ./build/test_modernwm; \
@@ -644,7 +675,7 @@ test:
 	fi
 
 mutate:
-	@python3 tests/mutation/mutate.py
+	@python3 tests/run_mutation_tests.py
 
 tarball:
 	@tmpdir="$$(mktemp -d)"; \

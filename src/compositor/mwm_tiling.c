@@ -53,6 +53,7 @@ bool build_scene_backdrop(struct modernwm_server *server) {
       wlr_scene_tree_create(&server->scene->tree);
   server->windows_tree = wlr_scene_tree_create(&server->scene->tree);
   server->win_border_tree = wlr_scene_tree_create(&server->scene->tree);
+  server->hud_tree = wlr_scene_tree_create(&server->scene->tree);
   server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_TOP] =
       wlr_scene_tree_create(&server->scene->tree);
   server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY] =
@@ -61,7 +62,7 @@ bool build_scene_backdrop(struct modernwm_server *server) {
   server->lock_tree = wlr_scene_tree_create(&server->scene->tree);
 
   if (!server->bg_tree || !server->windows_tree || !server->win_border_tree ||
-      !server->drag_icon_tree || !server->lock_tree ||
+      !server->hud_tree || !server->drag_icon_tree || !server->lock_tree ||
       !server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND] ||
       !server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM] ||
       !server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_TOP] ||
@@ -88,6 +89,22 @@ bool build_scene_backdrop(struct modernwm_server *server) {
   wlr_scene_node_set_position(&server->win_border_scene_buf->node, 0, 0);
   wlr_scene_node_set_enabled(&server->win_border_scene_buf->node, false);
 
+  server->hud_scene_buf = wlr_scene_buffer_create(server->hud_tree, NULL);
+  if (!server->hud_scene_buf) return false;
+  wlr_scene_node_set_position(&server->hud_scene_buf->node, 0, 0);
+
+  server->menu_scene_buf = wlr_scene_buffer_create(server->hud_tree, NULL);
+  if (!server->menu_scene_buf) return false;
+  wlr_scene_node_set_enabled(&server->menu_scene_buf->node, false);
+
+  server->launcher_scene_buf = wlr_scene_buffer_create(server->hud_tree, NULL);
+  if (!server->launcher_scene_buf) return false;
+  wlr_scene_node_set_enabled(&server->launcher_scene_buf->node, false);
+
+  server->tooltip_scene_buf = wlr_scene_buffer_create(server->hud_tree, NULL);
+  if (!server->tooltip_scene_buf) return false;
+  wlr_scene_node_set_enabled(&server->tooltip_scene_buf->node, false);
+
   server->lock_bg_rect = wlr_scene_rect_create(server->lock_tree, 1600, 960, COL_VOID);
   if (!server->lock_bg_rect) return false;
   wlr_scene_node_set_position(&server->lock_bg_rect->node, 0, 0);
@@ -97,12 +114,12 @@ bool build_scene_backdrop(struct modernwm_server *server) {
   return true;
 }
 
-static bool rule_matches_planet(const struct modernwm_planet *planet,
+static bool rule_matches_window(const struct modernwm_window *window,
                                 const struct modernwm_window_rule *rule) {
-  if (!planet || !rule || !rule->match[0]) return false;
-  const char *app_id = planet_app_id(planet);
-  const char *t = planet_title_str(planet);
-  const char *title = (t && t[0]) ? t : planet->title;
+  if (!window || !rule || !rule->match[0]) return false;
+  const char *app_id = window_app_id(window);
+  const char *t = window_title_str(window);
+  const char *title = (t && t[0]) ? t : window->title;
   const char *kind_tag = "app";
   if (app_id && (ci_contains(app_id, "foot") || ci_contains(app_id, "alacritty") ||
                  ci_contains(app_id, "kitty") || ci_contains(app_id, "ptyxis"))) {
@@ -117,7 +134,7 @@ static bool rule_matches_planet(const struct modernwm_planet *planet,
       const char *lit = rule->regex_literals[i];
       if (strcmp(lit, "*") == 0) return true;
       if (rule->regex_valid[i]) {
-        const char *targets[4] = {app_id, title, planet->title, kind_tag};
+        const char *targets[4] = {app_id, title, window->title, kind_tag};
         for (int k = 0; k < 4; k++) {
           const char *subj = targets[k];
           if (subj && subj[0] &&
@@ -127,7 +144,7 @@ static bool rule_matches_planet(const struct modernwm_planet *planet,
         }
       } else if (lit[0] != '\0') {
         if (ci_contains(app_id, lit) || ci_contains(title, lit) ||
-            ci_contains(planet->title, lit) || strcasecmp(kind_tag, lit) == 0) {
+            ci_contains(window->title, lit) || strcasecmp(kind_tag, lit) == 0) {
           return true;
         }
       }
@@ -150,7 +167,7 @@ static bool rule_matches_planet(const struct modernwm_planet *planet,
       if (strcmp(tok, "*") == 0 ||
           ci_contains(app_id, tok) ||
           ci_contains(title, tok) ||
-          ci_contains(planet->title, tok) ||
+          ci_contains(window->title, tok) ||
           strcasecmp(kind_tag, tok) == 0) {
         return true;
       }
@@ -160,8 +177,8 @@ static bool rule_matches_planet(const struct modernwm_planet *planet,
   return false;
 }
 
-static void resolve_planet_window_fx(const struct modernwm_server *server,
-                                     const struct modernwm_planet *planet,
+static void resolve_window_fx(const struct modernwm_server *server,
+                                     const struct modernwm_window *window,
                                      struct modernwm_tile_rect *r) {
   int rounding = server->deco_rounding;
   int border_sz = server->deco_border_size;
@@ -173,7 +190,7 @@ static void resolve_planet_window_fx(const struct modernwm_server *server,
 
   for (int i = 0; i < server->deco_rule_count; i++) {
     const struct modernwm_window_rule *rule = &server->deco_rules[i];
-    if (!rule_matches_planet(planet, rule)) continue;
+    if (!rule_matches_window(window, rule)) continue;
     if (rule->rounding >= 0) rounding = rule->rounding;
     if (rule->border_size >= 0) border_sz = rule->border_size;
     if (rule->shadow == 1) shadow = true;
@@ -213,10 +230,13 @@ void get_usable_work_area(struct modernwm_server *server,
   get_primary_output_box(server, &out_box, NULL);
   int ow = out_box.width > 0 ? out_box.width : 1600;
   int oh = out_box.height > 0 ? out_box.height : 960;
+  bool builtin_hud = server->status_bar_enabled && !server->external_mbar_mapped;
+  int hud_reserved = builtin_hud ? modernwm_hud_reserved_h(server) : 0;
   int area_x = out_box.x;
-  int area_y = out_box.y;
+  int area_y = out_box.y +
+               ((builtin_hud && !server->status_bar_bottom) ? hud_reserved : 0);
   int area_w = ow;
-  int area_h = oh;
+  int area_h = oh - hud_reserved;
   if (area_h < 120) area_h = 120;
 
   struct modernwm_output *prim = get_primary_output(server);
@@ -240,7 +260,7 @@ void get_usable_work_area(struct modernwm_server *server,
 }
 
 void compute_initial_tile_box(struct modernwm_server *server,
-                                     struct modernwm_planet *new_planet,
+                                     struct modernwm_window *new_window,
                                      int *out_w, int *out_h) {
   int ax = 0, ay = 0, aw = 1600, ah = 960;
   get_usable_work_area(server, &ax, &ay, &aw, &ah, NULL, NULL);
@@ -254,10 +274,10 @@ void compute_initial_tile_box(struct modernwm_server *server,
   if (uh < 180) uh = 180;
 
   int tiled_cnt = 1;
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
-    if (p != new_planet && p->mapped && !p->is_override_redirect &&
-        !p->is_floating && p->workspace_idx == new_planet->workspace_idx) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
+    if (p != new_window && p->mapped && !p->is_override_redirect &&
+        !p->is_floating && p->workspace_idx == new_window->workspace_idx) {
       tiled_cnt++;
     }
   }
@@ -377,7 +397,7 @@ static void apply_scene_tree_opacity(struct wlr_scene_node *node, float opacity)
   }
 }
 
-static float compute_planet_surface_opacity(const struct modernwm_server *server,
+static float compute_window_surface_opacity(const struct modernwm_server *server,
                                             const struct modernwm_tile_rect *r) {
   double op = r->opacity;
   if (r->glass_enabled && op >= 0.95) {
@@ -393,39 +413,39 @@ static float compute_planet_surface_opacity(const struct modernwm_server *server
   return (float)op;
 }
 
-void sync_planet_surface_opacity(const struct modernwm_server *server,
-                                        struct modernwm_planet *planet) {
-  if (!server || !planet || !planet->scene_tree) return;
+void sync_window_surface_opacity(const struct modernwm_server *server,
+                                        struct modernwm_window *window) {
+  if (!server || !window || !window->scene_tree) return;
   struct modernwm_tile_rect fx = {0};
-  fx.planet = planet;
-  fx.focused = (planet == server->focused_planet);
-  fx.hovered = (planet == server->hovered_planet);
-  resolve_planet_window_fx(server, planet, &fx);
-  apply_scene_tree_opacity(&planet->scene_tree->node,
-                           compute_planet_surface_opacity(server, &fx));
+  fx.window = window;
+  fx.focused = (window == server->focused_window);
+  fx.hovered = (window == server->hovered_window);
+  resolve_window_fx(server, window, &fx);
+  apply_scene_tree_opacity(&window->scene_tree->node,
+                           compute_window_surface_opacity(server, &fx));
 }
 
-static void apply_planet_box_now(struct modernwm_server *server,
-                                 struct modernwm_planet *planet,
+static void apply_window_box_now(struct modernwm_server *server,
+                                 struct modernwm_window *window,
                                  int x, int y, int w, int h,
                                  bool focused, bool floating) {
   if (w < 160) w = 160;
   if (h < 120) h = 120;
-  planet->tile_x = x;
-  planet->tile_y = y;
-  planet->tile_w = w;
-  planet->tile_h = h;
-  planet->has_tile_rect = true;
+  window->tile_x = x;
+  window->tile_y = y;
+  window->tile_w = w;
+  window->tile_h = h;
+  window->has_tile_rect = true;
 
-  wlr_scene_node_set_enabled(&planet->scene_tree->node, true);
-  wlr_scene_node_set_position(&planet->scene_tree->node, x, y);
-  planet_update_clip(planet);
+  wlr_scene_node_set_enabled(&window->scene_tree->node, true);
+  wlr_scene_node_set_position(&window->scene_tree->node, x, y);
+  window_update_clip(window);
 
   int fx_w = w;
   int fx_h = h;
   if (floating) {
     struct wlr_box geo = {0};
-    planet_get_box(planet, &geo);
+    window_get_box(window, &geo);
     if (geo.width >= 60 && geo.height >= 40) {
       fx_w = geo.width;
       fx_h = geo.height;
@@ -437,99 +457,99 @@ static void apply_planet_box_now(struct modernwm_server *server,
   if (server->visible_tile_count < 64) {
     r = &server->visible_tiles[server->visible_tile_count++];
   }
-  r->planet = planet;
+  r->window = window;
   r->x = x;
   r->y = y;
   r->w = fx_w;
   r->h = fx_h;
   r->focused = focused;
-  r->hovered = (planet == server->hovered_planet);
+  r->hovered = (window == server->hovered_window);
   r->floating = floating;
-  r->sandboxed = planet->is_sandboxed;
-  if (planet->is_sandboxed) {
-    if (planet->workspace_idx >= 0 && planet->workspace_idx < server->workspace_count &&
-        server->workspaces[planet->workspace_idx].sandbox.mode != MWM_SANDBOX_OFF) {
-      r->sandbox_mode = server->workspaces[planet->workspace_idx].sandbox.mode;
+  r->sandboxed = window->is_sandboxed;
+  if (window->is_sandboxed) {
+    if (window->workspace_idx >= 0 && window->workspace_idx < server->workspace_count &&
+        server->workspaces[window->workspace_idx].sandbox.mode != MWM_SANDBOX_OFF) {
+      r->sandbox_mode = server->workspaces[window->workspace_idx].sandbox.mode;
     } else {
       r->sandbox_mode = MWM_SANDBOX_EPHEMERAL;
     }
   } else {
     r->sandbox_mode = MWM_SANDBOX_OFF;
   }
-  resolve_planet_window_fx(server, planet, r);
-  apply_scene_tree_opacity(&planet->scene_tree->node,
-                           compute_planet_surface_opacity(server, r));
+  resolve_window_fx(server, window, r);
+  apply_scene_tree_opacity(&window->scene_tree->node,
+                           compute_window_surface_opacity(server, r));
 }
 
-static bool stage_planet_box(struct modernwm_server *server,
-                             struct modernwm_planet *planet,
+static bool stage_window_box(struct modernwm_server *server,
+                             struct modernwm_window *window,
                              int x, int y, int w, int h,
                              bool focused, bool floating) {
   if (w < 160) w = 160;
   if (h < 120) h = 120;
   bool tiled = server->autotile_enabled && !floating;
-  bool prev_waiting = server->layout_tx_active && planet->tx_waiting_ack;
-  uint32_t prev_serial = planet->tx_configure_serial;
+  bool prev_waiting = server->layout_tx_active && window->tx_waiting_ack;
+  uint32_t prev_serial = window->tx_configure_serial;
 #ifdef MODERNWM_HAS_XWAYLAND
-  int prev_orig_w = planet->tx_orig_w;
-  int prev_orig_h = planet->tx_orig_h;
+  int prev_orig_w = window->tx_orig_w;
+  int prev_orig_h = window->tx_orig_h;
 #endif
-  bool same_cfg = (planet->has_cfg && planet->last_cfg_w == w &&
-                   planet->last_cfg_h == h && planet->last_cfg_tiled == tiled);
+  bool same_cfg = (window->has_cfg && window->last_cfg_w == w &&
+                   window->last_cfg_h == h && window->last_cfg_tiled == tiled);
 
-  planet->tx_has_pending = true;
-  planet->tx_pending_enabled = true;
-  planet->tx_x = x;
-  planet->tx_y = y;
-  planet->tx_w = w;
-  planet->tx_h = h;
-  planet->tx_focused = focused;
-  planet->tx_floating = floating;
-  planet->tx_waiting_ack = false;
-  planet->tx_configure_serial = 0;
+  window->tx_has_pending = true;
+  window->tx_pending_enabled = true;
+  window->tx_x = x;
+  window->tx_y = y;
+  window->tx_w = w;
+  window->tx_h = h;
+  window->tx_focused = focused;
+  window->tx_floating = floating;
+  window->tx_waiting_ack = false;
+  window->tx_configure_serial = 0;
 
-  if (!planet->is_xwayland && planet->xdg_toplevel) {
+  if (!window->is_xwayland && window->xdg_toplevel) {
     if (prev_waiting && same_cfg && prev_serial != 0 &&
         tiled && server->drag_mode == MODERNWM_DRAG_NONE) {
       struct wlr_box cur_geo = {0};
-      modernwm_xdg_surface_get_geometry(planet->xdg_toplevel->base, &cur_geo);
+      modernwm_xdg_surface_get_geometry(window->xdg_toplevel->base, &cur_geo);
       if (cur_geo.width != w || cur_geo.height != h) {
-        planet->tx_configure_serial = prev_serial;
-        planet->tx_waiting_ack = true;
+        window->tx_configure_serial = prev_serial;
+        window->tx_waiting_ack = true;
         return true;
       }
-      planet->tx_frame_done_sent = false;
+      window->tx_frame_done_sent = false;
       return false;
     }
 
-    uint32_t serial = planet_configure_box(planet, x, y, w, h, tiled);
+    uint32_t serial = window_configure_box(window, x, y, w, h, tiled);
     if (serial != 0 && tiled && server->drag_mode == MODERNWM_DRAG_NONE) {
       struct wlr_box cur_geo = {0};
-      modernwm_xdg_surface_get_geometry(planet->xdg_toplevel->base, &cur_geo);
+      modernwm_xdg_surface_get_geometry(window->xdg_toplevel->base, &cur_geo);
       if (cur_geo.width != w || cur_geo.height != h) {
-        planet->tx_configure_serial = serial;
-        planet->tx_waiting_ack = true;
-        planet->tx_frame_done_sent = false;
+        window->tx_configure_serial = serial;
+        window->tx_waiting_ack = true;
+        window->tx_frame_done_sent = false;
         return true;
       }
     }
-    planet->tx_frame_done_sent = false;
+    window->tx_frame_done_sent = false;
     return false;
   }
 
-  planet_configure_box(planet, x, y, w, h, tiled);
+  window_configure_box(window, x, y, w, h, tiled);
 #ifdef MODERNWM_HAS_XWAYLAND
-  if (planet->is_xwayland && planet->xwayland_surface && tiled &&
+  if (window->is_xwayland && window->xwayland_surface && tiled &&
       server->drag_mode == MODERNWM_DRAG_NONE) {
     bool fixed_size = false;
-    if (planet->xwayland_surface->size_hints) {
-      int min_w = planet->xwayland_surface->size_hints->min_width;
-      int max_w = planet->xwayland_surface->size_hints->max_width;
-      int min_h = planet->xwayland_surface->size_hints->min_height;
-      int max_h = planet->xwayland_surface->size_hints->max_height;
+    if (window->xwayland_surface->size_hints) {
+      int min_w = window->xwayland_surface->size_hints->min_width;
+      int max_w = window->xwayland_surface->size_hints->max_width;
+      int min_h = window->xwayland_surface->size_hints->min_height;
+      int max_h = window->xwayland_surface->size_hints->max_height;
       bool has_minmax = true;
 #ifdef MODERNWM_HAS_XCB_WM
-      has_minmax = ((planet->xwayland_surface->size_hints->flags &
+      has_minmax = ((window->xwayland_surface->size_hints->flags &
                      (XCB_ICCCM_SIZE_HINT_P_MIN_SIZE | XCB_ICCCM_SIZE_HINT_P_MAX_SIZE)) ==
                     (XCB_ICCCM_SIZE_HINT_P_MIN_SIZE | XCB_ICCCM_SIZE_HINT_P_MAX_SIZE));
 #endif
@@ -539,24 +559,24 @@ static bool stage_planet_box(struct modernwm_server *server,
     }
     if (!fixed_size) {
       struct wlr_box cur_geo = {0};
-      planet_get_box(planet, &cur_geo);
+      window_get_box(window, &cur_geo);
       if (cur_geo.width > 0 && cur_geo.height > 0 &&
           (cur_geo.width != w || cur_geo.height != h)) {
         if (prev_waiting && same_cfg) {
-          planet->tx_orig_w = prev_orig_w;
-          planet->tx_orig_h = prev_orig_h;
+          window->tx_orig_w = prev_orig_w;
+          window->tx_orig_h = prev_orig_h;
         } else {
-          planet->tx_orig_w = cur_geo.width;
-          planet->tx_orig_h = cur_geo.height;
+          window->tx_orig_w = cur_geo.width;
+          window->tx_orig_h = cur_geo.height;
         }
-        planet->tx_waiting_ack = true;
-        planet->tx_frame_done_sent = false;
+        window->tx_waiting_ack = true;
+        window->tx_frame_done_sent = false;
         return true;
       }
     }
   }
 #endif
-  planet->tx_frame_done_sent = false;
+  window->tx_frame_done_sent = false;
   return false;
 }
 
@@ -574,8 +594,8 @@ void commit_layout_transaction(struct modernwm_server *server) {
   get_primary_output_box(server, &out_box, NULL);
 
   /* First apply non-floating tiled windows in stable list order, then floating on top */
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
     p->tx_waiting_ack = false;
     p->tx_configure_serial = 0;
     p->tx_frame_done_sent = false;
@@ -588,30 +608,30 @@ void commit_layout_transaction(struct modernwm_server *server) {
       continue;
     }
     if (!p->tx_floating) {
-      apply_planet_box_now(server, p, p->tx_x, p->tx_y, p->tx_w, p->tx_h,
+      apply_window_box_now(server, p, p->tx_x, p->tx_y, p->tx_w, p->tx_h,
                            p->tx_focused, false);
       p->tx_has_pending = false;
     }
   }
 
-  wl_list_for_each(p, &server->planets, link) {
+  wl_list_for_each(p, &server->windows, link) {
     if (!p->tx_has_pending) continue;
     if (p->mapped && p->tx_pending_enabled && p->tx_floating) {
-      apply_planet_box_now(server, p, p->tx_x, p->tx_y, p->tx_w, p->tx_h,
+      apply_window_box_now(server, p, p->tx_x, p->tx_y, p->tx_w, p->tx_h,
                            p->tx_focused, true);
       wlr_scene_node_raise_to_top(&p->scene_tree->node);
     }
     p->tx_has_pending = false;
   }
 
-  if (server->focused_planet && server->focused_planet->mapped &&
-      server->focused_planet->scene_tree &&
-      server->focused_planet->scene_tree->node.enabled) {
-    wlr_scene_node_raise_to_top(&server->focused_planet->scene_tree->node);
+  if (server->focused_window && server->focused_window->mapped &&
+      server->focused_window->scene_tree &&
+      server->focused_window->scene_tree->node.enabled) {
+    wlr_scene_node_raise_to_top(&server->focused_window->scene_tree->node);
   }
 
 #ifdef MODERNWM_HAS_XWAYLAND
-  wl_list_for_each(p, &server->planets, link) {
+  wl_list_for_each(p, &server->windows, link) {
     if (p->mapped && p->is_override_redirect && p->xwayland_surface && p->scene_tree) {
       wlr_scene_node_set_enabled(&p->scene_tree->node, true);
       wlr_scene_node_set_position(&p->scene_tree->node,
@@ -642,13 +662,14 @@ void commit_layout_transaction(struct modernwm_server *server) {
       server->win_fx_dirty = true;
     }
   }
+  server->hud_dirty = true;
   schedule_all_outputs_frame(server);
 }
 
 void maybe_finish_layout_transaction(struct modernwm_server *server) {
   if (!server || !server->layout_tx_active) return;
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
     if (p->tx_waiting_ack) {
       return;
     }
@@ -664,7 +685,7 @@ int layout_tx_timer_cb(void *data) {
   return 0;
 }
 
-void arrange_tiled_planets(struct modernwm_server *server) {
+void arrange_tiled_windows(struct modernwm_server *server) {
   struct wlr_box out_box = {0};
   get_primary_output_box(server, &out_box, NULL);
   int ax = 0, ay = 0, aw = 1600, ah = 960;
@@ -687,13 +708,13 @@ void arrange_tiled_planets(struct modernwm_server *server) {
   if (uw < 240) uw = 240;
   if (uh < 180) uh = 180;
 
-  struct modernwm_planet *tiled[64];
+  struct modernwm_window *tiled[64];
   int tiled_cnt = 0;
-  struct modernwm_planet *floating[64];
+  struct modernwm_window *floating[64];
   int float_cnt = 0;
 
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
     p->tx_has_pending = false;
     p->tx_pending_enabled = false;
     if (!p->mapped) {
@@ -737,17 +758,17 @@ void arrange_tiled_planets(struct modernwm_server *server) {
 
   if (tiled_cnt > 0) {
     if (server->monocle_fullscreen || server->tiling_layout == MODERNWM_LAYOUT_MONOCLE) {
-      struct modernwm_planet *monocle_p = tiled[0];
+      struct modernwm_window *monocle_p = tiled[0];
       for (int i = 0; i < tiled_cnt; i++) {
-        if (tiled[i] == server->focused_planet) {
+        if (tiled[i] == server->focused_window) {
           monocle_p = tiled[i];
           break;
         }
       }
       for (int i = 0; i < tiled_cnt; i++) {
         if (tiled[i] == monocle_p) {
-          if (stage_planet_box(server, tiled[i], ux, uy, uw, uh,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], ux, uy, uw, uh,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
         } else {
@@ -760,8 +781,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
       }
     } else if (server->tiling_layout == MODERNWM_LAYOUT_MASTER) {
       if (tiled_cnt == 1) {
-        if (stage_planet_box(server, tiled[0], ux, uy, uw, uh,
-                             tiled[0] == server->focused_planet, false)) {
+        if (stage_window_box(server, tiled[0], ux, uy, uw, uh,
+                             tiled[0] == server->focused_window, false)) {
           any_waiting_ack = true;
         }
       } else {
@@ -769,8 +790,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
         if (mw < 200) mw = 200;
         if (mw > uw - g_in - 180) mw = uw - g_in - 180;
         if (mw < 200) mw = 200;
-        if (stage_planet_box(server, tiled[0], ux, uy, mw, uh,
-                             tiled[0] == server->focused_planet, false)) {
+        if (stage_window_box(server, tiled[0], ux, uy, mw, uh,
+                             tiled[0] == server->focused_window, false)) {
           any_waiting_ack = true;
         }
 
@@ -783,8 +804,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
         int sy = uy;
         for (int i = 1; i < tiled_cnt; i++) {
           int h = (i == tiled_cnt - 1) ? (uy + uh - sy) : each_h;
-          if (stage_planet_box(server, tiled[i], sx, sy, sw, h,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], sx, sy, sw, h,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
           sy += h + g_in;
@@ -792,8 +813,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
       }
     } else if (server->tiling_layout == MODERNWM_LAYOUT_CENTERED_MASTER) {
       if (tiled_cnt == 1) {
-        if (stage_planet_box(server, tiled[0], ux, uy, uw, uh,
-                             tiled[0] == server->focused_planet, false)) {
+        if (stage_window_box(server, tiled[0], ux, uy, uw, uh,
+                             tiled[0] == server->focused_window, false)) {
           any_waiting_ack = true;
         }
       } else if (tiled_cnt == 2) {
@@ -801,14 +822,14 @@ void arrange_tiled_planets(struct modernwm_server *server) {
         if (mw < 200) mw = 200;
         if (mw > uw - g_in - 180) mw = uw - g_in - 180;
         if (mw < 200) mw = 200;
-        if (stage_planet_box(server, tiled[0], ux, uy, mw, uh,
-                             tiled[0] == server->focused_planet, false)) {
+        if (stage_window_box(server, tiled[0], ux, uy, mw, uh,
+                             tiled[0] == server->focused_window, false)) {
           any_waiting_ack = true;
         }
         int sw = uw - mw - g_in;
         if (sw < 160) sw = 160;
-        if (stage_planet_box(server, tiled[1], ux + mw + g_in, uy, sw, uh,
-                             tiled[1] == server->focused_planet, false)) {
+        if (stage_window_box(server, tiled[1], ux + mw + g_in, uy, sw, uh,
+                             tiled[1] == server->focused_window, false)) {
           any_waiting_ack = true;
         }
       } else {
@@ -822,8 +843,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
         int rw_side = side_total - lw;
         int mx = ux + lw + g_in;
         int rx_side = mx + mw + g_in;
-        if (stage_planet_box(server, tiled[0], mx, uy, mw, uh,
-                             tiled[0] == server->focused_planet, false)) {
+        if (stage_window_box(server, tiled[0], mx, uy, mw, uh,
+                             tiled[0] == server->focused_window, false)) {
           any_waiting_ack = true;
         }
 
@@ -839,16 +860,16 @@ void arrange_tiled_planets(struct modernwm_server *server) {
         for (int i = 1; i < tiled_cnt; i++) {
           if (i % 2 == 1) {
             int h = (ri == right_cnt - 1) ? (uy + uh - ry_s) : r_each;
-            if (stage_planet_box(server, tiled[i], rx_side, ry_s, rw_side, h,
-                                 tiled[i] == server->focused_planet, false)) {
+            if (stage_window_box(server, tiled[i], rx_side, ry_s, rw_side, h,
+                                 tiled[i] == server->focused_window, false)) {
               any_waiting_ack = true;
             }
             ry_s += h + g_in;
             ri++;
           } else {
             int h = (li == left_cnt - 1) ? (uy + uh - ly) : l_each;
-            if (stage_planet_box(server, tiled[i], ux, ly, lw, h,
-                                 tiled[i] == server->focused_planet, false)) {
+            if (stage_window_box(server, tiled[i], ux, ly, lw, h,
+                                 tiled[i] == server->focused_window, false)) {
               any_waiting_ack = true;
             }
             ly += h + g_in;
@@ -868,8 +889,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
       for (int i = 0; i < tiled_cnt; i++) {
         int w = (i == tiled_cnt - 1) ? (ux + uw - cx) : each_w;
         if (w < 160) w = 160;
-        if (stage_planet_box(server, tiled[i], cx, uy, w, uh,
-                             tiled[i] == server->focused_planet, false)) {
+        if (stage_window_box(server, tiled[i], cx, uy, w, uh,
+                             tiled[i] == server->focused_window, false)) {
           any_waiting_ack = true;
         }
         cx += w + g_in;
@@ -881,8 +902,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
       int rx = ux, ry = uy, rw = uw, rh = uh;
       for (int i = 0; i < tiled_cnt; i++) {
         if (i == tiled_cnt - 1) {
-          if (stage_planet_box(server, tiled[i], rx, ry, rw, rh,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], rx, ry, rw, rh,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
           break;
@@ -891,8 +912,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
         if (dir == 0) {
           int w1 = (int)llround((double)(rw - g_in) * ratio);
           if (w1 < 160) w1 = (rw - g_in) / 2;
-          if (stage_planet_box(server, tiled[i], rx, ry, w1, rh,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], rx, ry, w1, rh,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
           rx += w1 + g_in;
@@ -901,8 +922,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
         } else if (dir == 1) {
           int h1 = (int)llround((double)(rh - g_in) * ratio);
           if (h1 < 120) h1 = (rh - g_in) / 2;
-          if (stage_planet_box(server, tiled[i], rx, ry, rw, h1,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], rx, ry, rw, h1,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
           ry += h1 + g_in;
@@ -912,8 +933,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
           int w1 = (int)llround((double)(rw - g_in) * ratio);
           if (w1 < 160) w1 = (rw - g_in) / 2;
           int rem_w = rw - w1 - g_in;
-          if (stage_planet_box(server, tiled[i], rx + rem_w + g_in, ry, w1, rh,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], rx + rem_w + g_in, ry, w1, rh,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
           rw = rem_w;
@@ -922,8 +943,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
           int h1 = (int)llround((double)(rh - g_in) * ratio);
           if (h1 < 120) h1 = (rh - g_in) / 2;
           int rem_h = rh - h1 - g_in;
-          if (stage_planet_box(server, tiled[i], rx, ry + rem_h + g_in, rw, h1,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], rx, ry + rem_h + g_in, rw, h1,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
           rh = rem_h;
@@ -935,14 +956,14 @@ void arrange_tiled_planets(struct modernwm_server *server) {
       int rx = ux, ry = uy, rw = uw, rh = uh;
       for (int i = 0; i < tiled_cnt; i++) {
         if (i == tiled_cnt - 1) {
-          if (stage_planet_box(server, tiled[i], rx, ry, rw, rh,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], rx, ry, rw, rh,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
         } else if (rw >= rh) {
           int w1 = (rw - g_in) / 2;
-          if (stage_planet_box(server, tiled[i], rx, ry, w1, rh,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], rx, ry, w1, rh,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
           rx += w1 + g_in;
@@ -950,8 +971,8 @@ void arrange_tiled_planets(struct modernwm_server *server) {
           if (rw < 160) rw = 160;
         } else {
           int h1 = (rh - g_in) / 2;
-          if (stage_planet_box(server, tiled[i], rx, ry, rw, h1,
-                               tiled[i] == server->focused_planet, false)) {
+          if (stage_window_box(server, tiled[i], rx, ry, rw, h1,
+                               tiled[i] == server->focused_window, false)) {
             any_waiting_ack = true;
           }
           ry += h1 + g_in;
@@ -963,7 +984,7 @@ void arrange_tiled_planets(struct modernwm_server *server) {
   }
 
   for (int i = 0; i < float_cnt; i++) {
-    struct modernwm_planet *fp = floating[i];
+    struct modernwm_window *fp = floating[i];
     if (fp->float_box.width <= 0 || fp->float_box.height <= 0) {
       int fw = (int)(aw * 0.68);
       int fh = (int)(usable_h * 0.72);
@@ -974,10 +995,10 @@ void arrange_tiled_planets(struct modernwm_server *server) {
       fp->float_box.width = fw;
       fp->float_box.height = fh;
     }
-    stage_planet_box(server, fp,
+    stage_window_box(server, fp,
                      fp->float_box.x, fp->float_box.y,
                      fp->float_box.width, fp->float_box.height,
-                     fp == server->focused_planet, true);
+                     fp == server->focused_window, true);
   }
 
   if (any_waiting_ack && server->layout_tx_timer) {
@@ -1003,9 +1024,9 @@ void arrange_tiled_planets(struct modernwm_server *server) {
 
     struct timespec now_ts;
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
-    wl_list_for_each(p, &server->planets, link) {
+    wl_list_for_each(p, &server->windows, link) {
       if (p->tx_waiting_ack) {
-        struct wlr_surface *s = planet_surface(p);
+        struct wlr_surface *s = window_surface(p);
         if (s) {
           wlr_surface_send_frame_done(s, &now_ts);
         }
@@ -1017,10 +1038,10 @@ void arrange_tiled_planets(struct modernwm_server *server) {
   commit_layout_transaction(server);
 }
 
-void focus_planet(struct modernwm_server *server, struct modernwm_planet *planet) {
-  if (planet && planet->is_override_redirect) {
-    struct wlr_surface *ors = planet_surface(planet);
-    if (ors && !server->session_locked) {
+void focus_window(struct modernwm_server *server, struct modernwm_window *window) {
+  if (window && window->is_override_redirect) {
+    struct wlr_surface *ors = window_surface(window);
+    if (ors && !server->session_locked && !server->sys_menu_open && !server->launcher_open) {
       struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
       if (kb) {
         wlr_seat_keyboard_notify_enter(server->seat, ors,
@@ -1030,13 +1051,13 @@ void focus_planet(struct modernwm_server *server, struct modernwm_planet *planet
     return;
   }
 
-  struct modernwm_planet *prev = server->focused_planet;
-  if (planet && planet == prev) {
-    if (planet->is_floating && planet->scene_tree) {
-      wlr_scene_node_raise_to_top(&planet->scene_tree->node);
+  struct modernwm_window *prev = server->focused_window;
+  if (window && window == prev) {
+    if (window->is_floating && window->scene_tree) {
+      wlr_scene_node_raise_to_top(&window->scene_tree->node);
     }
-    struct wlr_surface *surf = planet_surface(planet);
-    if (surf && !server->session_locked &&
+    struct wlr_surface *surf = window_surface(window);
+    if (surf && !server->session_locked && !server->sys_menu_open && !server->launcher_open &&
         server->seat->keyboard_state.focused_surface != surf) {
       struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
       if (kb) {
@@ -1047,14 +1068,14 @@ void focus_planet(struct modernwm_server *server, struct modernwm_planet *planet
     return;
   }
 
-  if (prev && prev != planet) {
-    planet_set_activated(prev, false);
+  if (prev && prev != window) {
+    window_set_activated(prev, false);
   }
 
-  server->focused_planet = planet;
+  server->focused_window = window;
 
-  if (!planet) {
-    arrange_tiled_planets(server);
+  if (!window) {
+    arrange_tiled_windows(server);
     mwm_clipboard_sync_for_focus(server, NULL);
     if (!server->session_locked) {
       wlr_seat_keyboard_notify_clear_focus(server->seat);
@@ -1065,17 +1086,17 @@ void focus_planet(struct modernwm_server *server, struct modernwm_planet *planet
     return;
   }
 
-  if (planet->workspace_idx >= 0 &&
-      planet->workspace_idx < server->workspace_count) {
-    server->active_workspace_idx = planet->workspace_idx;
+  if (window->workspace_idx >= 0 &&
+      window->workspace_idx < server->workspace_count) {
+    server->active_workspace_idx = window->workspace_idx;
   }
 
-  arrange_tiled_planets(server);
+  arrange_tiled_windows(server);
 
-  planet_set_activated(planet, true);
-  mwm_clipboard_sync_for_focus(server, planet);
-  struct wlr_surface *surf = planet_surface(planet);
-  if (surf && !server->session_locked) {
+  window_set_activated(window, true);
+  mwm_clipboard_sync_for_focus(server, window);
+  struct wlr_surface *surf = window_surface(window);
+  if (surf && !server->session_locked && !server->sys_menu_open && !server->launcher_open) {
     struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
     if (kb && server->seat->keyboard_state.focused_surface != surf) {
       wlr_seat_keyboard_notify_enter(server->seat, surf,
@@ -1088,10 +1109,10 @@ void focus_planet(struct modernwm_server *server, struct modernwm_planet *planet
 }
 
 void cycle_workspace_windows(struct modernwm_server *server, int dir) {
-  struct modernwm_planet *candidates[64];
+  struct modernwm_window *candidates[64];
   int count = 0;
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
     if (p->mapped && !p->is_override_redirect &&
         p->workspace_idx == server->active_workspace_idx) {
       if (count < 64) candidates[count++] = p;
@@ -1101,13 +1122,13 @@ void cycle_workspace_windows(struct modernwm_server *server, int dir) {
 
   int cur = 0;
   for (int i = 0; i < count; i++) {
-    if (candidates[i] == server->focused_planet) {
+    if (candidates[i] == server->focused_window) {
       cur = i;
       break;
     }
   }
   int next_idx = (cur + (dir >= 0 ? 1 : -1) + count) % count;
-  focus_planet(server, candidates[next_idx]);
+  focus_window(server, candidates[next_idx]);
 }
 
 void switch_to_workspace(struct modernwm_server *server, int ws_idx) {
@@ -1119,20 +1140,21 @@ void switch_to_workspace(struct modernwm_server *server, int ws_idx) {
   }
   server->active_workspace_idx = ws_idx;
   server->monocle_fullscreen = false;
+  server->hud_dirty = true;
 
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
     if (p->mapped && !p->is_override_redirect && p->workspace_idx == ws_idx) {
-      focus_planet(server, p);
+      focus_window(server, p);
       return;
     }
   }
-  focus_planet(server, NULL);
+  focus_window(server, NULL);
 }
 
 void move_focused_to_workspace(struct modernwm_server *server, int ws_idx) {
   if (!server || ws_idx < 0 || ws_idx >= server->workspace_count) return;
-  struct modernwm_planet *p = server->focused_planet;
+  struct modernwm_window *p = server->focused_window;
   if (!p || !p->mapped || p->is_override_redirect) return;
   if (p->workspace_idx == ws_idx) return;
 
@@ -1145,16 +1167,17 @@ void move_focused_to_workspace(struct modernwm_server *server, int ws_idx) {
   int old_ws = p->workspace_idx;
   p->workspace_idx = ws_idx;
   server->monocle_fullscreen = false;
+  server->hud_dirty = true;
 
-  struct modernwm_planet *next = NULL;
-  struct modernwm_planet *it;
-  wl_list_for_each(it, &server->planets, link) {
+  struct modernwm_window *next = NULL;
+  struct modernwm_window *it;
+  wl_list_for_each(it, &server->windows, link) {
     if (it != p && it->mapped && !it->is_override_redirect && it->workspace_idx == old_ws) {
       next = it;
       break;
     }
   }
-  focus_planet(server, next);
+  focus_window(server, next);
 }
 
 bool mwm_pid_in_foreign_user_ns(pid_t pid) {
@@ -1382,10 +1405,10 @@ static void sandbox_terminate_workspace_procs(struct modernwm_server *server, in
   struct modernwm_workspace *ws = &server->workspaces[ws_idx];
 
   /* Close both mapped and unmapped windows owned by this sandbox workspace */
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
     if (p->is_sandboxed && (p->sandbox_ws_idx == ws_idx || p->workspace_idx == ws_idx)) {
-      planet_send_close(p);
+      window_send_close(p);
     }
   }
 
@@ -1489,6 +1512,7 @@ bool mwm_workspace_set_sandbox(struct modernwm_server *server, int ws_idx,
     mwm_sandbox_policy_init(&ws->sandbox, ws_idx, MWM_SANDBOX_OFF);
     if (server->clip_owner_ws == ws_idx) server->clip_owner_ws = -1;
     if (server->primary_owner_ws == ws_idx) server->primary_owner_ws = -1;
+    server->hud_dirty = true;
     server->win_fx_dirty = true;
     wake_compositor_loop(server);
     return true;
@@ -1515,6 +1539,7 @@ bool mwm_workspace_set_sandbox(struct modernwm_server *server, int ws_idx,
   if (server->event_loop) {
     (void)sandbox_bind_workspace_socket(server, ws_idx);
   }
+  server->hud_dirty = true;
   server->win_fx_dirty = true;
   wake_compositor_loop(server);
   return true;
@@ -1535,6 +1560,7 @@ bool mwm_workspace_wipe_sandbox(struct modernwm_server *server, int ws_idx) {
       }
     }
   }
+  server->hud_dirty = true;
   wake_compositor_loop(server);
   return ok;
 }
@@ -1553,11 +1579,11 @@ void mwm_workspace_cleanup_all_sandboxes(struct modernwm_server *server) {
   }
 }
 
-void refresh_planet_title(struct modernwm_planet *planet) {
-  const char *t = planet_title_str(planet);
-  const char *aid = planet_app_id(planet);
+void refresh_window_title(struct modernwm_window *window) {
+  const char *t = window_title_str(window);
+  const char *aid = window_app_id(window);
   const char *src = (t && t[0]) ? t : ((aid && aid[0]) ? aid : "window");
-  snprintf(planet->title, sizeof(planet->title), "%.24s", src);
+  snprintf(window->title, sizeof(window->title), "%.24s", src);
 }
 
 void update_desktop_scene(struct modernwm_server *server) {
@@ -1569,6 +1595,7 @@ void update_desktop_scene(struct modernwm_server *server) {
   int out_h = out_box.height > 0 ? out_box.height : 960;
   long long now_ms = get_monotonic_ms();
 
+  poll_system_metrics(server);
   if (server->backdrop_rect) {
     struct wlr_box bg = server->layout_box;
     if (bg.width <= 0 || bg.height <= 0) {
@@ -1622,6 +1649,109 @@ void update_desktop_scene(struct modernwm_server *server) {
       server->last_win_fx_render_ms = now_ms;
     }
   }
+
+  bool show_hud = server->status_bar_enabled && !server->external_mbar_mapped &&
+                  (!server->monocle_fullscreen ||
+                   server->sys_menu_open || server->launcher_open);
+  if (server->hud_scene_buf && server->hud_scene_buf->node.enabled != show_hud) {
+    wlr_scene_node_set_enabled(&server->hud_scene_buf->node, show_hud);
+    if (show_hud) server->hud_dirty = true;
+  }
+  if (server->hud_scene_buf && show_hud) {
+    int hud_margin_y = modernwm_hud_margin_y(server);
+    int hud_x = out_x + modernwm_hud_bar_x(server, out_w);
+    int hud_y = server->status_bar_bottom
+                    ? (out_y + out_h - hud_margin_y - MODERNWM_HUD_HEIGHT)
+                    : (out_y + hud_margin_y);
+    if (hud_y < out_y) hud_y = out_y;
+    if (server->hud_scene_buf->node.x != hud_x || server->hud_scene_buf->node.y != hud_y) {
+      wlr_scene_node_set_position(&server->hud_scene_buf->node, hud_x, hud_y);
+    }
+    long long now_sec = (long long)time(NULL);
+    if (server->hud_dirty || now_sec != server->hud_last_render_sec) {
+      server->hud_dirty = false;
+      server->hud_last_render_sec = now_sec;
+      modernwm_render_hud_frame(server, out_w);
+    }
+  }
+
+  /* System Menu Tray */
+  if (server->menu_scene_buf) {
+    bool was_enabled = server->menu_scene_buf->node.enabled;
+    if (was_enabled != server->sys_menu_open) {
+      wlr_scene_node_set_enabled(&server->menu_scene_buf->node, server->sys_menu_open);
+    }
+    if (server->sys_menu_open) {
+      int hud_my = modernwm_hud_margin_y(server);
+      int menu_gap = server->status_bar_floating ? 6 : 2;
+      int mx = out_x + (server->status_bar_floating ? MODERNWM_HUD_MARGIN_X : 8);
+      bool reserve_bar = server->status_bar_enabled && !server->external_mbar_mapped;
+      int my = server->status_bar_bottom
+                   ? (out_y + out_h -
+                      (reserve_bar ? (hud_my + MODERNWM_HUD_HEIGHT + menu_gap) : 8) -
+                      MODERNWM_XP_MENU_H)
+                   : (out_y + (reserve_bar ? (hud_my + MODERNWM_HUD_HEIGHT + menu_gap) : 8));
+      if (my < out_y + 8) my = out_y + 8;
+      if (server->menu_scene_buf->node.x != mx || server->menu_scene_buf->node.y != my) {
+        wlr_scene_node_set_position(&server->menu_scene_buf->node, mx, my);
+      }
+      if (!was_enabled || server->menu_dirty) {
+        wlr_scene_node_raise_to_top(&server->menu_scene_buf->node);
+      }
+      if (server->menu_dirty) {
+        server->menu_dirty = false;
+        modernwm_render_xp_menu(server);
+      }
+    }
+  }
+
+  /* Built-in Application Launcher Modal */
+  if (server->launcher_scene_buf) {
+    bool was_enabled = server->launcher_scene_buf->node.enabled;
+    if (was_enabled != server->launcher_open) {
+      wlr_scene_node_set_enabled(&server->launcher_scene_buf->node, server->launcher_open);
+    }
+    if (server->launcher_open) {
+      int lx = out_x + (out_w - MODERNWM_LAUNCHER_W) / 2;
+      int ly = out_y + (out_h - MODERNWM_LAUNCHER_H) / 2;
+      if (lx < out_x + 8) lx = out_x + 8;
+      if (ly < out_y + 8) ly = out_y + 8;
+      if (server->launcher_scene_buf->node.x != lx || server->launcher_scene_buf->node.y != ly) {
+        wlr_scene_node_set_position(&server->launcher_scene_buf->node, lx, ly);
+      }
+      if (!was_enabled || server->launcher_dirty) {
+        wlr_scene_node_raise_to_top(&server->launcher_scene_buf->node);
+      }
+      if (server->launcher_dirty) {
+        server->launcher_dirty = false;
+        int filtered[MODERNWM_MAX_APPS];
+        int fcount = filter_launcher_apps(server, filtered, MODERNWM_MAX_APPS);
+        modernwm_render_launcher(server, filtered, fcount);
+      }
+    }
+  }
+
+  /* Status Bar Hover Tooltip / Pinned Calendar Popover */
+  if (server->tooltip_scene_buf) {
+    bool want_tip = show_hud && !server->sys_menu_open && !server->launcher_open &&
+                    (server->hud_hover_action != MODERNWM_HUD_ACT_NONE ||
+                     server->clock_popup_pinned);
+    if (server->tooltip_scene_buf->node.enabled != want_tip) {
+      wlr_scene_node_set_enabled(&server->tooltip_scene_buf->node, want_tip);
+    }
+    if (want_tip) {
+      if (server->tooltip_dirty ||
+          (now_ms - server->tooltip_last_render_ms) >= 950) {
+        server->tooltip_dirty = false;
+        server->tooltip_last_render_ms = now_ms;
+        int tip_x = 0, tip_y = 0;
+        modernwm_render_hud_tooltip(server, out_w, out_h, &tip_x, &tip_y);
+        wlr_scene_node_set_position(&server->tooltip_scene_buf->node,
+                                    out_x + tip_x, out_y + tip_y);
+        wlr_scene_node_raise_to_top(&server->tooltip_scene_buf->node);
+      }
+    }
+  }
 }
 
 void lock_session_now(struct modernwm_server *server) {
@@ -1630,6 +1760,7 @@ void lock_session_now(struct modernwm_server *server) {
   if (server->last_lock_spawn_ms > 0 && (now_ms - server->last_lock_spawn_ms) < 750LL) {
     return;
   }
+  close_overlays(server);
   server->last_lock_spawn_ms = now_ms;
   server->idle_lock_triggered = true;
 

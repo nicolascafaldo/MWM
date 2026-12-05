@@ -280,7 +280,7 @@ int main(int argc, char *argv[]) {
     server->workspaces[i].sandbox_listen_fd = -1;
     server->workspaces[i].sandbox_close_fd = -1;
   }
-  wl_list_init(&server->planets);
+  wl_list_init(&server->windows);
   wl_list_init(&server->layer_surfaces);
   wl_list_init(&server->lock_surfaces);
   wl_list_init(&server->outputs);
@@ -694,6 +694,7 @@ int main(int argc, char *argv[]) {
   wl_display_run(server->wl_display);
 
   cleanup_ipc_socket(server);
+  cleanup_metric_probes(server);
   cleanup_ecosystem_session(server);
   if (server->sigterm_event) {
     wl_event_source_remove(server->sigterm_event);
@@ -743,6 +744,10 @@ int main(int argc, char *argv[]) {
   modernwm_slab_pool_destroy(&server->wallpaper_pool);
   modernwm_slab_pool_destroy(&server->win_fx_pool);
   modernwm_slab_pool_destroy(&server->win_border_pool);
+  modernwm_slab_pool_destroy(&server->hud_pool);
+  modernwm_slab_pool_destroy(&server->menu_pool);
+  modernwm_slab_pool_destroy(&server->launcher_pool);
+  modernwm_slab_pool_destroy(&server->tooltip_pool);
   free(server->win_fx_qbuf);
   free(server->win_fx_qtmp);
   wl_display_destroy(server->wl_display);

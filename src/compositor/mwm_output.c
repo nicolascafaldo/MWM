@@ -154,11 +154,11 @@ static bool modernwm_should_tear_output(struct modernwm_server *server) {
 #ifdef MODERNWM_HAS_TEARING_CONTROL
   if (!server || !server->tearing_control_mgr) return false;
   if (!server->monocle_fullscreen || server->layout_tx_active ||
-      server->session_locked) {
+      server->sys_menu_open || server->launcher_open || server->session_locked) {
     return false;
   }
-  if (!server->focused_planet || !server->focused_planet->mapped) return false;
-  struct wlr_surface *surf = planet_surface(server->focused_planet);
+  if (!server->focused_window || !server->focused_window->mapped) return false;
+  struct wlr_surface *surf = window_surface(server->focused_window);
   if (!surf) return false;
   return wlr_tearing_control_manager_v1_surface_hint_from_surface(
              server->tearing_control_mgr, surf) == 1;
@@ -265,7 +265,7 @@ static void output_commit(struct wl_listener *listener, void *data) {
 
   sync_all_outputs_geometry(server);
   arrange_layers(server);
-  arrange_tiled_planets(server);
+  arrange_tiled_windows(server);
   wake_compositor_loop(server);
 }
 
@@ -279,7 +279,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
   if (output->server) {
     sync_all_outputs_geometry(output->server);
     arrange_layers(output->server);
-    arrange_tiled_planets(output->server);
+    arrange_tiled_windows(output->server);
     wake_compositor_loop(output->server);
   }
 }
@@ -290,7 +290,7 @@ void server_output_layout_change(struct wl_listener *listener, void *data) {
       wl_container_of(listener, server, output_layout_change);
   sync_all_outputs_geometry(server);
   arrange_layers(server);
-  arrange_tiled_planets(server);
+  arrange_tiled_windows(server);
   if (server->cursor && server->cursor_mgr) {
     wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
   }
@@ -313,7 +313,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
   if (server && !wl_list_empty(&server->outputs)) {
     sync_all_outputs_geometry(server);
     arrange_layers(server);
-    arrange_tiled_planets(server);
+    arrange_tiled_windows(server);
     wake_compositor_loop(server);
   } else if (server && !server->session && wl_list_empty(&server->outputs)) {
     wl_display_terminate(server->wl_display);
@@ -369,7 +369,7 @@ void server_new_output(struct wl_listener *listener, void *data) {
   apply_output_config_to_output(server, output);
   sync_all_outputs_geometry(server);
   arrange_layers(server);
-  arrange_tiled_planets(server);
+  arrange_tiled_windows(server);
   wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
   if (wlr_output->enabled) {
     wlr_output_schedule_frame(wlr_output);
@@ -576,7 +576,7 @@ static void handle_output_manager_cfg(struct modernwm_server *server,
   server->updating_output_mgr = false;
   sync_all_outputs_geometry(server);
   arrange_layers(server);
-  arrange_tiled_planets(server);
+  arrange_tiled_windows(server);
   wake_compositor_loop(server);
 }
 
@@ -677,8 +677,8 @@ static void session_lock_unlock(struct wl_listener *listener, void *data) {
   if (server->lock_tree) {
     wlr_scene_node_set_enabled(&server->lock_tree->node, false);
   }
-  if (server->focused_planet) {
-    focus_planet(server, server->focused_planet);
+  if (server->focused_window) {
+    focus_window(server, server->focused_window);
   }
   wake_compositor_loop(server);
 }
@@ -705,9 +705,10 @@ void server_new_session_lock(struct wl_listener *listener, void *data) {
     wlr_session_lock_v1_destroy(lock);
     return;
   }
+  close_overlays(server);
   server->drag_mode = MODERNWM_DRAG_NONE;
-  server->grabbed_planet = NULL;
-  server->hovered_planet = NULL;
+  server->grabbed_window = NULL;
+  server->hovered_window = NULL;
   server->active_session_lock = lock;
   server->session_locked = true;
   server->lock_unlocked = false;

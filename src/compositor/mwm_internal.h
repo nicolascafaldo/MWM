@@ -213,14 +213,14 @@ static inline void modernwm_xdg_surface_get_geometry(struct wlr_xdg_surface *xdg
 /* Cross-module compositor internal declarations */
 
 /* --- mwm_session.c --- */
-struct wlr_surface *planet_surface(const struct modernwm_planet *p);
-const char *planet_app_id(const struct modernwm_planet *p);
-const char *planet_title_str(const struct modernwm_planet *p);
-void planet_set_activated(struct modernwm_planet *p, bool activated);
-void planet_send_close(struct modernwm_planet *p);
-void planet_get_box(const struct modernwm_planet *p, struct wlr_box *box);
-void planet_update_clip(struct modernwm_planet *p);
-uint32_t planet_configure_box(struct modernwm_planet *p, int x, int y, int w, int h, bool tiled);
+struct wlr_surface *window_surface(const struct modernwm_window *p);
+const char *window_app_id(const struct modernwm_window *p);
+const char *window_title_str(const struct modernwm_window *p);
+void window_set_activated(struct modernwm_window *p, bool activated);
+void window_send_close(struct modernwm_window *p);
+void window_get_box(const struct modernwm_window *p, struct wlr_box *box);
+void window_update_clip(struct modernwm_window *p);
+uint32_t window_configure_box(struct modernwm_window *p, int x, int y, int w, int h, bool tiled);
 void sync_all_outputs_geometry(struct modernwm_server *server);
 struct modernwm_output *get_primary_output(struct modernwm_server *server);
 bool get_primary_output_box(struct modernwm_server *server,
@@ -258,16 +258,29 @@ void launch_audio_mixer(void);
 void launch_system_monitor(void);
 void launch_gpu_monitor(void);
 void launch_battery_monitor(void);
+void launch_calendar_applet(struct modernwm_server *server);
 void spawn_default_browser(void);
 void spawn_default_browser_ws(struct modernwm_server *server);
 void spawn_default_file_manager(void);
 void spawn_default_file_manager_ws(struct modernwm_server *server);
 bool schedule_all_outputs_frame(struct modernwm_server *server);
 void wake_compositor_loop(struct modernwm_server *server);
+void wake_overlay_loop(struct modernwm_server *server);
+void close_overlays(struct modernwm_server *server);
+void toggle_sys_menu(struct modernwm_server *server);
+int filter_launcher_apps(const struct modernwm_server *server,
+                                int *out_indices, int max_out);
 void open_launcher(struct modernwm_server *server);
+void toggle_launcher(struct modernwm_server *server);
+void launch_app_entry(struct modernwm_server *server,
+                             const struct modernwm_app_entry *app);
 void open_system_menu_action(struct modernwm_server *server);
+
+/* --- mwm_metrics.c --- */
 void toggle_volume_mute(struct modernwm_server *server);
 void adjust_volume_step(struct modernwm_server *server, int delta_pct);
+void poll_system_metrics(struct modernwm_server *server);
+void cleanup_metric_probes(struct modernwm_server *server);
 
 /* --- mwm_config.c --- */
 void set_wallpaper_config(struct modernwm_server *server,
@@ -294,15 +307,15 @@ void get_usable_work_area(struct modernwm_server *server,
                                  int *uw_out, int *uh_out,
                                  int *ow_out, int *oh_out);
 void compute_initial_tile_box(struct modernwm_server *server,
-                                     struct modernwm_planet *new_planet,
+                                     struct modernwm_window *new_window,
                                      int *out_w, int *out_h);
-void sync_planet_surface_opacity(const struct modernwm_server *server,
-                                        struct modernwm_planet *planet);
+void sync_window_surface_opacity(const struct modernwm_server *server,
+                                        struct modernwm_window *window);
 void commit_layout_transaction(struct modernwm_server *server);
 void maybe_finish_layout_transaction(struct modernwm_server *server);
 int layout_tx_timer_cb(void *data);
-void arrange_tiled_planets(struct modernwm_server *server);
-void focus_planet(struct modernwm_server *server, struct modernwm_planet *planet);
+void arrange_tiled_windows(struct modernwm_server *server);
+void focus_window(struct modernwm_server *server, struct modernwm_window *window);
 void cycle_workspace_windows(struct modernwm_server *server, int dir);
 void switch_to_workspace(struct modernwm_server *server, int ws_idx);
 void move_focused_to_workspace(struct modernwm_server *server, int ws_idx);
@@ -318,7 +331,7 @@ bool mwm_client_is_sandboxed(const struct modernwm_server *server,
 bool mwm_pid_in_foreign_user_ns(pid_t pid);
 void mwm_workspace_register_sandbox_pid(struct modernwm_server *server,
                                         int ws_idx, pid_t pid);
-void refresh_planet_title(struct modernwm_planet *planet);
+void refresh_window_title(struct modernwm_window *window);
 void update_desktop_scene(struct modernwm_server *server);
 void lock_session_now(struct modernwm_server *server);
 int anim_timer_cb(void *data);
@@ -326,11 +339,11 @@ int anim_timer_cb(void *data);
 /* --- mwm_shell.c --- */
 bool scene_surface_at(struct modernwm_server *server, double lx, double ly,
                              struct wlr_surface **surface_out,
-                             struct modernwm_planet **planet_out,
+                             struct modernwm_window **window_out,
                              struct modernwm_layer_surface **layer_out,
                              int *layer_idx_out,
                              double *sx, double *sy);
-void begin_interactive_window_drag(struct modernwm_planet *planet,
+void begin_interactive_window_drag(struct modernwm_window *window,
                                           enum modernwm_drag_mode mode, uint32_t edges);
 void server_new_xdg_toplevel(struct wl_listener *listener, void *data);
 void server_new_xdg_popup(struct wl_listener *listener, void *data);
@@ -371,7 +384,7 @@ bool modernwm_global_filter(const struct wl_client *client,
 void server_drm_lease_request(struct wl_listener *listener, void *data);
 #endif
 void mwm_clipboard_sync_for_focus(struct modernwm_server *server,
-                                  const struct modernwm_planet *planet);
+                                  const struct modernwm_window *window);
 void process_cursor_motion(struct modernwm_server *server, uint32_t time);
 void server_cursor_motion(struct wl_listener *listener, void *data);
 void server_cursor_motion_absolute(struct wl_listener *listener, void *data);

@@ -1,7 +1,7 @@
 #ifndef MWM_MPRIS_H
 #define MWM_MPRIS_H
 
-#include "modernwm-common.h"
+#include "mwm_error.h"
 
 #include <stdbool.h>
 #include <stddef.h>

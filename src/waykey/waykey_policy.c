@@ -13,7 +13,6 @@
 
 #include <ctype.h>
 #include <errno.h>
-#include <math.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -220,6 +219,10 @@ static bool jp_parse_string(WkJsonParser *jp, char **out_str) {
       }
     }
     if (out_len + utf8_len + 1 >= cap) {
+      if (cap > WAYKEY_JSON_MAX_BYTES) {
+        free(buf);
+        return false;
+      }
       while (out_len + utf8_len + 1 >= cap) cap *= 2;
       char *nb = (char *)realloc(buf, cap);
       if (!nb) {
@@ -240,12 +243,7 @@ static bool jp_parse_number(WkJsonParser *jp, WkJsonNode **out) {
   size_t start = jp->pos;
   if (jp->pos < jp->len && jp->src[jp->pos] == '-') jp->pos++;
   if (jp->pos >= jp->len || !isdigit((unsigned char)jp->src[jp->pos])) return false;
-  if (jp->src[jp->pos] == '0') {
-    jp->pos++;
-    if (jp->pos < jp->len && isdigit((unsigned char)jp->src[jp->pos])) return false;
-  } else {
-    while (jp->pos < jp->len && isdigit((unsigned char)jp->src[jp->pos])) jp->pos++;
-  }
+  while (jp->pos < jp->len && isdigit((unsigned char)jp->src[jp->pos])) jp->pos++;
   if (jp->pos < jp->len && jp->src[jp->pos] == '.') {
     jp->pos++;
     if (jp->pos >= jp->len || !isdigit((unsigned char)jp->src[jp->pos])) return false;
@@ -258,14 +256,13 @@ static bool jp_parse_number(WkJsonParser *jp, WkJsonNode **out) {
     while (jp->pos < jp->len && isdigit((unsigned char)jp->src[jp->pos])) jp->pos++;
   }
   size_t nlen = jp->pos - start;
-  if (nlen > 63) return false;
+  if (nlen == 0 || nlen > 63) return false;
   char tmp[64];
   memcpy(tmp, jp->src + start, nlen);
   tmp[nlen] = '\0';
   char *endp = NULL;
-  errno = 0;
   double val = strtod(tmp, &endp);
-  if (!endp || *endp != '\0' || errno == ERANGE || !isfinite(val)) return false;
+  if (!endp || *endp != '\0') return false;
 
   WkJsonNode *node = (WkJsonNode *)calloc(1, sizeof(*node));
   if (!node) return false;
@@ -651,121 +648,77 @@ bool waykey_policy_load_string(WaykeyPolicyEngine *eng, const char *json, size_t
       return false;
     }
 
-    /* Support both waykey ("deny": true) and legacy wayauth ("allowed": false); fail closed on wrong type */
+    /* Support both waykey ("deny": true) and legacy wayauth ("allowed": false) */
     const WkJsonNode *deny_n = wk_obj_get(an, "deny");
     const WkJsonNode *allowed_n = wk_obj_get(an, "allowed");
-    if (deny_n) {
-      if (deny_n->tag != WK_JSON_BOOL) {
-        if (err_out && err_sz) snprintf(err_out, err_sz, "Action %s 'deny' must be boolean", r->id);
-        free_rules(&tmp);
-        wk_json_free(root);
-        return false;
-      }
+    if (deny_n && deny_n->tag == WK_JSON_BOOL) {
       r->deny = deny_n->v.b;
-    } else if (allowed_n) {
-      if (allowed_n->tag != WK_JSON_BOOL) {
-        if (err_out && err_sz) snprintf(err_out, err_sz, "Action %s 'allowed' must be boolean", r->id);
-        free_rules(&tmp);
-        wk_json_free(root);
-        return false;
-      }
+    } else if (allowed_n && allowed_n->tag == WK_JSON_BOOL) {
       r->deny = !allowed_n->v.b;
     } else {
       r->deny = false;
     }
 
     const WkJsonNode *audit_n = wk_obj_get(an, "audit");
-    if (audit_n) {
-      if (audit_n->tag != WK_JSON_BOOL) {
-        if (err_out && err_sz) snprintf(err_out, err_sz, "Action %s 'audit' must be boolean", r->id);
-        free_rules(&tmp);
-        wk_json_free(root);
-        return false;
-      }
-      r->audit = audit_n->v.b;
-    }
+    r->audit = (audit_n && audit_n->tag == WK_JSON_BOOL) ? audit_n->v.b : false;
 
     const WkJsonNode *risk_n = wk_obj_get(an, "risk");
-    if (risk_n) {
-      if (risk_n->tag != WK_JSON_STRING || !parse_risk_str(risk_n->v.str, &r->risk)) {
-        if (err_out && err_sz) snprintf(err_out, err_sz, "Action %s has invalid 'risk'", r->id);
-        free_rules(&tmp);
-        wk_json_free(root);
-        return false;
-      }
+    if (risk_n && risk_n->tag == WK_JSON_STRING && parse_risk_str(risk_n->v.str, &r->risk)) {
       r->has_explicit_risk = true;
     } else {
       r->risk = waykey_policy_default_risk(r->id);
     }
 
     const WkJsonNode *items_n = wk_obj_get(an, "items");
-    if (items_n) {
-      if (items_n->tag != WK_JSON_ARRAY) {
-        if (err_out && err_sz) snprintf(err_out, err_sz, "Action %s 'items' must be an array", r->id);
-        free_rules(&tmp);
-        wk_json_free(root);
-        return false;
-      }
+    if (items_n && items_n->tag == WK_JSON_ARRAY && items_n->v.arr.count > 0) {
       if (items_n->v.arr.count > WAYKEY_MAX_ITEMS) {
+        free_rules(&tmp);
+        wk_json_free(root);
         if (err_out && err_sz) snprintf(err_out, err_sz, "Action %zu has too many items", i);
+        return false;
+      }
+      r->items = (WaykeyRuleItem *)calloc(items_n->v.arr.count, sizeof(WaykeyRuleItem));
+      if (!r->items) {
         free_rules(&tmp);
         wk_json_free(root);
         return false;
       }
-      if (items_n->v.arr.count > 0) {
-        r->items = (WaykeyRuleItem *)calloc(items_n->v.arr.count, sizeof(WaykeyRuleItem));
-        if (!r->items) {
+      r->n_items = items_n->v.arr.count;
+
+      for (size_t j = 0; j < items_n->v.arr.count; j++) {
+        const WkJsonNode *in = items_n->v.arr.elems[j];
+        const WkJsonNode *kn = wk_obj_get(in, "key");
+        const WkJsonNode *on = wk_obj_get(in, "op");
+        const WkJsonNode *vn = wk_obj_get(in, "value");
+        if (!kn || kn->tag != WK_JSON_STRING || !on || on->tag != WK_JSON_STRING ||
+            !valid_op(on->v.str) || !vn) {
           free_rules(&tmp);
           wk_json_free(root);
+          if (err_out && err_sz) {
+            snprintf(err_out, err_sz, "Invalid match item %zu in action %s", j, r->id);
+          }
           return false;
         }
-        r->n_items = items_n->v.arr.count;
-
-        for (size_t j = 0; j < items_n->v.arr.count; j++) {
-          const WkJsonNode *in = items_n->v.arr.elems[j];
-          const WkJsonNode *kn = (in && in->tag == WK_JSON_OBJECT) ? wk_obj_get(in, "key") : NULL;
-          const WkJsonNode *on = (in && in->tag == WK_JSON_OBJECT) ? wk_obj_get(in, "op") : NULL;
-          const WkJsonNode *vn = (in && in->tag == WK_JSON_OBJECT) ? wk_obj_get(in, "value") : NULL;
-          if (!kn || kn->tag != WK_JSON_STRING || !kn->v.str[0] ||
-              !on || on->tag != WK_JSON_STRING || !valid_op(on->v.str) ||
-              !vn || vn->tag == WK_JSON_ARRAY || vn->tag == WK_JSON_OBJECT) {
-            if (err_out && err_sz) {
-              snprintf(err_out, err_sz, "Invalid match item %zu in action %s", j, r->id);
-            }
-            free_rules(&tmp);
-            wk_json_free(root);
-            return false;
-          }
-          if ((strcmp(on->v.str, "gt") == 0 || strcmp(on->v.str, "lt") == 0) &&
-              vn->tag != WK_JSON_NUMBER) {
-            if (err_out && err_sz) {
-              snprintf(err_out, err_sz, "Numeric op '%s' requires numeric value", on->v.str);
-            }
-            free_rules(&tmp);
-            wk_json_free(root);
-            return false;
-          }
-          r->items[j].key = wk_strdup(kn->v.str);
-          r->items[j].op = wk_strdup(on->v.str);
-          if (vn->tag == WK_JSON_STRING) {
-            r->items[j].val_str = wk_strdup(vn->v.str);
-          } else if (vn->tag == WK_JSON_NUMBER) {
-            char nbuf[64];
-            snprintf(nbuf, sizeof(nbuf), "%g", vn->v.num);
-            r->items[j].val_str = wk_strdup(nbuf);
-            r->items[j].val_num = vn->v.num;
-            r->items[j].is_num = true;
-          } else if (vn->tag == WK_JSON_BOOL) {
-            r->items[j].val_str = wk_strdup(vn->v.b ? "true" : "false");
-          } else {
-            r->items[j].val_str = wk_strdup("null");
-          }
-          if (!r->items[j].key || !r->items[j].op || !r->items[j].val_str) {
-            if (err_out && err_sz) snprintf(err_out, err_sz, "Out of memory");
-            free_rules(&tmp);
-            wk_json_free(root);
-            return false;
-          }
+        r->items[j].key = wk_strdup(kn->v.str);
+        r->items[j].op = wk_strdup(on->v.str);
+        if (vn->tag == WK_JSON_STRING) {
+          r->items[j].val_str = wk_strdup(vn->v.str);
+        } else if (vn->tag == WK_JSON_NUMBER) {
+          char nbuf[64];
+          snprintf(nbuf, sizeof(nbuf), "%g", vn->v.num);
+          r->items[j].val_str = wk_strdup(nbuf);
+          r->items[j].val_num = vn->v.num;
+          r->items[j].is_num = true;
+        } else if (vn->tag == WK_JSON_BOOL) {
+          r->items[j].val_str = wk_strdup(vn->v.b ? "true" : "false");
+        } else {
+          r->items[j].val_str = wk_strdup("null");
+        }
+        if (!r->items[j].key || !r->items[j].op || !r->items[j].val_str) {
+          free_rules(&tmp);
+          wk_json_free(root);
+          if (err_out && err_sz) snprintf(err_out, err_sz, "Out of memory");
+          return false;
         }
       }
     }
@@ -899,7 +852,7 @@ static bool match_rule_item(const WaykeyRuleItem *it, const char *ctx_val) {
   if ((strcmp(it->op, "gt") == 0 || strcmp(it->op, "lt") == 0) && it->is_num) {
     char *endp = NULL;
     double n = strtod(ctx_val, &endp);
-    if (!endp || endp == ctx_val || *endp != '\0' || !isfinite(n)) return false;
+    if (!endp || endp == ctx_val || *endp != '\0') return false;
     return strcmp(it->op, "gt") == 0 ? (n > it->val_num) : (n < it->val_num);
   }
   return false;

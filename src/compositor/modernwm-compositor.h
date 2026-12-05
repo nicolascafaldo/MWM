@@ -2,6 +2,7 @@
 #define MODERNWM_COMPOSITOR_H
 
 #include "modernwm-common.h"
+#include "mwm_error.h"
 #include "mwm_sandbox_policy.h"
 
 #include <stdbool.h>
@@ -38,7 +39,17 @@
 
 #include <regex.h>
 
+#define MODERNWM_MAX_APPS 1024
 #define MODERNWM_SLAB_POOL_CAP 4
+#define MODERNWM_HUD_HEIGHT 38
+#define MODERNWM_HUD_MARGIN_X 10
+#define MODERNWM_HUD_MARGIN_Y 8
+#define MODERNWM_HUD_RADIUS 10
+#define MODERNWM_HUD_RESERVED_H (MODERNWM_HUD_HEIGHT + MODERNWM_HUD_MARGIN_Y + 4)
+#define MODERNWM_XP_MENU_W 464
+#define MODERNWM_XP_MENU_H 444
+#define MODERNWM_LAUNCHER_W 576
+#define MODERNWM_LAUNCHER_H 456
 
 enum modernwm_drag_mode {
   MODERNWM_DRAG_NONE = 0,
@@ -106,10 +117,10 @@ struct modernwm_window_rule {
   int regex_count;
 };
 
-struct modernwm_planet;
+struct modernwm_window;
 
 struct modernwm_tile_rect {
-  struct modernwm_planet *planet;
+  struct modernwm_window *window;
   int x;
   int y;
   int w;
@@ -131,6 +142,71 @@ struct modernwm_keybind_spec {
   uint32_t mods;
   xkb_keysym_t sym;
   bool valid;
+};
+
+struct modernwm_app_entry {
+  char name[96];
+  char exec[512];
+  char generic[64];
+  char icon_name[128];
+  uint32_t icon_argb[24 * 24];
+  bool has_icon;
+  bool icon_tried;
+  bool terminal;
+};
+
+#define MODERNWM_MAX_CPU_CORES 64
+
+struct modernwm_sys_metrics {
+  uint64_t prev_cpu_total;
+  uint64_t prev_cpu_idle;
+  uint64_t prev_core_total[MODERNWM_MAX_CPU_CORES];
+  uint64_t prev_core_idle[MODERNWM_MAX_CPU_CORES];
+  int core_pct[MODERNWM_MAX_CPU_CORES];
+  int core_mhz[MODERNWM_MAX_CPU_CORES];
+  int cpu_core_count;
+  int cpu_avg_mhz;
+  int cpu_temp_c;
+  double load_avg_1;
+  int cpu_pct;
+  int gpu_pct;
+  bool has_gpu;
+  char gpu_vendor_name[32];
+  int gpu_sclk_mhz;
+  int gpu_temp_c;
+  int gpu_power_dw;
+  unsigned long long gpu_vram_used_mb;
+  unsigned long long gpu_vram_total_mb;
+  double mem_used_gb;
+  double mem_total_gb;
+  double mem_swap_used_gb;
+  double mem_swap_total_gb;
+  int bat_pct;
+  bool has_battery;
+  bool bat_charging;
+  int bat_power_dw;
+  int bat_rem_min;
+  bool net_up;
+  bool net_is_wifi;
+  int net_signal_pct;
+  int net_signal_dbm;
+  int net_speed_mbps;
+  char net_iface[24];
+  char net_ipv4[32];
+  char net_ssid[48];
+  bool bt_present;
+  bool bt_powered;
+  int vol_pct;
+  bool vol_muted;
+  bool has_vol;
+  double uptime_sec;
+  char clock_str[16];
+  long long last_poll_ms;
+  long long last_vol_poll_ms;
+  long long last_gpu_poll_ms;
+  long long last_net_probe_ms;
+  unsigned long long gpu_sclk_min_hz;
+  unsigned long long gpu_sclk_max_hz;
 };
 
 struct modernwm_slab_pool {
@@ -200,7 +276,7 @@ struct modernwm_lock_surface {
 };
 
 /* Managed toplevel window (XDG or XWayland) */
-struct modernwm_planet {
+struct modernwm_window {
   struct wl_list link;
   struct modernwm_server *server;
   struct wlr_xdg_toplevel *xdg_toplevel;
@@ -396,6 +472,7 @@ struct modernwm_server {
   struct wlr_scene_tree *layer_trees[4];
   struct wlr_scene_tree *windows_tree;
   struct wlr_scene_tree *win_border_tree;
+  struct wlr_scene_tree *hud_tree;
   struct wlr_scene_tree *drag_icon_tree;
   struct wlr_scene_tree *lock_tree;
   struct wlr_scene_rect *lock_bg_rect;
@@ -408,9 +485,17 @@ struct modernwm_server {
   struct wlr_scene_buffer *wallpaper_scene_buf;
   struct wlr_scene_buffer *win_fx_scene_buf;
   struct wlr_scene_buffer *win_border_scene_buf;
+  struct wlr_scene_buffer *hud_scene_buf;
+  struct wlr_scene_buffer *tooltip_scene_buf;
+  struct wlr_scene_buffer *menu_scene_buf;
+  struct wlr_scene_buffer *launcher_scene_buf;
   struct modernwm_slab_pool wallpaper_pool;
   struct modernwm_slab_pool win_fx_pool;
   struct modernwm_slab_pool win_border_pool;
+  struct modernwm_slab_pool hud_pool;
+  struct modernwm_slab_pool tooltip_pool;
+  struct modernwm_slab_pool menu_pool;
+  struct modernwm_slab_pool launcher_pool;
 
   /* Built-in Wallpaper Setter state & decoded pixel caches */
   char wallpaper_path[512];
@@ -429,6 +514,7 @@ struct modernwm_server {
   int wallpaper_last_h;
 
   /* Dirty tracking & reusable scratch buffers */
+  bool hud_dirty;
   bool win_fx_dirty;
   int win_fx_last_w;
   int win_fx_last_h;
@@ -436,7 +522,9 @@ struct modernwm_server {
   long long last_anim_ms;
   long long last_win_fx_render_ms;
   long long last_polkit_poll_ms;
+  long long last_gpu_sysfs_ms;
   long long last_bright_notify_ms;
+  void *metric_probes[3];
   uint32_t *win_fx_qbuf;
   uint32_t *win_fx_qtmp;
   int win_fx_qw;
@@ -455,9 +543,8 @@ struct modernwm_server {
   struct modernwm_tile_rect visible_tiles[64];
   int visible_tile_count;
 
-  /* External shell commands (default: unified mbar shell) */
+  /* System menu command (default: "mmenu" or built-in "xp-tray") */
   char system_menu_cmd[256];
-  char launcher_cmd[256];
 
   struct wlr_compositor *wlr_compositor;
   struct wlr_xdg_shell *xdg_shell;
@@ -471,6 +558,7 @@ struct modernwm_server {
   struct wl_listener new_layer_surface;
   struct wl_list layer_surfaces;
   struct modernwm_layer_surface *focused_layer;
+  bool external_mbar_mapped;
 #ifdef MODERNWM_HAS_XWAYLAND
   struct wlr_xwayland *xwayland;
   struct wl_listener xwayland_ready;
@@ -481,7 +569,7 @@ struct modernwm_server {
   bool ewmh_ready;
 #endif
 #endif
-  struct wl_list planets;
+  struct wl_list windows;
 
   /* Rendering, DRM Escape Hatches & Color Management ([renderer] + lcms2) */
   bool standalone_session;
@@ -549,7 +637,7 @@ struct modernwm_server {
   int primary_owner_ws;
   bool allow_oneway_paste_once;
 
-  struct modernwm_planet *focused_planet;
+  struct modernwm_window *focused_window;
 
   /* Status Bar configuration */
   bool status_bar_enabled;
@@ -630,13 +718,61 @@ struct modernwm_server {
   } custom_binds[MODERNWM_MAX_CUSTOM_BINDS];
   int custom_bind_count;
 
+  /* Built-in Start Menu Tray & Application Launcher state */
+  bool sys_menu_open;
+  bool menu_dirty;
+  int sys_menu_selected;
+  int sys_menu_hover;
+  bool launcher_open;
+  bool launcher_dirty;
+  char launcher_query[128];
+  int launcher_selected;
+  int launcher_scroll;
+  int launcher_hover;
+  struct modernwm_app_entry launcher_apps[MODERNWM_MAX_APPS];
+  int launcher_app_count;
+
+  struct modernwm_sys_metrics metrics;
+  long long hud_last_render_sec;
+  int hud_hover_action;
+  int hud_hover_arg;
+  bool tooltip_dirty;
+  long long tooltip_last_render_ms;
+  bool clock_popup_pinned;
+
   enum modernwm_drag_mode drag_mode;
-  struct modernwm_planet *grabbed_planet;
-  struct modernwm_planet *hovered_planet;
+  struct modernwm_window *grabbed_window;
+  struct modernwm_window *hovered_window;
   double grab_x;
   double grab_y;
   struct wlr_box grab_geobox;
   uint32_t resize_edges;
 };
+
+static inline int modernwm_hud_margin_x(const struct modernwm_server *s) {
+  return (!s || s->status_bar_floating) ? MODERNWM_HUD_MARGIN_X : 0;
+}
+
+static inline int modernwm_hud_margin_y(const struct modernwm_server *s) {
+  return (!s || s->status_bar_floating) ? MODERNWM_HUD_MARGIN_Y : 0;
+}
+
+static inline int modernwm_hud_reserved_h(const struct modernwm_server *s) {
+  return (!s || s->status_bar_floating)
+             ? (MODERNWM_HUD_HEIGHT + MODERNWM_HUD_MARGIN_Y + 4)
+             : (MODERNWM_HUD_HEIGHT + 2);
+}
+
+static inline int modernwm_hud_bar_x(const struct modernwm_server *s, int out_w) {
+  int mx = modernwm_hud_margin_x(s);
+  if (mx <= 0 || out_w <= 0) return 0;
+  return ((out_w - 2 * mx) >= 240) ? mx : 0;
+}
+
+static inline int modernwm_hud_bar_w(const struct modernwm_server *s, int out_w) {
+  int mx = modernwm_hud_margin_x(s);
+  if (mx <= 0 || out_w <= 0) return out_w;
+  return ((out_w - 2 * mx) >= 240) ? (out_w - 2 * mx) : out_w;
+}
 
 #endif

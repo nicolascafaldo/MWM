@@ -1,10 +1,11 @@
 /*
- * mbar_launcher.c — Unified App Launcher core for ModernWM Shell (mbar)
+ * modernwm-launcher - ModernWM CLI Application Launcher (modernwm-launcher v0.1.0)
  * Copyright (c) 2026 ModernWM Contributors — MIT License
  *
- * Pure C11/POSIX XDG .desktop + $PATH scanner, FNV-1a deduplicator, fuzzy
- * matcher, compositor-IPC detached launcher (honoring active workspace
- * msandbox isolation), and terminal/CLI fallback.
+ * Lightweight zero-dependency C11 fuzzy launcher scanning XDG .desktop entries
+ * and $PATH executables. Routes launches through ModernWM IPC when running
+ * inside ModernWM so active workspace sandboxing is always respected, and
+ * uses direct argv execvp() (never /bin/sh -c) for standalone fallback.
  */
 
 #ifndef _GNU_SOURCE
@@ -13,11 +14,6 @@
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
-
-#include "mbar_launcher.h"
-#include "modernwm-common.h"
-#include "mwm_ipc_proto.h"
-#include "mwm_keybind.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -31,54 +27,78 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 
-#define DEDUP_HASH_CAP (MBAR_LAUNCHER_MAX_APPS * 4)
+#define LAUNCHER_VERSION "0.1.0"
+#define LAUNCHER_MAX_APPS 2048
+#define LAUNCHER_MAX_QUERY 128
+
+typedef struct {
+  char name[96];
+  char exec[384];
+  char generic[64];
+  bool terminal;
+  bool from_desktop;
+  int score;
+} LauncherEntry;
+
+static LauncherEntry g_entries[LAUNCHER_MAX_APPS];
+static int g_entry_count = 0;
 
 static struct termios g_orig_termios;
 static volatile sig_atomic_t g_raw_active = 0;
+static void restore_termios(void);
 static volatile sig_atomic_t g_need_redraw = 0;
 static volatile sig_atomic_t g_sigwinch = 0;
-static void restore_termios(void);
 
+/* raw-mode saved termios so SIGTSTP can restore before stop. */
 static void on_sigtstp(int sig) {
   (void)sig;
   restore_termios();
   signal(SIGTSTP, SIG_DFL);
   raise(SIGTSTP);
 }
-
 static void on_sigcont(int sig) {
   (void)sig;
+  /* re-install SIGTSTP handler so subsequent Ctrl+Z suspends also restore raw mode */
   struct sigaction sa_tstp;
   memset(&sa_tstp, 0, sizeof(sa_tstp));
   sa_tstp.sa_handler = on_sigtstp;
   sigemptyset(&sa_tstp.sa_mask);
   sigaction(SIGTSTP, &sa_tstp, NULL);
+  /* re-enable raw mode + redraw after suspend/resume */
   if (isatty(STDIN_FILENO)) {
     struct termios raw = g_orig_termios;
     raw.c_lflag &= (tcflag_t)~(ECHO | ICANON | IEXTEN);
     raw.c_iflag &= (tcflag_t)~(IXON | ICRNL);
-    raw.c_cc[VMIN] = 1;
-    raw.c_cc[VTIME] = 0;
+    raw.c_cc[VMIN] = 1; raw.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw);
     g_raw_active = 1;
   }
   g_need_redraw = 1;
 }
+static void on_sigwinch(int sig) { (void)sig; g_sigwinch = 1; g_need_redraw = 1; }
 
-static void on_sigwinch(int sig) {
-  (void)sig;
-  g_sigwinch = 1;
-  g_need_redraw = 1;
+static void safe_copy(char *dst, size_t cap, const char *src) {
+  if (!dst || cap == 0) return;
+  if (!src) {
+    dst[0] = '\0';
+    return;
+  }
+  size_t len = strnlen(src, cap - 1);
+  if (len > 0) memmove(dst, src, len);
+  dst[len] = '\0';
 }
 
-/* Strip ASCII control/ESC characters (< 0x20, 0x7F) to prevent UI/TUI injection */
-static void sanitize_text_copy(char *dst, size_t cap, const char *src) {
+/* Strip ASCII control/ESC characters (< 0x20, 0x7F) to prevent TUI escape injection */
+static void sanitize_tui_copy(char *dst, size_t cap, const char *src) {
   if (!dst || cap == 0) return;
   if (!src) {
     dst[0] = '\0';
@@ -94,6 +114,18 @@ static void sanitize_text_copy(char *dst, size_t cap, const char *src) {
     }
   }
   dst[o] = '\0';
+}
+
+static void trim_inplace(char *s) {
+  if (!s) return;
+  size_t len = strlen(s);
+  while (len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
+                     s[len - 1] == ' ' || s[len - 1] == '\t')) {
+    s[--len] = '\0';
+  }
+  size_t start = 0;
+  while (s[start] == ' ' || s[start] == '\t') start++;
+  if (start > 0) memmove(s, s + start, len - start + 1);
 }
 
 static bool ci_contains(const char *hay, const char *needle) {
@@ -115,7 +147,7 @@ static bool ci_contains(const char *hay, const char *needle) {
   return false;
 }
 
-static int fuzzy_score(const MbarLauncherEntry *e, const char *q) {
+static int fuzzy_score(const LauncherEntry *e, const char *q) {
   if (!q || !q[0]) return e->from_desktop ? 100 : 10;
   if (strcasecmp(e->name, q) == 0) return 5000 + (e->from_desktop ? 100 : 0);
   if (strncasecmp(e->name, q, strlen(q)) == 0) return 2500 + (e->from_desktop ? 100 : 0);
@@ -149,28 +181,27 @@ static void strip_desktop_field_codes(const char *raw, char *out, size_t cap) {
     if (raw[i] == '%' && raw[i + 1]) {
       unsigned char code = (unsigned char)raw[i + 1];
       if (code == '%') {
-        out[o++] = '%';
+        out[o++] = '%'; /* %% -> literal % */
         i++;
         continue;
       }
+      /* only strip defined freedesktop Exec field codes */
       if (strchr("fFuUdDnNickvm", (int)code) != NULL) {
         i++;
         continue;
       }
+      /* unknown %X: keep literal % + char (e.g. date +%Y) */
     }
     out[o++] = raw[i];
   }
   out[o] = '\0';
-  char *trimmed = modernwm_trim_inplace(out);
-  if (trimmed != out) {
-    memmove(out, trimmed, strlen(trimmed) + 1);
-  }
+  trim_inplace(out);
 }
 
-typedef struct {
-  char **pair_tbl;
-  char **name_tbl;
-} DedupState;
+/* O(1) dedup hash (open addressing, FNV-1a). Two keys: name+exec, name-only. */
+#define DEDUP_HASH_CAP (LAUNCHER_MAX_APPS * 4)
+static char *g_hash_pair[DEDUP_HASH_CAP];
+static char *g_hash_name[DEDUP_HASH_CAP];
 
 static unsigned long fnv1a(const char *str) {
   unsigned long h = 1469598103934665603UL;
@@ -192,43 +223,37 @@ static bool hash_seen(char **table, const char *key, bool insert) {
   return false;
 }
 
-static void add_entry_unique(MbarLauncherIndex *idx, DedupState *dd,
-                             const char *name, const char *exec_cmd,
+static void add_entry_unique(const char *name, const char *exec_cmd,
                              const char *generic, bool terminal, bool from_desktop) {
-  if (!idx || !dd || !name || !name[0] || !exec_cmd || !exec_cmd[0]) return;
+  if (!name || !name[0] || !exec_cmd || !exec_cmd[0]) return;
   char clean_name[96], clean_exec[384], clean_gen[64];
-  sanitize_text_copy(clean_name, sizeof(clean_name), name);
-  sanitize_text_copy(clean_exec, sizeof(clean_exec), exec_cmd);
-  sanitize_text_copy(clean_gen, sizeof(clean_gen), generic ? generic : "");
-  char *cn = modernwm_trim_inplace(clean_name);
-  char *ce = modernwm_trim_inplace(clean_exec);
-  char *cg = modernwm_trim_inplace(clean_gen);
-  if (!cn[0] || !ce[0]) return;
+  sanitize_tui_copy(clean_name, sizeof(clean_name), name);
+  sanitize_tui_copy(clean_exec, sizeof(clean_exec), exec_cmd);
+  sanitize_tui_copy(clean_gen, sizeof(clean_gen), generic ? generic : "");
+  trim_inplace(clean_name);
+  trim_inplace(clean_exec);
+  if (!clean_name[0] || !clean_exec[0]) return;
 
+  /* name+exec pair key */
   char pair[512];
-  snprintf(pair, sizeof(pair), "%s\x01%s", cn, ce);
-  if (hash_seen(dd->pair_tbl, pair, false)) return;
-  if (!from_desktop && hash_seen(dd->name_tbl, cn, false)) return;
+  snprintf(pair, sizeof(pair), "%s\x01%s", clean_name, clean_exec);
+  if (hash_seen(g_hash_pair, pair, false)) return;
+  if (!from_desktop && hash_seen(g_hash_name, clean_name, false)) return;
 
-  if (idx->count >= MBAR_LAUNCHER_MAX_APPS) return;
-  hash_seen(dd->pair_tbl, pair, true);
-  hash_seen(dd->name_tbl, cn, true);
-
-  MbarLauncherEntry *e = &idx->entries[idx->count++];
+  if (g_entry_count >= LAUNCHER_MAX_APPS) return;
+  hash_seen(g_hash_pair, pair, true);
+  hash_seen(g_hash_name, clean_name, true);
+  LauncherEntry *e = &g_entries[g_entry_count++];
   memset(e, 0, sizeof(*e));
-  modernwm_safe_copy(e->name, sizeof(e->name), cn);
-  modernwm_safe_copy(e->exec, sizeof(e->exec), ce);
-  modernwm_safe_copy(e->generic, sizeof(e->generic), cg);
+  safe_copy(e->name, sizeof(e->name), clean_name);
+  safe_copy(e->exec, sizeof(e->exec), clean_exec);
+  safe_copy(e->generic, sizeof(e->generic), clean_gen);
   e->terminal = terminal;
   e->from_desktop = from_desktop;
+  e->score = 0;
 }
 
-static bool fmt_path(char *dst, size_t cap, const char *fmt, const char *a, const char *b) {
-  int n = b ? snprintf(dst, cap, fmt, a, b) : snprintf(dst, cap, fmt, a);
-  return n > 0 && (size_t)n < cap;
-}
-
-static void parse_desktop_file(MbarLauncherIndex *idx, DedupState *dd, const char *path) {
+static void parse_desktop_file(const char *path) {
   FILE *fp = fopen(path, "r");
   if (!fp) return;
 
@@ -243,21 +268,23 @@ static void parse_desktop_file(MbarLauncherIndex *idx, DedupState *dd, const cha
 
   char line[1024];
   while (fgets(line, sizeof(line), fp)) {
-    char *s = modernwm_trim_inplace(line);
-    if (!s[0] || s[0] == '#') continue;
-    if (s[0] == '[') {
-      in_desktop_entry = (strcmp(s, "[Desktop Entry]") == 0);
+    trim_inplace(line);
+    if (!line[0] || line[0] == '#') continue;
+    if (line[0] == '[') {
+      in_desktop_entry = (strcmp(line, "[Desktop Entry]") == 0);
       continue;
     }
     if (!in_desktop_entry) continue;
-    char *eq = strchr(s, '=');
+    char *eq = strchr(line, '=');
     if (!eq) continue;
     *eq = '\0';
-    char *k = modernwm_trim_inplace(s);
-    char *v = modernwm_trim_inplace(eq + 1);
+    char *k = line;
+    char *v = eq + 1;
+    trim_inplace(k);
+    trim_inplace(v);
 
     if (strcmp(k, "Type") == 0) {
-      modernwm_safe_copy(type_str, sizeof(type_str), v);
+      safe_copy(type_str, sizeof(type_str), v);
     } else if (strcmp(k, "NoDisplay") == 0) {
       no_display = (strcasecmp(v, "true") == 0);
     } else if (strcmp(k, "Hidden") == 0) {
@@ -265,9 +292,9 @@ static void parse_desktop_file(MbarLauncherIndex *idx, DedupState *dd, const cha
     } else if (strcmp(k, "Terminal") == 0) {
       terminal = (strcasecmp(v, "true") == 0);
     } else if (strcmp(k, "Name") == 0 && !name[0]) {
-      sanitize_text_copy(name, sizeof(name), v);
+      sanitize_tui_copy(name, sizeof(name), v);
     } else if (strcmp(k, "GenericName") == 0 && !generic[0]) {
-      sanitize_text_copy(generic, sizeof(generic), v);
+      sanitize_tui_copy(generic, sizeof(generic), v);
     } else if (strcmp(k, "Exec") == 0 && !exec_raw[0]) {
       strip_desktop_field_codes(v, exec_raw, sizeof(exec_raw));
     }
@@ -277,10 +304,18 @@ static void parse_desktop_file(MbarLauncherIndex *idx, DedupState *dd, const cha
   if (no_display || hidden) return;
   if (type_str[0] && strcmp(type_str, "Application") != 0) return;
   if (!name[0] || !exec_raw[0]) return;
-  add_entry_unique(idx, dd, name, exec_raw, generic, terminal, true);
+  add_entry_unique(name, exec_raw, generic, terminal, true);
 }
 
-static void scan_desktop_dir(MbarLauncherIndex *idx, DedupState *dd, const char *dir_path) {
+/* snprintf that fails (returns false) on truncation/error. */
+static bool fmt_path(char *dst, size_t cap, const char *fmt, const char *a, const char *b) {
+  int n;
+  if (b) n = snprintf(dst, cap, fmt, a, b);
+  else n = snprintf(dst, cap, fmt, a);
+  return n > 0 && (size_t)n < cap;
+}
+
+static void scan_desktop_dir(const char *dir_path) {
   DIR *d = opendir(dir_path);
   if (!d) return;
   struct dirent *ent;
@@ -289,13 +324,13 @@ static void scan_desktop_dir(MbarLauncherIndex *idx, DedupState *dd, const char 
     size_t len = strlen(ent->d_name);
     if (len < 9 || strcmp(ent->d_name + len - 8, ".desktop") != 0) continue;
     char full[1024];
-    if (!fmt_path(full, sizeof(full), "%s/%s", dir_path, ent->d_name)) continue;
-    parse_desktop_file(idx, dd, full);
+    if (!fmt_path(full, sizeof(full), "%s/%s", dir_path, ent->d_name)) continue; /* truncated */
+    parse_desktop_file(full);
   }
   closedir(d);
 }
 
-static void scan_path_bins(MbarLauncherIndex *idx, DedupState *dd) {
+static void scan_path_bins(void) {
   const char *path_env = getenv("PATH");
   if (!path_env || !path_env[0]) return;
   char *dup = strdup(path_env);
@@ -306,13 +341,13 @@ static void scan_path_bins(MbarLauncherIndex *idx, DedupState *dd) {
     DIR *d = opendir(tok);
     if (!d) continue;
     struct dirent *ent;
-    while ((ent = readdir(d)) != NULL && idx->count < MBAR_LAUNCHER_MAX_APPS) {
+    while ((ent = readdir(d)) != NULL && g_entry_count < LAUNCHER_MAX_APPS) {
       if (ent->d_name[0] == '.') continue;
       char full[1024];
-      if (!fmt_path(full, sizeof(full), "%s/%s", tok, ent->d_name)) continue;
+      if (!fmt_path(full, sizeof(full), "%s/%s", tok, ent->d_name)) continue; /* truncated */
       struct stat st;
       if (stat(full, &st) == 0 && S_ISREG(st.st_mode) && access(full, X_OK) == 0) {
-        add_entry_unique(idx, dd, ent->d_name, ent->d_name, "CLI Binary", false, false);
+        add_entry_unique(ent->d_name, ent->d_name, "CLI Binary", false, false);
       }
     }
     closedir(d);
@@ -321,42 +356,33 @@ static void scan_path_bins(MbarLauncherIndex *idx, DedupState *dd) {
 }
 
 static int cmp_entries_name(const void *a, const void *b) {
-  const MbarLauncherEntry *ea = (const MbarLauncherEntry *)a;
-  const MbarLauncherEntry *eb = (const MbarLauncherEntry *)b;
+  const LauncherEntry *ea = (const LauncherEntry *)a;
+  const LauncherEntry *eb = (const LauncherEntry *)b;
   if (ea->from_desktop != eb->from_desktop) {
     return ea->from_desktop ? -1 : 1;
   }
   return strcasecmp(ea->name, eb->name);
 }
 
-void mbar_launcher_index_load(MbarLauncherIndex *idx, bool include_path) {
-  if (!idx) return;
-  idx->count = 0;
-  idx->loaded = false;
-
-  DedupState dd;
-  dd.pair_tbl = calloc(DEDUP_HASH_CAP, sizeof(char *));
-  dd.name_tbl = calloc(DEDUP_HASH_CAP, sizeof(char *));
-  if (!dd.pair_tbl || !dd.name_tbl) {
-    free(dd.pair_tbl);
-    free(dd.name_tbl);
-    return;
+static void collect_all_entries(bool include_path) {
+  g_entry_count = 0;
+  for (size_t i = 0; i < DEDUP_HASH_CAP; i++) {
+    free(g_hash_pair[i]); g_hash_pair[i] = NULL;
+    free(g_hash_name[i]); g_hash_name[i] = NULL;
   }
 
   const char *xdg_data_home = getenv("XDG_DATA_HOME");
   const char *home = getenv("HOME");
   if (xdg_data_home && xdg_data_home[0] == '/') {
     char p[512];
-    if (fmt_path(p, sizeof(p), "%s/applications", xdg_data_home, NULL)) scan_desktop_dir(idx, &dd, p);
+    if (fmt_path(p, sizeof(p), "%s/applications", xdg_data_home, NULL)) scan_desktop_dir(p);
   } else if (home && home[0]) {
     char p[512];
-    if (fmt_path(p, sizeof(p), "%s/.local/share/applications", home, NULL)) scan_desktop_dir(idx, &dd, p);
+    if (fmt_path(p, sizeof(p), "%s/.local/share/applications", home, NULL)) scan_desktop_dir(p);
   }
   if (home && home[0]) {
     char p[512];
-    if (fmt_path(p, sizeof(p), "%s/.local/share/flatpak/exports/share/applications", home, NULL)) {
-      scan_desktop_dir(idx, &dd, p);
-    }
+    if (fmt_path(p, sizeof(p), "%s/.local/share/flatpak/exports/share/applications", home, NULL)) scan_desktop_dir(p);
   }
 
   const char *xdg_data_dirs = getenv("XDG_DATA_DIRS");
@@ -367,73 +393,27 @@ void mbar_launcher_index_load(MbarLauncherIndex *idx, bool include_path) {
       for (char *tok = strtok_r(dup, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
         if (tok[0] != '/') continue;
         char p[512];
-        if (fmt_path(p, sizeof(p), "%s/applications", tok, NULL)) scan_desktop_dir(idx, &dd, p);
+        if (fmt_path(p, sizeof(p), "%s/applications", tok, NULL)) scan_desktop_dir(p);
       }
       free(dup);
     }
   } else {
-    scan_desktop_dir(idx, &dd, "/usr/local/share/applications");
-    scan_desktop_dir(idx, &dd, "/usr/share/applications");
+    scan_desktop_dir("/usr/local/share/applications");
+    scan_desktop_dir("/usr/share/applications");
   }
-  scan_desktop_dir(idx, &dd, "/var/lib/flatpak/exports/share/applications");
+  scan_desktop_dir("/var/lib/flatpak/exports/share/applications");
 
   if (include_path) {
-    scan_path_bins(idx, &dd);
+    scan_path_bins();
   }
-  if (idx->count > 1) {
-    qsort(idx->entries, (size_t)idx->count, sizeof(idx->entries[0]), cmp_entries_name);
+  if (g_entry_count > 1) {
+    qsort(g_entries, (size_t)g_entry_count, sizeof(g_entries[0]), cmp_entries_name);
   }
-
-  for (size_t i = 0; i < DEDUP_HASH_CAP; i++) {
-    free(dd.pair_tbl[i]);
-    free(dd.name_tbl[i]);
-  }
-  free(dd.pair_tbl);
-  free(dd.name_tbl);
-  idx->loaded = true;
-}
-
-static const MbarLauncherIndex *g_sort_idx = NULL;
-
-static int cmp_match_item(const void *a, const void *b) {
-  const MbarLauncherMatch *ma = (const MbarLauncherMatch *)a;
-  const MbarLauncherMatch *mb = (const MbarLauncherMatch *)b;
-  if (ma->score != mb->score) return mb->score - ma->score;
-  if (g_sort_idx) {
-    return strcasecmp(g_sort_idx->entries[ma->idx].name,
-                      g_sort_idx->entries[mb->idx].name);
-  }
-  return ma->idx - mb->idx;
-}
-
-int mbar_launcher_filter(const MbarLauncherIndex *idx, const char *query,
-                         MbarLauncherMatch *out, int max_out) {
-  if (!idx || !out || max_out <= 0) return 0;
-  int count = 0;
-  for (int i = 0; i < idx->count && count < max_out; i++) {
-    int sc = fuzzy_score(&idx->entries[i], query);
-    if (sc >= 0) {
-      out[count].idx = i;
-      out[count].score = sc;
-      count++;
-    }
-  }
-  if (count > 1) {
-    g_sort_idx = idx;
-    qsort(out, (size_t)count, sizeof(out[0]), cmp_match_item);
-    g_sort_idx = NULL;
-  }
-  return count;
 }
 
 static void find_terminal_command(char *out, size_t cap) {
-  const char *env = getenv("TERMINAL");
-  if (env && env[0]) {
-    modernwm_safe_copy(out, cap, env);
-    return;
-  }
   static const char *const terms[] = {
-      "foot", "kitty", "alacritty", "wezterm", "ptyxis", "xterm", NULL};
+      "foot", "kitty", "alacritty", "wezterm", "xterm", NULL};
   const char *path_env = getenv("PATH");
   if (path_env) {
     for (int i = 0; terms[i]; i++) {
@@ -443,7 +423,7 @@ static void find_terminal_command(char *out, size_t cap) {
       bool found = false;
       for (char *tok = strtok_r(dup, ":", &save); tok; tok = strtok_r(NULL, ":", &save)) {
         char probe[512];
-        if (!fmt_path(probe, sizeof(probe), "%s/%s", tok, terms[i])) continue;
+        if (!fmt_path(probe, sizeof(probe), "%s/%s", tok, terms[i])) continue; /* truncated */
         if (access(probe, X_OK) == 0) {
           found = true;
           break;
@@ -451,29 +431,66 @@ static void find_terminal_command(char *out, size_t cap) {
       }
       free(dup);
       if (found) {
-        modernwm_safe_copy(out, cap, terms[i]);
+        safe_copy(out, cap, terms[i]);
         return;
       }
     }
   }
-  modernwm_safe_copy(out, cap, "foot");
+  safe_copy(out, cap, "foot");
 }
 
+/* Route command execution through ModernWM compositor IPC so active workspace
+ * msandbox isolation is always honored. Returns true if compositor accepted. */
 static bool try_modernwm_ipc_exec(const char *cmd) {
-  if (!cmd || !cmd[0]) return false;
-  char req[1024];
-  int nw = snprintf(req, sizeof(req), "exec %s", cmd);
-  if (nw <= 0 || (size_t)nw >= sizeof(req)) return false;
-  char resp[256] = "";
-  if (mwm_ipc_client_call(req, resp, sizeof(resp), 400) != MWM_OK) {
+  const char *sock = getenv("MODERNWM_IPC_SOCK");
+  if (!sock || !sock[0] || !cmd || !cmd[0]) return false;
+  /* reject CR/LF to prevent injecting extra line-delimited IPC commands */
+  if (strchr(cmd, '\n') != NULL || strchr(cmd, '\r') != NULL) return false;
+  /* verify the socket path is a real socket owned by this uid before connect() */
+  struct stat sst;
+  if (lstat(sock, &sst) != 0 || !S_ISSOCK(sst.st_mode) || sst.st_uid != getuid()) return false;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  struct timeval tv = {.tv_sec = 0, .tv_usec = 400000};
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  if (strlen(sock) >= sizeof(addr.sun_path)) {
+    close(fd);
     return false;
   }
-  return (strstr(resp, "\"ok\":true") != NULL || strstr(resp, "\"ok\": true") != NULL);
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    close(fd);
+    return false;
+  }
+
+  char payload[900];
+  int nw = snprintf(payload, sizeof(payload), "exec %s\n", cmd);
+  bool ok = false;
+  if (nw > 0 && (size_t)nw < sizeof(payload)) {
+    if (send(fd, payload, (size_t)nw, MSG_NOSIGNAL) == nw) {
+      char resp[256];
+      ssize_t nr = recv(fd, resp, sizeof(resp) - 1, 0);
+      if (nr > 0) {
+        resp[nr] = '\0';
+        if (strstr(resp, "\"ok\":true") != NULL || strstr(resp, "\"ok\": true") != NULL) {
+          ok = true;
+        }
+      }
+    }
+  }
+  close(fd);
+  return ok;
 }
 
+/* Append shell-safe single-quoted arg to buf. Returns false if no room. */
 static bool shell_quote_append(char *buf, size_t cap, size_t *off, const char *arg) {
   size_t o = *off;
-#define PUT(ch) do { if (o + 1 >= cap) return false; buf[o++] = (char)(ch); } while (0)
+  #define PUT(ch) do { if (o + 1 >= cap) return false; buf[o++] = (char)(ch); } while (0)
   PUT('\'');
   for (const char *p = arg; *p; p++) {
     if (*p == '\'') {
@@ -483,14 +500,65 @@ static bool shell_quote_append(char *buf, size_t cap, size_t *off, const char *a
     }
   }
   PUT('\'');
-#undef PUT
+  #undef PUT
   buf[o] = '\0';
   *off = o;
   return true;
 }
 
+/* Tokenize command line into argv[] without invoking /bin/sh */
+static int split_exec_argv(const char *cmd, char *buf, size_t buf_cap,
+                           char **argv_out, int max_args) {
+  if (!cmd || !buf || !argv_out || max_args < 2) return 0;
+  int argc = 0;
+  size_t o = 0;
+  const char *p = cmd;
+
+  while (*p) {
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p) break;
+    /* fail rather than silently truncate: arg count or buffer capacity */
+    if (argc >= max_args - 1) return -1;
+    if (o + 1 >= buf_cap) return -1;
+
+    argv_out[argc++] = buf + o;
+    char quote = 0;
+    while (*p) {
+      if (quote) {
+        if (*p == quote) {
+          quote = 0;
+          p++;
+          continue;
+        }
+        if (quote == '"' && *p == '\\' && p[1]) {
+          p++;
+        }
+        if (o + 1 >= buf_cap) return -1; /* fail, don't truncate */
+        buf[o++] = *p;
+        p++;
+      } else {
+        if (*p == ' ' || *p == '\t') break;
+        if (*p == '\'' || *p == '"') {
+          quote = *p++;
+          continue;
+        }
+        if (*p == '\\' && p[1]) {
+          p++;
+        }
+        if (o + 1 >= buf_cap) return -1; /* fail, don't truncate */
+        buf[o++] = *p;
+        p++;
+      }
+    }
+    if (o >= buf_cap) return -1; /* no room for NUL */
+    buf[o++] = '\0';
+  }
+  argv_out[argc] = NULL;
+  return argc;
+}
+
+/* Fork + execvp an argv array detached (double-fork, stdio->/dev/null). */
 static int spawn_argv_detached(const char *const *argv) {
-  if (!argv || !argv[0]) return -1;
   pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
@@ -513,41 +581,34 @@ static int spawn_argv_detached(const char *const *argv) {
   return 0;
 }
 
-int mbar_launcher_launch_argv(const char *const *argv, int argc) {
-  if (!argv || argc <= 0) return -1;
+/* --run path: reject CR/LF, shell-quote for IPC, pass argv+2 straight to execvp. */
+static int launch_run_argv(const char *const *argv, int argc) {
   for (int i = 0; i < argc; i++) {
-    if (!argv[i] || strchr(argv[i], '\n') != NULL || strchr(argv[i], '\r') != NULL) {
-      return -1;
-    }
+    if (strchr(argv[i], '\n') != NULL || strchr(argv[i], '\r') != NULL) return -1;
   }
+  /* IPC: shell-quote each arg */
   char quoted[1024];
-  size_t off = 0;
-  quoted[0] = '\0';
+  size_t off = 0; quoted[0] = '\0';
   bool quoted_ok = true;
   for (int i = 0; i < argc; i++) {
-    if (i > 0) {
-      if (off + 1 >= sizeof(quoted)) { quoted_ok = false; break; }
-      quoted[off++] = ' ';
-      quoted[off] = '\0';
-    }
-    if (!shell_quote_append(quoted, sizeof(quoted), &off, argv[i])) {
-      quoted_ok = false;
-      break;
-    }
+    if (i > 0) { if (off + 1 >= sizeof(quoted)) { quoted_ok=false; break; } quoted[off++]=' '; quoted[off]='\0'; }
+    if (!shell_quote_append(quoted, sizeof(quoted), &off, argv[i])) { quoted_ok=false; break; }
   }
-  if (quoted_ok && off < sizeof(quoted) && try_modernwm_ipc_exec(quoted)) {
-    return 0;
+  if (quoted_ok && off < sizeof(quoted)) {
+    if (try_modernwm_ipc_exec(quoted)) return 0;
   }
+  /* standalone: argv+2 directly, no re-tokenization */
   return spawn_argv_detached(argv);
 }
 
-int mbar_launcher_launch(const char *command, bool in_terminal) {
+static int launch_detached(const char *command, bool in_terminal) {
   if (!command || !command[0]) return -1;
   char full_cmd[768];
   int nw;
   if (in_terminal) {
     char term[64];
     find_terminal_command(term, sizeof(term));
+    /* terminal-specific exec flag: wezterm `start --`, gnome `--`, else `-e` */
     const char *flag;
     if (strcmp(term, "wezterm") == 0) flag = "start --";
     else if (strcmp(term, "gnome-terminal") == 0 || strcmp(term, "kgx") == 0 ||
@@ -559,15 +620,38 @@ int mbar_launcher_launch(const char *command, bool in_terminal) {
   }
   if (nw <= 0 || (size_t)nw >= sizeof(full_cmd)) return -1;
 
+  /* Prefer compositor IPC so active sandboxed workspaces enforce msandbox */
   if (try_modernwm_ipc_exec(full_cmd)) {
     return 0;
   }
 
+  /* Standalone fallback: direct argv tokenization + execvp() (never /bin/sh -c) */
   char arg_storage[1024];
   char *exec_argv[64];
-  int n_args = mwm_tokenize_argv(full_cmd, arg_storage, sizeof(arg_storage), exec_argv, 64);
+  int n_args = split_exec_argv(full_cmd, arg_storage, sizeof(arg_storage), exec_argv, 64);
   if (n_args <= 0 || !exec_argv[0] || !exec_argv[0][0]) return -1;
-  return spawn_argv_detached((const char *const *)exec_argv);
+
+  pid_t pid = fork();
+  if (pid < 0) return -1;
+  if (pid == 0) {
+    setsid();
+    pid_t pid2 = fork();
+    if (pid2 < 0) _exit(127);
+    if (pid2 > 0) _exit(0);
+
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull >= 0) {
+      dup2(devnull, STDIN_FILENO);
+      dup2(devnull, STDOUT_FILENO);
+      dup2(devnull, STDERR_FILENO);
+      if (devnull > STDERR_FILENO) close(devnull);
+    }
+    execvp(exec_argv[0], exec_argv);
+    _exit(127);
+  }
+  int status = 0;
+  while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+  return 0;
 }
 
 static void restore_termios(void) {
@@ -596,32 +680,49 @@ static bool enable_raw_termios(void) {
   if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) < 0) return false;
   g_raw_active = 1;
   atexit(restore_termios);
-
   struct sigaction sa;
   memset(&sa, 0, sizeof(sa));
   sa.sa_handler = on_term_signal;
   sigaction(SIGINT, &sa, NULL);
   sigaction(SIGTERM, &sa, NULL);
-
-  struct sigaction sa_stp;
-  memset(&sa_stp, 0, sizeof(sa_stp));
-  sa_stp.sa_handler = on_sigtstp;
+  struct sigaction sa_stp; memset(&sa_stp, 0, sizeof(sa_stp)); sa_stp.sa_handler = on_sigtstp;
   sigaction(SIGTSTP, &sa_stp, NULL);
-
-  struct sigaction sa_cont;
-  memset(&sa_cont, 0, sizeof(sa_cont));
-  sa_cont.sa_handler = on_sigcont;
+  struct sigaction sa_cont; memset(&sa_cont, 0, sizeof(sa_cont)); sa_cont.sa_handler = on_sigcont;
   sigaction(SIGCONT, &sa_cont, NULL);
-
-  struct sigaction sa_win;
-  memset(&sa_win, 0, sizeof(sa_win));
-  sa_win.sa_handler = on_sigwinch;
+  struct sigaction sa_win; memset(&sa_win, 0, sizeof(sa_win)); sa_win.sa_handler = on_sigwinch;
   sigaction(SIGWINCH, &sa_win, NULL);
   return true;
 }
 
-static void render_tui(const MbarLauncherIndex *idx, const char *query,
-                       const MbarLauncherMatch *matches, int match_count,
+typedef struct {
+  int idx;
+  int score;
+} MatchItem;
+
+static int cmp_match_item(const void *a, const void *b) {
+  const MatchItem *ma = (const MatchItem *)a;
+  const MatchItem *mb = (const MatchItem *)b;
+  if (ma->score != mb->score) return (mb->score - ma->score);
+  return strcasecmp(g_entries[ma->idx].name, g_entries[mb->idx].name);
+}
+
+static int filter_entries(const char *query, MatchItem *out, int max_out) {
+  int count = 0;
+  for (int i = 0; i < g_entry_count && count < max_out; i++) {
+    int sc = fuzzy_score(&g_entries[i], query);
+    if (sc >= 0) {
+      out[count].idx = i;
+      out[count].score = sc;
+      count++;
+    }
+  }
+  if (count > 1) {
+    qsort(out, (size_t)count, sizeof(out[0]), cmp_match_item);
+  }
+  return count;
+}
+
+static void render_tui(const char *query, const MatchItem *matches, int match_count,
                        int selected, int scroll) {
   struct winsize ws;
   int rows = 24, cols = 80;
@@ -634,7 +735,7 @@ static void render_tui(const MbarLauncherIndex *idx, const char *query,
 
   printf("\033[H\033[2J\033[?25l");
   printf("\033[1;38;2;229;154;36m  MODERNWM \033[38;2;56;189;248m// App Launcher v%s\033[0m\r\n",
-         MODERNWM_VERSION);
+         LAUNCHER_VERSION);
   printf("\033[38;2;158;143;121m  Up/Down: Select  |  Enter: Launch  |  Esc: Cancel  |  %d matches\033[0m\r\n",
          match_count);
   printf("\033[38;2;48;39;27m  ");
@@ -650,8 +751,9 @@ static void render_tui(const MbarLauncherIndex *idx, const char *query,
   } else {
     for (int r = 0; r < list_rows && (scroll + r) < match_count; r++) {
       int mi = scroll + r;
-      const MbarLauncherEntry *e = &idx->entries[matches[mi].idx];
-      if (mi == selected) {
+      const LauncherEntry *e = &g_entries[matches[mi].idx];
+      bool sel = (mi == selected);
+      if (sel) {
         printf("  \033[48;2;229;154;36m\033[38;2;8;7;5m * %-28.28s  %-34.34s %s \033[0m\r\n",
                e->name, e->exec, e->from_desktop ? "[APP]" : "[BIN]");
       } else {
@@ -663,85 +765,82 @@ static void render_tui(const MbarLauncherIndex *idx, const char *query,
   fflush(stdout);
 }
 
-int mbar_launcher_run_cli(int argc, char **argv) {
+static void print_usage(void) {
+  printf("modernwm-launcher (v%s) — ModernWM CLI Application Launcher\n"
+         "Usage:\n"
+         "  modernwm-launcher                  Interactive fuzzy launcher (Wayland/TTY)\n"
+         "  modernwm-launcher --run <cmd>      Launch command detached directly\n"
+         "  modernwm-launcher --list [query]   Print matching apps/commands\n"
+         "  modernwm-launcher <query>          Launch best fuzzy match (or print matches if --list)\n"
+         "  modernwm-launcher --help           Show help\n",
+         LAUNCHER_VERSION);
+}
+
+int main(int argc, char **argv) {
   signal(SIGPIPE, SIG_IGN);
-
-  /* Skip leading mode flag if invoked via mbar --launcher / --launcher-cli */
-  int arg_start = 1;
-  if (arg_start < argc &&
-      (strcmp(argv[arg_start], "--launcher") == 0 ||
-       strcmp(argv[arg_start], "--toggle-launcher") == 0 ||
-       strcmp(argv[arg_start], "--launcher-cli") == 0)) {
-    arg_start++;
+  if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+    print_usage();
+    return 0;
   }
-
-  if (arg_start < argc && strcmp(argv[arg_start], "--run") == 0) {
-    if (arg_start + 1 >= argc) {
-      fprintf(stderr, "mbar launcher: --run requires a command argument\n");
+  if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-v") == 0)) {
+    printf("modernwm-launcher %s (ModernWM)\n", LAUNCHER_VERSION);
+    return 0;
+  }
+  if (argc >= 2 && strcmp(argv[1], "--run") == 0) {
+    if (argc < 3) {
+      fprintf(stderr, "modernwm-launcher: --run requires a command argument\n");
       return 1;
     }
-    return mbar_launcher_launch_argv((const char *const *)(argv + arg_start + 1),
-                                     argc - (arg_start + 1)) == 0
-               ? 0
-               : 1;
+    return launch_run_argv((const char *const *)(argv + 2), argc - 2) == 0 ? 0 : 1;
   }
 
-  MbarLauncherIndex *idx = calloc(1, sizeof(*idx));
-  if (!idx) return 1;
-  mbar_launcher_index_load(idx, true);
+  collect_all_entries(true);
 
-  if (arg_start < argc && strcmp(argv[arg_start], "--list") == 0) {
-    const char *q = (arg_start + 1 < argc) ? argv[arg_start + 1] : "";
-    MbarLauncherMatch *matches = calloc((size_t)(idx->count + 1), sizeof(*matches));
-    if (!matches) { free(idx); return 1; }
-    int mcnt = mbar_launcher_filter(idx, q, matches, idx->count);
+  if (argc >= 2 && strcmp(argv[1], "--list") == 0) {
+    const char *q = (argc >= 3) ? argv[2] : "";
+    MatchItem *matches = calloc((size_t)(g_entry_count + 1), sizeof(MatchItem));
+    if (!matches) return 1;
+    int mcnt = filter_entries(q, matches, g_entry_count);
     for (int i = 0; i < mcnt; i++) {
-      const MbarLauncherEntry *e = &idx->entries[matches[i].idx];
+      const LauncherEntry *e = &g_entries[matches[i].idx];
       printf("%s\t%s\t%s\n", e->name, e->exec, e->from_desktop ? "app" : "bin");
     }
     free(matches);
-    free(idx);
     return 0;
   }
 
-  if (arg_start < argc && argv[arg_start][0] != '-') {
-    MbarLauncherMatch *matches = calloc((size_t)(idx->count + 1), sizeof(*matches));
-    if (!matches) { free(idx); return 1; }
-    int mcnt = mbar_launcher_filter(idx, argv[arg_start], matches, idx->count);
+  if (argc >= 2 && argv[1][0] != '-') {
+    MatchItem *matches = calloc((size_t)(g_entry_count + 1), sizeof(MatchItem));
+    if (!matches) return 1;
+    int mcnt = filter_entries(argv[1], matches, g_entry_count);
     int rc = 1;
     if (mcnt > 0) {
-      const MbarLauncherEntry *best = &idx->entries[matches[0].idx];
-      rc = (mbar_launcher_launch(best->exec, best->terminal) == 0) ? 0 : 1;
+      const LauncherEntry *best = &g_entries[matches[0].idx];
+      rc = (launch_detached(best->exec, best->terminal) == 0) ? 0 : 1;
     } else {
-      rc = (mbar_launcher_launch(argv[arg_start], false) == 0) ? 0 : 1;
+      rc = (launch_detached(argv[1], false) == 0) ? 0 : 1;
     }
     free(matches);
-    free(idx);
     return rc;
   }
 
   if (!enable_raw_termios()) {
-    for (int i = 0; i < idx->count && i < 25; i++) {
-      printf("%s -> %s\n", idx->entries[i].name, idx->entries[i].exec);
+    for (int i = 0; i < g_entry_count && i < 25; i++) {
+      printf("%s -> %s\n", g_entries[i].name, g_entries[i].exec);
     }
-    free(idx);
     return 0;
   }
 
-  MbarLauncherMatch *matches = calloc((size_t)(idx->count + 1), sizeof(*matches));
-  if (!matches) {
-    restore_termios();
-    free(idx);
-    return 1;
-  }
+  MatchItem *matches = calloc((size_t)(g_entry_count + 1), sizeof(MatchItem));
+  if (!matches) return 1;
 
-  char query[MBAR_LAUNCHER_MAX_QUERY] = "";
+  char query[LAUNCHER_MAX_QUERY] = "";
   int selected = 0;
   int scroll = 0;
   int exit_code = 0;
 
   for (;;) {
-    int mcnt = mbar_launcher_filter(idx, query, matches, idx->count);
+    int mcnt = filter_entries(query, matches, g_entry_count);
     if (selected >= mcnt) selected = mcnt > 0 ? mcnt - 1 : 0;
     if (selected < 0) selected = 0;
 
@@ -754,7 +853,7 @@ int mbar_launcher_run_cli(int argc, char **argv) {
     if (selected >= scroll + list_rows) scroll = selected - list_rows + 1;
     if (scroll < 0) scroll = 0;
 
-    render_tui(idx, query, matches, mcnt, selected, scroll);
+    render_tui(query, matches, mcnt, selected, scroll);
 
     unsigned char ch = 0;
     ssize_t n;
@@ -764,9 +863,8 @@ int mbar_launcher_run_cli(int argc, char **argv) {
     } while (n < 0 && errno == EINTR && !g_need_redraw && !g_sigwinch);
     if (n <= 0) {
       if (n < 0 && errno == EINTR && (g_need_redraw || g_sigwinch)) {
-        g_need_redraw = 0;
-        g_sigwinch = 0;
-        continue;
+        g_need_redraw = 0; g_sigwinch = 0;
+        continue; /* re-render (e.g. SIGWINCH/SIGCONT) */
       }
       break;
     }
@@ -784,13 +882,14 @@ int mbar_launcher_run_cli(int argc, char **argv) {
       if (s1 == 1) {
         slen = 1;
         if (seq[0] == '[' || seq[0] == 'O') {
+          /* consume full CSI/SS3 until terminating byte 0x40..0x7E */
           for (;;) {
             ssize_t sn;
             unsigned char b;
             do { sn = read(STDIN_FILENO, &b, 1); } while (sn < 0 && errno == EINTR);
             if (sn != 1) break;
             if (slen + 1 < sizeof(seq)) seq[slen++] = b;
-            if (b >= 0x40 && b <= 0x7E) break;
+            if (b >= 0x40 && b <= 0x7E) break; /* final byte */
           }
         }
       }
@@ -798,7 +897,10 @@ int mbar_launcher_run_cli(int argc, char **argv) {
       tmp.c_cc[VTIME] = 0;
       tcsetattr(STDIN_FILENO, TCSANOW, &tmp);
 
-      if (s1 <= 0) break;
+      if (s1 <= 0) {
+        break;
+      }
+      /* only consume known arrows; ignore other CSI (e.g. ~ terminated) */
       if (seq[0] == '[' && slen >= 2) {
         unsigned char fin = seq[slen - 1];
         if (fin == 'A' && slen == 2 && selected > 0) selected--;
@@ -807,17 +909,18 @@ int mbar_launcher_run_cli(int argc, char **argv) {
       continue;
     }
 
-    if (ch == 3) break;
+    if (ch == 3) {
+      break;
+    }
     if (ch == '\r' || ch == '\n') {
       restore_termios();
       if (mcnt > 0 && selected >= 0 && selected < mcnt) {
-        const MbarLauncherEntry *e = &idx->entries[matches[selected].idx];
-        exit_code = (mbar_launcher_launch(e->exec, e->terminal) == 0) ? 0 : 1;
+        const LauncherEntry *e = &g_entries[matches[selected].idx];
+        exit_code = (launch_detached(e->exec, e->terminal) == 0) ? 0 : 1;
       } else if (query[0]) {
-        exit_code = (mbar_launcher_launch(query, false) == 0) ? 0 : 1;
+        exit_code = (launch_detached(query, false) == 0) ? 0 : 1;
       }
       free(matches);
-      free(idx);
       return exit_code;
     }
     if (ch == 127 || ch == '\b') {
@@ -848,6 +951,5 @@ int mbar_launcher_run_cli(int argc, char **argv) {
 
   restore_termios();
   free(matches);
-  free(idx);
   return 0;
 }

@@ -25,8 +25,8 @@ static void init_workspaces(struct modernwm_server *server) {
       server->active_workspace_idx >= server->workspace_count) {
     server->active_workspace_idx = 0;
   }
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
     if (p->workspace_idx < 0 || p->workspace_idx >= server->workspace_count) {
       p->workspace_idx = 0;
     }
@@ -695,8 +695,7 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
   server->wallpaper_mode = MODERNWM_WALLPAPER_FILL;
   server->wallpaper_color = 0;
   server->workspace_count = 5;
-  snprintf(server->system_menu_cmd, sizeof(server->system_menu_cmd), "mbar --toggle-menu");
-  snprintf(server->launcher_cmd, sizeof(server->launcher_cmd), "mbar --toggle-launcher");
+  snprintf(server->system_menu_cmd, sizeof(server->system_menu_cmd), "mmenu");
   server->status_bar_enabled = true;
   server->status_bar_floating = true;
   server->status_bar_bottom = false;
@@ -783,9 +782,8 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
         "show_bluetooth = false\n"
         "show_volume = false\n\n"
         "[menu]\n"
-        "# System menu & app launcher (powered by unified mbar shell, or custom command)\n"
-        "command = \"mbar --toggle-menu\"\n"
-        "launcher_command = \"mbar --toggle-launcher\"\n\n"
+        "# System menu: mmenu (layer-shell system menu), xp-tray, launcher, terminal, or custom command\n"
+        "command = \"mmenu\"\n\n"
         "[session]\n"
         "polkit_agent = \"auto\"\n"
         "secret_service = \"auto\"\n"
@@ -1148,9 +1146,6 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
             strcmp(key, "menu_cmd") == 0) {
           parse_trimmed_quoted(val_raw, server->system_menu_cmd,
                                sizeof(server->system_menu_cmd));
-        } else if (strcmp(key, "launcher_command") == 0 || strcmp(key, "launcher_cmd") == 0) {
-          parse_trimmed_quoted(val_raw, server->launcher_cmd,
-                               sizeof(server->launcher_cmd));
         } else if (strcmp(key, "menu_mode") == 0) {
           char mode[32];
           parse_trimmed_quoted(val_raw, mode, sizeof(mode));
@@ -1388,14 +1383,16 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
     apply_output_configs(server);
     sync_all_outputs_geometry(server);
     arrange_layers(server);
-    arrange_tiled_planets(server);
-    if (server->focused_planet) {
-      focus_planet(server, server->focused_planet);
+    arrange_tiled_windows(server);
+    if (server->focused_window) {
+      focus_window(server, server->focused_window);
     }
+    server->menu_dirty = true;
+    server->launcher_dirty = true;
     server->win_fx_dirty = true;
     server->wallpaper_dirty = true;
+    server->hud_dirty = true;
     spawn_command("UID_NUM=\"$(id -u)\"; pkill -u \"$UID_NUM\" -USR2 -x mnotify >/dev/null 2>&1 || true");
-    spawn_command("UID_NUM=\"$(id -u)\"; pkill -u \"$UID_NUM\" -USR2 -x mbar >/dev/null 2>&1 || true");
   }
   wake_compositor_loop(server);
 }

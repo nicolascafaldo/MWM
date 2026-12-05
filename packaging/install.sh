@@ -47,7 +47,7 @@ Usage: bash ./packaging/install.sh [OPTIONS]
 
 Cleans any previous ModernWM installations and stale build outputs,
 installs minimal native Fedora OS/build dependencies, compiles a fresh native C11 build
-(modernwm-compositor, mbar [with mmenu & modernwm-launcher symlinks], mlock, mnotify, mshot, mclip, msandbox, waykeyd, waykey, pam_waykey.so, mwm-config-cli),
+(modernwm-compositor, modernwm-launcher, mbar, mmenu, mlock, mnotify, mshot, mclip, msandbox, waykeyd, waykey, pam_waykey.so, mwm-config-cli),
 and installs ModernWM v0.1.0.
 (User config in ~/.config/modernwm is preserved unless --purge-config is passed.)
 
@@ -599,8 +599,7 @@ show_bluetooth = false
 show_volume = false
 
 [menu]
-command = "mbar --toggle-menu"
-launcher_command = "mbar --toggle-launcher"
+command = "mmenu"
 
 [idle]
 lock_timeout = 600
@@ -766,7 +765,7 @@ main() {
   info "Select 'ModernWM (Wayland)' on your login screen (reboot or log out so GDM/SDDM picks up the new session)."
   info "Launch ModernWM compositor with: modernwm (or 'make run')"
   info "Set wallpaper with: modernwm --wallpaper /path/to/image.png fill"
-  info "Launch App Launcher with: modernwm-launcher (or 'mbar --launcher' / 'modernwm --launcher')"
+  info "Launch CLI app launcher with: modernwm-launcher (or 'modernwm --launcher')"
   info "Launch ModernWM Configuration with: mwm-config-cli (or 'modernwm --config')"
 }
 

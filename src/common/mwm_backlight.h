@@ -1,7 +1,7 @@
 #ifndef MWM_BACKLIGHT_H
 #define MWM_BACKLIGHT_H
 
-#include "modernwm-common.h"
+#include "mwm_error.h"
 
 #include <stdbool.h>
 #include <stddef.h>

@@ -9,9 +9,7 @@
 #include "modernwm-common.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <math.h>
 #include <poll.h>
 #include <stdio.h>
@@ -19,8 +17,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -422,155 +418,4 @@ MwmErr mwm_ipc_write_all(int fd, const char *buf, size_t len) {
     off += (size_t)n;
   }
   return MWM_OK;
-}
-
-static bool ipc_is_owned_socket(const char *path) {
-  if (!path || !path[0]) return false;
-  struct stat st;
-  if (lstat(path, &st) != 0) return false;
-  return S_ISSOCK(st.st_mode) && st.st_uid == geteuid();
-}
-
-static int ipc_connect_verified(const char *path) {
-  if (!ipc_is_owned_socket(path)) return -1;
-  struct sockaddr_un sa;
-  memset(&sa, 0, sizeof(sa));
-  if (strlen(path) >= sizeof(sa.sun_path)) return -1;
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return -1;
-  sa.sun_family = AF_UNIX;
-  memcpy(sa.sun_path, path, strlen(path) + 1);
-  if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
-    close(fd);
-    return -1;
-  }
-  if (mwm_ipc_verify_peer_uid(fd, geteuid(), NULL) != MWM_OK) {
-    close(fd);
-    return -1;
-  }
-  return fd;
-}
-
-bool mwm_ipc_find_socket(char *out, size_t cap) {
-  if (!out || cap < 2) return false;
-  out[0] = '\0';
-
-  const char *env = getenv("MODERNWM_IPC_SOCK");
-  if (env && env[0]) {
-    int fd = ipc_connect_verified(env);
-    if (fd >= 0) {
-      close(fd);
-      modernwm_safe_copy(out, cap, env);
-      return true;
-    }
-  }
-
-  const char *rt = getenv("XDG_RUNTIME_DIR");
-  char fallback_rt[64];
-  if (!rt || rt[0] != '/') {
-    snprintf(fallback_rt, sizeof(fallback_rt), "/run/user/%u", (unsigned int)geteuid());
-    rt = fallback_rt;
-  }
-
-  DIR *d = opendir(rt);
-  if (!d) return false;
-  char best[256] = {0};
-  time_t best_mt = 0;
-  struct dirent *ent;
-  while ((ent = readdir(d)) != NULL) {
-    if (strncmp(ent->d_name, "modernwm-ipc-", 13) != 0) continue;
-    size_t nl = strlen(ent->d_name);
-    if (nl < 18 || strcmp(ent->d_name + nl - 5, ".sock") != 0) continue;
-    char cand[256];
-    int nw = snprintf(cand, sizeof(cand), "%s/%s", rt, ent->d_name);
-    if (nw < 0 || (size_t)nw >= sizeof(cand)) continue;
-    struct stat st;
-    if (lstat(cand, &st) != 0 || !S_ISSOCK(st.st_mode) || st.st_uid != geteuid()) continue;
-    if (st.st_mtime >= best_mt) {
-      int fd = ipc_connect_verified(cand);
-      if (fd >= 0) {
-        close(fd);
-        best_mt = st.st_mtime;
-        modernwm_safe_copy(best, sizeof(best), cand);
-      }
-    }
-  }
-  closedir(d);
-
-  if (!best[0]) return false;
-  modernwm_safe_copy(out, cap, best);
-  return true;
-}
-
-MwmErr mwm_ipc_client_call_path(const char *sock_path_arg, const char *cmd,
-                                char *reply_out, size_t reply_cap, int timeout_ms) {
-  if (!cmd || !cmd[0]) return MWM_ERR_INVALID_ARG;
-  if (reply_out && reply_cap > 0) reply_out[0] = '\0';
-
-  /* Reject embedded newlines/NUL-adjacent control bytes that could smuggle commands */
-  size_t cmd_len = strlen(cmd);
-  if (cmd_len >= MWM_IPC_MAX_MSG_BYTES) return MWM_ERR_BOUNDS;
-  for (size_t i = 0; i < cmd_len; i++) {
-    unsigned char ch = (unsigned char)cmd[i];
-    if (ch == '\r' || ch == '\n' || (ch < 0x20 && ch != '\t')) return MWM_ERR_PARSE;
-  }
-
-  char sock_path[256];
-  if (sock_path_arg && sock_path_arg[0]) {
-    modernwm_safe_copy(sock_path, sizeof(sock_path), sock_path_arg);
-  } else if (!mwm_ipc_find_socket(sock_path, sizeof(sock_path))) {
-    return MWM_ERR_NOT_FOUND;
-  }
-  int fd = ipc_connect_verified(sock_path);
-  if (fd < 0) return MWM_ERR_IO;
-
-  char wire[MWM_IPC_MAX_MSG_BYTES + 2];
-  memcpy(wire, cmd, cmd_len);
-  wire[cmd_len] = '\n';
-  wire[cmd_len + 1] = '\0';
-
-  MwmErr werr = mwm_ipc_write_all(fd, wire, cmd_len + 1);
-  if (werr != MWM_OK) {
-    close(fd);
-    return werr;
-  }
-  shutdown(fd, SHUT_WR);
-
-  if (!reply_out || reply_cap < 2) {
-    close(fd);
-    return MWM_OK;
-  }
-
-  int eff_timeout = (timeout_ms > 0) ? timeout_ms : 1500;
-  long long deadline_ms = ipc_mono_ms() + (long long)eff_timeout;
-  size_t total = 0;
-  while (total + 1 < reply_cap) {
-    long long rem_ms = deadline_ms - ipc_mono_ms();
-    if (rem_ms <= 0) break;
-    struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
-    int pr = poll(&pfd, 1, (int)rem_ms);
-    if (pr < 0) {
-      if (errno == EINTR) continue;
-      close(fd);
-      reply_out[total] = '\0';
-      return MWM_ERR_IO;
-    }
-    if (pr == 0) break;
-    ssize_t n = read(fd, reply_out + total, (reply_cap - 1) - total);
-    if (n < 0) {
-      if (errno == EINTR) continue;
-      close(fd);
-      reply_out[total] = '\0';
-      return MWM_ERR_IO;
-    }
-    if (n == 0) break;
-    total += (size_t)n;
-  }
-  close(fd);
-  reply_out[total] = '\0';
-  return (total > 0) ? MWM_OK : MWM_ERR_IO;
-}
-
-MwmErr mwm_ipc_client_call(const char *cmd, char *reply_out, size_t reply_cap, int timeout_ms) {
-  return mwm_ipc_client_call_path(NULL, cmd, reply_out, reply_cap, timeout_ms);
 }

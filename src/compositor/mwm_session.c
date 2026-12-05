@@ -31,7 +31,7 @@ static const char *terminal_cmd_flag(const char *term) {
 
 #include <sys/syscall.h>
 
-struct wlr_surface *planet_surface(const struct modernwm_planet *p) {
+struct wlr_surface *window_surface(const struct modernwm_window *p) {
   if (!p) return NULL;
 #ifdef MODERNWM_HAS_XWAYLAND
   if (p->is_xwayland) {
@@ -41,7 +41,7 @@ struct wlr_surface *planet_surface(const struct modernwm_planet *p) {
   return (p->xdg_toplevel && p->xdg_toplevel->base) ? p->xdg_toplevel->base->surface : NULL;
 }
 
-const char *planet_app_id(const struct modernwm_planet *p) {
+const char *window_app_id(const struct modernwm_window *p) {
   if (!p) return "";
 #ifdef MODERNWM_HAS_XWAYLAND
   if (p->is_xwayland) {
@@ -51,7 +51,7 @@ const char *planet_app_id(const struct modernwm_planet *p) {
   return (p->xdg_toplevel && p->xdg_toplevel->app_id) ? p->xdg_toplevel->app_id : "";
 }
 
-const char *planet_title_str(const struct modernwm_planet *p) {
+const char *window_title_str(const struct modernwm_window *p) {
   if (!p) return "";
 #ifdef MODERNWM_HAS_XWAYLAND
   if (p->is_xwayland) {
@@ -61,7 +61,7 @@ const char *planet_title_str(const struct modernwm_planet *p) {
   return (p->xdg_toplevel && p->xdg_toplevel->title) ? p->xdg_toplevel->title : "";
 }
 
-void planet_set_activated(struct modernwm_planet *p, bool activated) {
+void window_set_activated(struct modernwm_window *p, bool activated) {
   if (!p) return;
 #ifdef MODERNWM_HAS_XWAYLAND
   if (p->is_xwayland) {
@@ -79,7 +79,7 @@ void planet_set_activated(struct modernwm_planet *p, bool activated) {
   }
 }
 
-void planet_send_close(struct modernwm_planet *p) {
+void window_send_close(struct modernwm_window *p) {
   if (!p) return;
 #ifdef MODERNWM_HAS_XWAYLAND
   if (p->is_xwayland) {
@@ -94,7 +94,7 @@ void planet_send_close(struct modernwm_planet *p) {
   }
 }
 
-void planet_get_box(const struct modernwm_planet *p, struct wlr_box *box) {
+void window_get_box(const struct modernwm_window *p, struct wlr_box *box) {
   memset(box, 0, sizeof(*box));
   if (!p) return;
 #ifdef MODERNWM_HAS_XWAYLAND
@@ -113,7 +113,7 @@ void planet_get_box(const struct modernwm_planet *p, struct wlr_box *box) {
   }
 }
 
-void planet_update_clip(struct modernwm_planet *p) {
+void window_update_clip(struct modernwm_window *p) {
   if (!p) return;
   bool clip_tiled = p->mapped && !p->is_override_redirect && !p->is_floating &&
                     p->server && p->server->autotile_enabled && p->has_tile_rect &&
@@ -182,7 +182,7 @@ void planet_update_clip(struct modernwm_planet *p) {
   }
 }
 
-uint32_t planet_configure_box(struct modernwm_planet *p, int x, int y, int w, int h, bool tiled) {
+uint32_t window_configure_box(struct modernwm_window *p, int x, int y, int w, int h, bool tiled) {
   if (!p) return 0;
 #ifdef MODERNWM_HAS_XWAYLAND
   if (p->is_xwayland) {
@@ -1230,10 +1230,6 @@ void start_ecosystem_daemons(struct modernwm_server *server) {
       "xdg-desktop-portal-gtk xdg-desktop-portal-gnome; do "
       "systemctl --user try-restart --no-block \"$_punit\" >/dev/null 2>&1 || true; "
       "done; fi; "
-      "if command -v mbar >/dev/null 2>&1; then "
-      "if pgrep -u \"$UID_NUM\" -x mbar >/dev/null 2>&1; then "
-      "pkill -u \"$UID_NUM\" -USR2 -x mbar >/dev/null 2>&1 || true; "
-      "else mbar >/dev/null 2>&1 & fi; fi; "
       "if command -v mnotify >/dev/null 2>&1; then "
       "if pgrep -u \"$UID_NUM\" -x mnotify >/dev/null 2>&1; then "
       "pkill -u \"$UID_NUM\" -USR2 -x mnotify >/dev/null 2>&1 || true; "
@@ -1272,7 +1268,7 @@ void cleanup_ecosystem_session(struct modernwm_server *server) {
   if (!server->standalone_session && !server->session) return;
   run_blocking_sh(
       "UID_NUM=\"$(id -u)\"; "
-      "for proc in mnotify mclip mlock mbar swayosd-server kanshi gammastep udiskie; do "
+      "for proc in mnotify mclip mlock mmenu mbar swayosd-server kanshi gammastep udiskie; do "
       "pkill -u \"$UID_NUM\" -x \"$proc\" >/dev/null 2>&1 || true; "
       "done; "
       "if command -v systemctl >/dev/null 2>&1; then "
@@ -1529,6 +1525,14 @@ void launch_battery_monitor(void) {
   }
 }
 
+void launch_calendar_applet(struct modernwm_server *server) {
+  if (server) {
+    server->clock_popup_pinned = !server->clock_popup_pinned;
+    server->tooltip_dirty = true;
+    server->hud_last_render_sec = 0;
+  }
+}
+
 static const char *find_default_browser(void) {
   static const char *const candidates[] = {
       "firefox", "chromium", "chromium-browser", "google-chrome",
@@ -1700,6 +1704,7 @@ bool schedule_all_outputs_frame(struct modernwm_server *server) {
 }
 
 void wake_compositor_loop(struct modernwm_server *server) {
+  server->hud_dirty = true;
   if (server->layout_tx_active) {
     return;
   }
@@ -1708,74 +1713,371 @@ void wake_compositor_loop(struct modernwm_server *server) {
   }
 }
 
-static void spawn_mbar_flag(const char *flag) {
-  char bin[512];
-  if (resolve_sibling_or_path_bin("mbar", bin, sizeof(bin))) {
-    char *const argv[] = {bin, (char *)flag, NULL};
-    spawn_exec_argv(bin, argv);
-  } else {
-    char cmd[128];
-    snprintf(cmd, sizeof(cmd), "mbar %s", flag);
-    spawn_command(cmd);
+void wake_overlay_loop(struct modernwm_server *server) {
+  if (server->layout_tx_active) {
+    return;
   }
+  if (!schedule_all_outputs_frame(server) && server->anim_timer) {
+    wl_event_source_timer_update(server->anim_timer, 1);
+  }
+}
+
+
+
+
+
+
+
+
+void close_overlays(struct modernwm_server *server) {
+  bool had_overlay = server->sys_menu_open || server->launcher_open;
+  server->sys_menu_open = false;
+  server->menu_dirty = false;
+  server->sys_menu_hover = -1;
+  server->launcher_open = false;
+  server->launcher_dirty = false;
+  server->launcher_hover = -1;
+  if (server->menu_scene_buf) {
+    wlr_scene_node_set_enabled(&server->menu_scene_buf->node, false);
+  }
+  if (server->launcher_scene_buf) {
+    wlr_scene_node_set_enabled(&server->launcher_scene_buf->node, false);
+  }
+  if (had_overlay && server->focused_window) {
+    focus_window(server, server->focused_window);
+  }
+  wake_compositor_loop(server);
+}
+
+void toggle_sys_menu(struct modernwm_server *server) {
+  if (server->sys_menu_open) {
+    close_overlays(server);
+    return;
+  }
+  server->launcher_open = false;
+  server->launcher_dirty = false;
+  if (server->launcher_scene_buf) {
+    wlr_scene_node_set_enabled(&server->launcher_scene_buf->node, false);
+  }
+  server->sys_menu_open = true;
+  server->menu_dirty = true;
+  server->sys_menu_selected = -1;
+  struct wlr_box mbox = {0};
+  get_primary_output_box(server, &mbox, NULL);
+  server->sys_menu_hover =
+      server->cursor
+          ? modernwm_xp_menu_hover_at(server, mbox.width, mbox.height,
+                                    server->cursor->x - mbox.x,
+                                    server->cursor->y - mbox.y)
+          : -1;
+  wlr_seat_keyboard_notify_clear_focus(server->seat);
+  wake_compositor_loop(server);
+}
+
+static void add_app_entry(struct modernwm_server *server, const char *name,
+                          const char *exec_cmd, const char *generic,
+                          const char *icon_name, bool terminal) {
+  if (!name || !name[0] || !exec_cmd || !exec_cmd[0]) return;
+  if (server->launcher_app_count >= MODERNWM_MAX_APPS) return;
+  for (int i = 0; i < server->launcher_app_count; i++) {
+    if (strcasecmp(server->launcher_apps[i].name, name) == 0 &&
+        strcasecmp(server->launcher_apps[i].exec, exec_cmd) == 0) {
+      return;
+    }
+  }
+  struct modernwm_app_entry *e = &server->launcher_apps[server->launcher_app_count++];
+  snprintf(e->name, sizeof(e->name), "%s", name);
+  snprintf(e->exec, sizeof(e->exec), "%s", exec_cmd);
+  snprintf(e->generic, sizeof(e->generic), "%s", generic ? generic : "");
+  snprintf(e->icon_name, sizeof(e->icon_name), "%s", icon_name ? icon_name : "");
+  e->has_icon = false;
+  e->icon_tried = false;
+  e->terminal = terminal;
+}
+
+static void sanitize_desktop_exec(const char *raw, char *out, size_t out_sz) {
+  if (!out || out_sz == 0) return;
+  char buf[512];
+  snprintf(buf, sizeof(buf), "%s", raw ? raw : "");
+  size_t len = strlen(buf);
+  while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                     buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+    buf[--len] = '\0';
+  }
+  /* Strip XDG field codes (%u, %U, %f, %F, %i, %c, %k, etc.) and Flatpak @@u / @@ tokens */
+  size_t oi = 0;
+  for (size_t i = 0; buf[i] && oi + 1 < out_sz; i++) {
+    if ((buf[i] == '@' && buf[i + 1] == '@') &&
+        (i == 0 || buf[i - 1] == ' ' || buf[i - 1] == '\t')) {
+      if (buf[i + 2] == 'u' || buf[i + 2] == 'U') {
+        if (buf[i + 3] == '\0' || buf[i + 3] == ' ' || buf[i + 3] == '\t') {
+          i += 2;
+          continue;
+        }
+      } else if (buf[i + 2] == '\0' || buf[i + 2] == ' ' || buf[i + 2] == '\t') {
+        i += 1;
+        continue;
+      }
+    }
+    if (buf[i] == '%' && buf[i + 1] != '\0') {
+      if (buf[i + 1] == '%') {
+        out[oi++] = '%';
+      }
+      i++;
+      continue;
+    }
+    if (buf[i] == ' ' && oi > 0 && out[oi - 1] == ' ') {
+      continue;
+    }
+    out[oi++] = buf[i];
+  }
+  while (oi > 0 && (out[oi - 1] == ' ' || out[oi - 1] == '\t')) oi--;
+  out[oi] = '\0';
+}
+
+static bool try_exec_available(const char *try_exec) {
+  if (!try_exec || !try_exec[0]) return true;
+  if (try_exec[0] == '/') return access(try_exec, X_OK) == 0;
+  return command_exists_in_path(try_exec);
+}
+
+static void scan_desktop_dir(struct modernwm_server *server, const char *dir_path, int depth) {
+  if (!dir_path || !dir_path[0] || depth > 2) return;
+  DIR *dir = opendir(dir_path);
+  if (!dir) return;
+  struct dirent *ent;
+  while ((ent = readdir(dir)) != NULL && server->launcher_app_count < MODERNWM_MAX_APPS) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+
+    char full[768];
+    int full_len = snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+    if (full_len < 0 || (size_t)full_len >= sizeof(full)) continue; /* truncated path */
+    struct stat st;
+    /* lstat: don't follow directory symlinks (avoid symlink cycles). */
+    if (lstat(full, &st) == 0) {
+      if (S_ISDIR(st.st_mode)) {
+        scan_desktop_dir(server, full, depth + 1);
+        continue;
+      }
+      if (S_ISLNK(st.st_mode)) {
+        /* resolve target only for files, not recursion into dirs */
+        struct stat tst;
+        if (stat(full, &tst) == 0 && S_ISDIR(tst.st_mode)) continue;
+      }
+    }
+
+    size_t nlen = strlen(ent->d_name);
+    if (nlen < 9 || strcmp(ent->d_name + nlen - 8, ".desktop") != 0) continue;
+
+    FILE *fp = fopen(full, "r");
+    if (!fp) continue;
+
+    bool in_main = false;
+    bool hidden = false;
+    bool nodisplay = false;
+    bool is_app = false;
+    bool terminal = false;
+    char name[96] = "";
+    char exec_cmd[512] = "";
+    char try_exec[256] = "";
+    char generic[64] = "";
+    char icon_name[128] = "";
+    char line[1024];
+
+    while (fgets(line, sizeof(line), fp)) {
+      char *p = line;
+      while (*p == ' ' || *p == '\t') p++;
+      if (*p == '#' || *p == '\n' || *p == '\r' || *p == '\0') continue;
+      if (*p == '[') {
+        in_main = (strncmp(p, "[Desktop Entry]", 15) == 0);
+        continue;
+      }
+      if (!in_main) continue;
+
+      char *eq = strchr(p, '=');
+      if (!eq) continue;
+      *eq = '\0';
+      char *k = p;
+      size_t klen = strlen(k);
+      while (klen > 0 && (k[klen - 1] == ' ' || k[klen - 1] == '\t')) k[--klen] = '\0';
+
+      char *val = eq + 1;
+      while (*val == ' ' || *val == '\t') val++;
+      size_t vlen = strlen(val);
+      while (vlen > 0 && (val[vlen - 1] == '\n' || val[vlen - 1] == '\r' ||
+                          val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) {
+        val[--vlen] = '\0';
+      }
+
+      if (strcmp(k, "Type") == 0) {
+        is_app = (strcmp(val, "Application") == 0);
+      } else if (strcmp(k, "NoDisplay") == 0) {
+        nodisplay = (strcasecmp(val, "true") == 0);
+      } else if (strcmp(k, "Hidden") == 0) {
+        hidden = (strcasecmp(val, "true") == 0);
+      } else if (strcmp(k, "Terminal") == 0) {
+        terminal = (strcasecmp(val, "true") == 0);
+      } else if (strcmp(k, "Name") == 0 && !name[0]) {
+        snprintf(name, sizeof(name), "%s", val);
+      } else if (strcmp(k, "GenericName") == 0 && !generic[0]) {
+        snprintf(generic, sizeof(generic), "%s", val);
+      } else if (strcmp(k, "Icon") == 0 && !icon_name[0]) {
+        snprintf(icon_name, sizeof(icon_name), "%s", val);
+      } else if (strcmp(k, "TryExec") == 0 && !try_exec[0]) {
+        snprintf(try_exec, sizeof(try_exec), "%s", val);
+      } else if (strcmp(k, "Exec") == 0 && !exec_cmd[0]) {
+        sanitize_desktop_exec(val, exec_cmd, sizeof(exec_cmd));
+      }
+    }
+    fclose(fp);
+
+    if (is_app && !hidden && !nodisplay && name[0] && exec_cmd[0] &&
+        try_exec_available(try_exec)) {
+      add_app_entry(server, name, exec_cmd, generic, icon_name, terminal);
+    }
+  }
+  closedir(dir);
+}
+
+static int cmp_app_entry_az(const void *a, const void *b) {
+  const struct modernwm_app_entry *ea = (const struct modernwm_app_entry *)a;
+  const struct modernwm_app_entry *eb = (const struct modernwm_app_entry *)b;
+  return strcasecmp(ea->name, eb->name);
+}
+
+static void scan_desktop_applications(struct modernwm_server *server) {
+  server->launcher_app_count = 0;
+  /* Built-in guaranteed out-of-the-box applications */
+  add_app_entry(server, "Terminal (Default)", "__MODERNWM_TERMINAL__", "Shell", "utilities-terminal", true);
+  add_app_entry(server, "ModernWM Configuration", "__MODERNWM_TUI__", "Settings", "preferences-desktop", false);
+  add_app_entry(server, "ModernWM Launcher", "modernwm-launcher", "CLI Launcher", "system-run", true);
+
+  const char *home = getenv("HOME");
+  const char *xdg_data_home = getenv("XDG_DATA_HOME");
+  if (xdg_data_home && xdg_data_home[0]) {
+    char p[560];
+    snprintf(p, sizeof(p), "%s/applications", xdg_data_home);
+    scan_desktop_dir(server, p, 0);
+    snprintf(p, sizeof(p), "%s/flatpak/exports/share/applications", xdg_data_home);
+    scan_desktop_dir(server, p, 0);
+  }
+  if (home && home[0]) {
+    char p[560];
+    snprintf(p, sizeof(p), "%s/.local/share/applications", home);
+    scan_desktop_dir(server, p, 0);
+    snprintf(p, sizeof(p), "%s/.local/share/flatpak/exports/share/applications", home);
+    scan_desktop_dir(server, p, 0);
+  }
+
+  scan_desktop_dir(server, "/var/lib/flatpak/exports/share/applications", 0);
+
+  const char *xdg_data_dirs = getenv("XDG_DATA_DIRS");
+  if (xdg_data_dirs && xdg_data_dirs[0]) {
+    char copy[1024];
+    snprintf(copy, sizeof(copy), "%s", xdg_data_dirs);
+    char *savep = NULL;
+    for (char *tok = strtok_r(copy, ":", &savep); tok != NULL;
+         tok = strtok_r(NULL, ":", &savep)) {
+      if (!tok[0]) continue;
+      char p[560];
+      snprintf(p, sizeof(p), "%s/applications", tok);
+      scan_desktop_dir(server, p, 0);
+    }
+  }
+
+  scan_desktop_dir(server, "/var/lib/snapd/desktop/applications", 0);
+  scan_desktop_dir(server, "/usr/local/share/applications", 0);
+  scan_desktop_dir(server, "/usr/share/applications", 0);
+
+  if (server->launcher_app_count > 4) {
+    qsort(&server->launcher_apps[3],
+          (size_t)(server->launcher_app_count - 3),
+          sizeof(server->launcher_apps[0]),
+          cmp_app_entry_az);
+  }
+}
+
+int filter_launcher_apps(const struct modernwm_server *server,
+                                int *out_indices, int max_out) {
+  int count = 0;
+  for (int i = 0; i < server->launcher_app_count && count < max_out; i++) {
+    if (server->launcher_query[0] == '\0' ||
+        ci_contains(server->launcher_apps[i].name, server->launcher_query) ||
+        ci_contains(server->launcher_apps[i].generic, server->launcher_query)) {
+      out_indices[count++] = i;
+    }
+  }
+  return count;
 }
 
 void open_launcher(struct modernwm_server *server) {
-  if (server && server->launcher_cmd[0] != '\0' &&
-      strcasecmp(server->launcher_cmd, "mbar --toggle-launcher") != 0 &&
-      strcasecmp(server->launcher_cmd, "modernwm-launcher") != 0 &&
-      strcasecmp(server->launcher_cmd, "builtin") != 0) {
-    spawn_command(server->launcher_cmd);
-    return;
+  server->sys_menu_open = false;
+  server->menu_dirty = false;
+  if (server->menu_scene_buf) {
+    wlr_scene_node_set_enabled(&server->menu_scene_buf->node, false);
   }
-  spawn_mbar_flag("--toggle-launcher");
+  scan_desktop_applications(server);
+  server->launcher_open = true;
+  server->launcher_dirty = true;
+  server->launcher_query[0] = '\0';
+  server->launcher_selected = 0;
+  server->launcher_scroll = 0;
+  server->launcher_hover = -1;
+  wlr_seat_keyboard_notify_clear_focus(server->seat);
+  wake_compositor_loop(server);
 }
 
-/* System Menu / Alt+M handler: toggles unified mbar menu overlay, launcher, terminal, or custom cmd */
+void toggle_launcher(struct modernwm_server *server) {
+  if (server->launcher_open) {
+    close_overlays(server);
+  } else {
+    open_launcher(server);
+  }
+}
+
+void launch_app_entry(struct modernwm_server *server,
+                             const struct modernwm_app_entry *app) {
+  if (!app) return;
+  close_overlays(server);
+
+  if (strcmp(app->exec, "__MODERNWM_TERMINAL__") == 0) {
+    spawn_default_terminal_ws(server);
+  } else if (strcmp(app->exec, "__MODERNWM_TUI__") == 0) {
+    launch_config_tui();
+  } else if (app->terminal) {
+    if (server && server->active_workspace_idx >= 0 &&
+        server->active_workspace_idx < server->workspace_count &&
+        server->workspaces[server->active_workspace_idx].sandbox.mode != MWM_SANDBOX_OFF) {
+      char cmd[768];
+      const char *lt = find_default_terminal();
+      snprintf(cmd, sizeof(cmd), "%s %s %s", lt, terminal_cmd_flag(lt), app->exec);
+      spawn_in_active_workspace(server, cmd);
+    } else {
+      spawn_in_terminal(app->exec);
+    }
+  } else {
+    spawn_in_active_workspace(server, app->exec);
+  }
+}
+
+/* System Menu / Alt+M handler: opens built-in Start Menu, launcher, terminal, or custom cmd */
 void open_system_menu_action(struct modernwm_server *server) {
-  if (server && server->system_menu_cmd[0] != '\0') {
+  if (server->system_menu_cmd[0] != '\0') {
     if (strcasecmp(server->system_menu_cmd, "terminal") == 0) {
       spawn_default_terminal_ws(server);
       return;
     }
-    if (strcasecmp(server->system_menu_cmd, "launcher") == 0) {
-      open_launcher(server);
+    if (strcasecmp(server->system_menu_cmd, "launcher") == 0 ||
+        strcasecmp(server->system_menu_cmd, "builtin") == 0) {
+      toggle_launcher(server);
       return;
     }
-    if (strcasecmp(server->system_menu_cmd, "mbar --toggle-menu") != 0 &&
-        strcasecmp(server->system_menu_cmd, "mmenu") != 0 &&
-        strcasecmp(server->system_menu_cmd, "xp-tray") != 0 &&
-        strcasecmp(server->system_menu_cmd, "tray") != 0 &&
-        strcasecmp(server->system_menu_cmd, "builtin") != 0) {
+    if (strcasecmp(server->system_menu_cmd, "xp-tray") != 0 &&
+        strcasecmp(server->system_menu_cmd, "tray") != 0) {
       spawn_command(server->system_menu_cmd);
       return;
     }
   }
-  spawn_mbar_flag("--toggle-menu");
+  toggle_sys_menu(server);
 }
-
-void toggle_volume_mute(struct modernwm_server *server) {
-  (void)server;
-  spawn_command("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle 2>/dev/null || "
-                "pactl set-sink-mute @DEFAULT_AUDIO_SINK@ toggle 2>/dev/null");
-}
-
-void adjust_volume_step(struct modernwm_server *server, int delta_pct) {
-  (void)server;
-  char cmd[192];
-  if (delta_pct >= 0) {
-    snprintf(cmd, sizeof(cmd),
-             "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ %d%%+ 2>/dev/null || "
-             "pactl set-sink-volume @DEFAULT_AUDIO_SINK@ +%d%% 2>/dev/null",
-             delta_pct, delta_pct);
-  } else {
-    int ad = -delta_pct;
-    snprintf(cmd, sizeof(cmd),
-             "wpctl set-volume @DEFAULT_AUDIO_SINK@ %d%%- 2>/dev/null || "
-             "pactl set-sink-volume @DEFAULT_AUDIO_SINK@ -%d%% 2>/dev/null",
-             ad, ad);
-  }
-  spawn_command(cmd);
-}
-
 

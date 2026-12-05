@@ -13,45 +13,6 @@ extern "C" {
 #endif
 
 typedef enum {
-  MWM_OK = 0,
-  MWM_ERR_INVALID_ARG = -1,
-  MWM_ERR_BOUNDS = -2,
-  MWM_ERR_PARSE = -3,
-  MWM_ERR_IO = -4,
-  MWM_ERR_PERM = -5,
-  MWM_ERR_NOMEM = -6,
-  MWM_ERR_NOT_FOUND = -7,
-  MWM_ERR_BUSY = -8,
-  MWM_ERR_UNSUPPORTED = -9,
-  MWM_ERR_SANDBOX = -10,
-  MWM_ERR_AUTH = -11,
-} MwmErr;
-
-typedef struct {
-  MwmErr code;
-  int line;
-  char msg[192];
-} MwmDiag;
-
-static inline const char *mwm_err_str(MwmErr err) {
-  switch (err) {
-    case MWM_OK:              return "ok";
-    case MWM_ERR_INVALID_ARG: return "invalid-argument";
-    case MWM_ERR_BOUNDS:      return "out-of-bounds";
-    case MWM_ERR_PARSE:       return "parse-error";
-    case MWM_ERR_IO:          return "io-error";
-    case MWM_ERR_PERM:        return "permission-denied";
-    case MWM_ERR_NOMEM:       return "out-of-memory";
-    case MWM_ERR_NOT_FOUND:   return "not-found";
-    case MWM_ERR_BUSY:        return "busy";
-    case MWM_ERR_UNSUPPORTED: return "unsupported";
-    case MWM_ERR_SANDBOX:     return "sandbox-violation";
-    case MWM_ERR_AUTH:        return "auth-denied";
-  }
-  return "unknown-error";
-}
-
-typedef enum {
   MODERNWM_WALLPAPER_FILL = 0,
   MODERNWM_WALLPAPER_FIT,
   MODERNWM_WALLPAPER_STRETCH,
@@ -60,12 +21,10 @@ typedef enum {
   MODERNWM_WALLPAPER_SOLID,
 } ModernwmWallpaperMode;
 
-/* String, Path, SHM & Migration Helpers */
+/* Path & Migration Helpers */
 void modernwm_safe_copy(char *dst, size_t cap, const char *src);
-char *modernwm_trim_inplace(char *s);
 bool modernwm_mkdir_p(const char *path);
 bool modernwm_write_file_atomic(const char *path, const void *data, size_t len);
-int modernwm_create_shm_file(size_t size);
 void modernwm_get_config_dir(char *out, size_t cap);
 void modernwm_get_state_dir(char *out, size_t cap);
 void modernwm_get_config_path(char *out, size_t cap);

@@ -1,17 +1,11 @@
 /*
- * mbar - ModernWM Unified Wayland Shell (Status Bar, System Menu & App Launcher)
+ * mbar - ModernWM Standalone Status Bar & System Tray (mwm-bar v0.1.0)
  * Copyright (c) 2026 ModernWM Contributors — MIT License
  *
  * Lightweight Wayland layer-shell client (namespace "mbar") using wl_shm +
- * PangoCairo + xkbcommon. Owns:
- *   - Top/bottom status bar & hardware telemetry tray
- *   - On-demand System Menu overlay (mbar --toggle-menu / mmenu symlink)
- *   - On-demand Graphical App Launcher overlay (mbar --toggle-launcher / modernwm-launcher symlink)
- *   - Headless/TTY CLI launcher fallback (--launcher-cli, --list, --run, <query>)
- *
- * Reads ~/.config/modernwm/modernwm.config, supports SIGUSR2 reload, listens on
- * $XDG_RUNTIME_DIR/mbar-ctrl.sock (UID-verified) for instant overlay toggles, and
- * communicates with modernwm-compositor via $MODERNWM_IPC_SOCK.
+ * PangoCairo. Reads ~/.config/modernwm/modernwm.config, supports SIGUSR2 reload,
+ * communicates with modernwm-compositor via $MODERNWM_IPC_SOCK, and renders live
+ * workspaces, hardware telemetry, and dual-chromatic borders.
  */
 
 #ifndef _GNU_SOURCE
@@ -24,8 +18,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "mbar_internal.h"
-
+#include <cairo.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -33,8 +26,11 @@
 #include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
+#include <pango/pangocairo.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,13 +38,159 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#include <wayland-client.h>
 
 #include "mwm_backlight.h"
 #include "mwm_mpris.h"
+#include "wlr-layer-shell-unstable-v1-client-protocol.h"
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define MBAR_HEIGHT 34
+#define MBAR_MARGIN_X 10
+#define MBAR_MARGIN_Y 6
+#define MBAR_MAX_WORKSPACES 16
+#define MBAR_MAX_ZONES 32
+
+typedef struct {
+  double r, g, b;
+} MbarRgb;
+
+typedef enum {
+  MBAR_ACT_NONE = 0,
+  MBAR_ACT_START_MENU,
+  MBAR_ACT_APPS,
+  MBAR_ACT_WORKSPACE,
+  MBAR_ACT_LAYOUT,
+  MBAR_ACT_CPU_MEM,
+  MBAR_ACT_GPU,
+  MBAR_ACT_NET,
+  MBAR_ACT_BT,
+  MBAR_ACT_VOL_TOGGLE,
+  MBAR_ACT_BRIGHTNESS,
+  MBAR_ACT_MEDIA,
+  MBAR_ACT_BATTERY,
+  MBAR_ACT_CFG,
+  MBAR_ACT_CLOCK,
+} MbarActionKind;
+
+typedef struct {
+  int x, y, w, h;
+  MbarActionKind kind;
+  int arg;
+} MbarHitZone;
+
+typedef struct {
+  char name[48];
+  int index;
+  bool active;
+  bool sandboxed;
+  bool sandbox_persistent;
+} MbarWorkspace;
+
+typedef struct {
+  bool floating;
+  bool bottom;
+  bool enabled;
+  bool show_workspaces;
+  bool show_clock;
+  bool show_layout;
+  bool show_cfg;
+  bool show_cpu_mem;
+  bool show_gpu;
+  bool show_battery;
+  bool show_network;
+  bool show_bluetooth;
+  bool show_volume;
+  bool show_brightness;
+  bool show_media;
+  int rounding;
+  int border_size;
+  int border_angle;
+  char border_style[28];
+
+  MbarRgb void_bg;
+  MbarRgb surface_bg;
+  MbarRgb panel_bg;
+  MbarRgb border_col;
+  MbarRgb accent;
+  MbarRgb sec;
+  MbarRgb text;
+  MbarRgb muted;
+  MbarRgb border_a;
+  MbarRgb border_b;
+  bool has_border_a;
+  bool has_border_b;
+} MbarConfig;
+
+typedef struct {
+  int cpu_pct;
+  double mem_used_gb;
+  double mem_total_gb;
+  int gpu_pct;
+  bool has_gpu;
+  bool net_up;
+  bool net_is_wifi;
+  char net_label[24];
+  bool bt_present;
+  bool bt_powered;
+  int bat_pct;
+  bool has_battery;
+  bool bat_charging;
+  int vol_pct;
+  bool vol_muted;
+  bool has_vol;
+  int bright_pct;
+  bool has_brightness;
+  bool has_media;
+  bool media_playing;
+  char media_title[64];
+  char layout_label[16];
+  char clock_str[32];
+  uint64_t prev_cpu_total;
+  uint64_t prev_cpu_idle;
+} MbarMetrics;
+
+typedef struct {
+  struct wl_display *display;
+  struct wl_registry *registry;
+  struct wl_compositor *compositor;
+  struct wl_shm *shm;
+  struct wl_seat *seat;
+  struct wl_pointer *pointer;
+  struct zwlr_layer_shell_v1 *layer_shell;
+
+  struct wl_surface *surface;
+  struct zwlr_layer_surface_v1 *layer_surface;
+
+  int width;
+  int height;
+  bool configured;
+  bool running;
+  bool dirty;
+
+  double ptr_x;
+  double ptr_y;
+  int hover_zone;
+
+  MbarConfig cfg;
+  MbarMetrics metrics;
+  MbarWorkspace workspaces[MBAR_MAX_WORKSPACES];
+  int workspace_count;
+
+  MbarHitZone zones[MBAR_MAX_ZONES];
+  int zone_count;
+
+  time_t last_metric_sec;
+} MbarApp;
 
 static volatile sig_atomic_t g_reload_req = 0;
 static volatile sig_atomic_t g_quit_req = 0;
@@ -63,11 +205,35 @@ static void handle_sigterm(int sig) {
   g_quit_req = 1;
 }
 
+static void safe_copy(char *dst, size_t cap, const char *src) {
+  if (!dst || cap == 0) return;
+  if (!src) {
+    dst[0] = '\0';
+    return;
+  }
+  size_t len = strnlen(src, cap - 1);
+  memcpy(dst, src, len);
+  dst[len] = '\0';
+}
+
+static char *trim_inplace(char *s) {
+  if (!s) return s;
+  size_t n = strlen(s);
+  while (n > 0 && (s[n - 1] == '\n' || s[n - 1] == '\r' ||
+                   s[n - 1] == ' ' || s[n - 1] == '\t')) {
+    s[--n] = '\0';
+  }
+  size_t st = 0;
+  while (s[st] == ' ' || s[st] == '\t') st++;
+  if (st > 0) memmove(s, s + st, n - st + 1);
+  return s;
+}
+
 static bool parse_hex_rgb(const char *raw, MbarRgb *out) {
   if (!raw || !out) return false;
   const char *p = raw;
   if (*p == '#') p++;
-  if (strlen(p) != 6) return false;
+  if (strlen(p) != 6) return false; /* exactly 6 hex digits, no trailing garbage */
   for (int i = 0; i < 6; i++) {
     if (!isxdigit((unsigned char)p[i])) return false;
   }
@@ -104,7 +270,7 @@ static void cfg_set_defaults(MbarConfig *c) {
   c->rounding = 10;
   c->border_size = 2;
   c->border_angle = 45;
-  modernwm_safe_copy(c->border_style, sizeof(c->border_style), "chromatic-ring");
+  safe_copy(c->border_style, sizeof(c->border_style), "chromatic-ring");
 
   parse_hex_rgb("#1c2027", &c->void_bg);
   parse_hex_rgb("#242933", &c->surface_bg);
@@ -189,19 +355,19 @@ static void load_modernwm_config(MbarConfig *c) {
   MbarRgb ov_void = {0}, ov_surf = {0}, ov_panel = {0}, ov_border = {0};
   MbarRgb ov_acc = {0}, ov_sec = {0}, ov_text = {0}, ov_muted = {0};
   while (fgets(line, sizeof(line), fp)) {
-    char *s = modernwm_trim_inplace(line);
+    char *s = trim_inplace(line);
     if (!s[0] || s[0] == '#') continue;
     if (s[0] == '[') {
       char *e = strchr(s, ']');
       if (e) *e = '\0';
-      modernwm_safe_copy(sec, sizeof(sec), s + 1);
+      safe_copy(sec, sizeof(sec), s + 1);
       continue;
     }
     char *eq = strchr(s, '=');
     if (!eq) continue;
     *eq = '\0';
-    char *k = modernwm_trim_inplace(s);
-    char *v = modernwm_trim_inplace(eq + 1);
+    char *k = trim_inplace(s);
+    char *v = trim_inplace(eq + 1);
     size_t vlen = strlen(v);
     if (vlen >= 2 && v[0] == '"' && v[vlen - 1] == '"') {
       v[vlen - 1] = '\0';
@@ -228,13 +394,13 @@ static void load_modernwm_config(MbarConfig *c) {
       if (strcmp(k, "rounding") == 0) c->rounding = atoi(v);
       else if (strcmp(k, "border_size") == 0) c->border_size = atoi(v);
       else if (strcmp(k, "border_angle") == 0) c->border_angle = atoi(v);
-      else if (strcmp(k, "border_style") == 0) modernwm_safe_copy(c->border_style, sizeof(c->border_style), v);
+      else if (strcmp(k, "border_style") == 0) safe_copy(c->border_style, sizeof(c->border_style), v);
       else if (strcmp(k, "border_color_a") == 0 && parse_hex_rgb(v, &c->border_a)) c->has_border_a = true;
       else if (strcmp(k, "border_color_b") == 0 && parse_hex_rgb(v, &c->border_b)) c->has_border_b = true;
     } else if (strcmp(sec, "palette") == 0) {
       if (strcmp(k, "preset") == 0 || strcmp(k, "id") == 0 || strcmp(k, "theme") == 0) {
         has_pal_preset = true;
-        modernwm_safe_copy(pal_preset, sizeof(pal_preset), v);
+        safe_copy(pal_preset, sizeof(pal_preset), v);
       }
       else if (strcmp(k, "void_bg") == 0 && parse_hex_rgb(v, &ov_void)) has_void = true;
       else if (strcmp(k, "surface_bg") == 0 && parse_hex_rgb(v, &ov_surf)) has_surf = true;
@@ -262,93 +428,140 @@ static void load_modernwm_config(MbarConfig *c) {
   if (!c->has_border_b) c->border_b = c->sec;
 }
 
-/* ---- Shared compositor IPC & mbar control socket ---- */
-
-bool mbar_ipc_request(const char *cmd, char *reply, size_t cap) {
-  return mwm_ipc_client_call(cmd, reply, cap, 300) == MWM_OK;
+static bool is_owned_ipc_socket(const char *path) {
+  if (!path || !path[0]) return false;
+  struct stat st;
+  if (lstat(path, &st) != 0) return false;
+  return S_ISSOCK(st.st_mode) && st.st_uid == getuid();
 }
 
-static bool mbar_ctrl_socket_path(char *out, size_t cap) {
-  const char *rt = getenv("XDG_RUNTIME_DIR");
-  if (!rt || !rt[0]) return false;
-  int n = snprintf(out, cap, "%s/mbar-ctrl.sock", rt);
-  return n > 0 && (size_t)n < cap;
-}
-
-static bool mbar_ctrl_send(const char *cmd) {
-  char path[256];
-  if (!mbar_ctrl_socket_path(path, sizeof(path))) return false;
-  char reply[64] = "";
-  return mwm_ipc_client_call_path(path, cmd, reply, sizeof(reply), 250) == MWM_OK;
-}
-
-static int mbar_ctrl_listen(char *out_path, size_t cap) {
-  if (!mbar_ctrl_socket_path(out_path, cap)) return -1;
-  if (strlen(out_path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return -1;
-  unlink(out_path);
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-  if (fd < 0) return -1;
+/* probe a candidate socket with a real connect() to skip stale leftovers */
+static bool ipc_socket_live(const char *path) {
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
   struct sockaddr_un addr;
   memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
-  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", out_path);
-  mode_t old_um = umask(0177);
-  int rc = bind(fd, (struct sockaddr *)&addr, sizeof(addr));
-  umask(old_um);
-  if (rc < 0) {
-    close(fd);
-    return -1;
-  }
-  chmod(out_path, 0600);
-  if (listen(fd, 8) < 0) {
-    close(fd);
-    unlink(out_path);
-    return -1;
-  }
-  return fd;
+  if (strlen(path) >= sizeof(addr.sun_path)) { close(fd); return false; }
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+  bool ok = (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  close(fd);
+  return ok;
 }
 
-static void mbar_ctrl_handle(MbarApp *app) {
-  if (app->ctrl_fd < 0) return;
-  for (;;) {
-    int cfd = accept4(app->ctrl_fd, NULL, NULL, SOCK_CLOEXEC);
-    if (cfd < 0) {
-      if (errno == EINTR) continue;
-      break;
-    }
-    if (mwm_ipc_verify_peer_uid(cfd, getuid(), NULL) != MWM_OK) {
-      close(cfd);
-      continue;
-    }
-    struct timeval tv = {.tv_sec = 0, .tv_usec = 100000};
-    setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    char buf[128];
-    ssize_t n = recv(cfd, buf, sizeof(buf) - 1, 0);
-    if (n > 0) {
-      buf[n] = '\0';
-      char *cmd = modernwm_trim_inplace(buf);
-      if (strcmp(cmd, "toggle_menu") == 0) {
-        mbar_overlay_toggle(app, MBAR_OV_MENU);
-      } else if (strcmp(cmd, "toggle_launcher") == 0) {
-        mbar_overlay_toggle(app, MBAR_OV_LAUNCHER);
-      } else if (strcmp(cmd, "open_menu") == 0) {
-        mbar_overlay_open(app, MBAR_OV_MENU);
-      } else if (strcmp(cmd, "open_launcher") == 0) {
-        mbar_overlay_open(app, MBAR_OV_LAUNCHER);
-      } else if (strcmp(cmd, "close_overlay") == 0) {
-        mbar_overlay_close(app);
-      } else if (strcmp(cmd, "reload") == 0) {
-        g_reload_req = 1;
+static bool find_ipc_socket(char *out, size_t cap) {
+  const char *env = getenv("MODERNWM_IPC_SOCK");
+  if (env && env[0] && is_owned_ipc_socket(env) && ipc_socket_live(env)) {
+    safe_copy(out, cap, env);
+    return true;
+  }
+  const char *rt = getenv("XDG_RUNTIME_DIR");
+  if (!rt || !rt[0]) return false; /* no /tmp fallback */
+  DIR *d = opendir(rt);
+  if (!d) return false;
+  struct dirent *ent;
+  bool found = false;
+  while ((ent = readdir(d)) != NULL) {
+    if (strncmp(ent->d_name, "modernwm-ipc-", 13) == 0 &&
+        strstr(ent->d_name, ".sock")) {
+      size_t rlen = strlen(rt);
+      size_t nlen = strlen(ent->d_name);
+      if (rlen + 1 + nlen < cap) {
+        char cand[512];
+        if (rlen + 1 + nlen < sizeof(cand)) {
+          memcpy(cand, rt, rlen);
+          cand[rlen] = '/';
+          memcpy(cand + rlen + 1, ent->d_name, nlen + 1);
+          if (is_owned_ipc_socket(cand) && ipc_socket_live(cand)) {
+            safe_copy(out, cap, cand);
+            found = true;
+            break;
+          }
+        }
       }
-      const char *ack = "{\"ok\":true}\n";
-      (void)send(cfd, ack, strlen(ack), MSG_NOSIGNAL);
     }
-    close(cfd);
   }
+  closedir(d);
+  return found;
 }
 
-/* ---- Minimal string/brace-aware JSON scanning for compositor IPC ---- */
+/* Nonblocking IPC read with a total deadline; dynamically sized accumulation. */
+static bool ipc_request(const char *cmd, char *reply, size_t cap) {
+  if (reply && cap > 0) reply[0] = '\0';
+  char sock[512];
+  if (!find_ipc_socket(sock, sizeof(sock))) return false;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+  if (fd < 0) return false;
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  if (strlen(sock) >= sizeof(addr.sun_path)) { close(fd); return false; }
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock);
+  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 && errno != EINPROGRESS) {
+    close(fd);
+    return false;
+  }
+  struct timespec deadline;
+  clock_gettime(CLOCK_MONOTONIC, &deadline);
+  deadline.tv_nsec += 300000000L;
+  if (deadline.tv_nsec >= 1000000000L) { deadline.tv_sec++; deadline.tv_nsec -= 1000000000L; }
 
+  /* wait for connect completion + send */
+  {
+    struct pollfd pf = {.fd = fd, .events = POLLOUT, .revents = 0};
+    if (poll(&pf, 1, 300) <= 0) { close(fd); return false; }
+  }
+  char req[160];
+  int rlen = snprintf(req, sizeof(req), "%s\n", cmd);
+  if (rlen <= 0 || (size_t)rlen >= sizeof(req)) { close(fd); return false; }
+  ssize_t wn = send(fd, req, (size_t)rlen, MSG_NOSIGNAL);
+  if (wn < 0 && errno != EAGAIN) { close(fd); return false; }
+
+  /* dynamic accumulation */
+  char *acc = NULL;
+  size_t off = 0, acc_cap = 0;
+  bool done = false;
+  while (!done) {
+    struct timespec now_ts;
+    clock_gettime(CLOCK_MONOTONIC, &now_ts);
+    long rem_ms = (deadline.tv_sec - now_ts.tv_sec) * 1000L +
+                  (deadline.tv_nsec - now_ts.tv_nsec) / 1000000L;
+    if (rem_ms < 0) rem_ms = 0;
+    struct pollfd pf = {.fd = fd, .events = POLLIN, .revents = 0};
+    int pr = poll(&pf, 1, (int)rem_ms);
+    if (pr <= 0) break; /* timeout / error */
+    char chunk[4096];
+    ssize_t rn;
+    do { rn = recv(fd, chunk, sizeof(chunk), 0); } while (rn < 0 && errno == EINTR);
+    if (rn == 0) break; /* EOF */
+    if (rn < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
+    if (off + (size_t)rn + 1 > acc_cap) {
+      size_t ncap = (acc_cap ? acc_cap * 2 : 8192);
+      while (ncap < off + (size_t)rn + 1) ncap *= 2;
+      char *na = realloc(acc, ncap);
+      if (!na) { free(acc); acc = NULL; off = 0; break; }
+      acc = na; acc_cap = ncap;
+    }
+    memcpy(acc + off, chunk, (size_t)rn);
+    off += (size_t)rn;
+    if (pf.revents & (POLLHUP | POLLERR)) { /* drain then EOF */ }
+    if (rem_ms <= 0) break;
+  }
+  close(fd);
+  if (acc) {
+    acc[off] = '\0';
+    if (reply && cap > 0) {
+      size_t n = off < cap - 1 ? off : cap - 1;
+      memcpy(reply, acc, n);
+      reply[n] = '\0';
+    }
+    free(acc);
+  }
+  (void)done;
+  return true;
+}
+
+/* return pointer past a JSON string (opening quote at s), honoring backslash escapes */
 static const char *json_str_end(const char *s) {
   if (!s || *s != '"') return s;
   for (const char *p = s + 1; *p; p++) {
@@ -358,6 +571,7 @@ static const char *json_str_end(const char *s) {
   return s + strlen(s);
 }
 
+/* return pointer past matching '}' for object starting at s ('{'), string+brace aware */
 static const char *json_obj_end(const char *s) {
   if (!s || *s != '{') return NULL;
   int depth = 0;
@@ -369,6 +583,7 @@ static const char *json_obj_end(const char *s) {
   return NULL;
 }
 
+/* unescape a JSON string body (between quotes) into dst */
 static void json_unescape(const char *start, const char *end, char *dst, size_t cap) {
   size_t o = 0;
   for (const char *p = start; p < end && o + 1 < cap; p++) {
@@ -381,7 +596,7 @@ static void json_unescape(const char *start, const char *end, char *dst, size_t 
         case 'r': c = '\r'; break;
         case 'b': c = '\b'; break;
         case 'f': c = '\f'; break;
-        case 'u': p += (end - p >= 5) ? 4 : (end - p - 1); c = '?'; break;
+        case 'u': /* skip 4 hex digits; emit replacement */ p += (end - p >= 5) ? 4 : (end - p - 1); c = '?'; break;
         default: c = *p; break;
       }
     }
@@ -390,6 +605,7 @@ static void json_unescape(const char *start, const char *end, char *dst, size_t 
   dst[o] = '\0';
 }
 
+/* find "key" at top level of object chunk and return value start; sets kend */
 static const char *json_find_key(const char *obj, size_t len, const char *key, const char **vend) {
   size_t klen = strlen(key);
   int depth = 0;
@@ -399,6 +615,7 @@ static const char *json_find_key(const char *obj, size_t len, const char *key, c
       const char *str_end = json_str_end(obj + i);
       size_t adv = (size_t)(str_end - (obj + i));
       if (adv == 0) adv = 1;
+      /* string token: check if it's a key at depth 1 followed by ':' */
       if (depth == 1) {
         size_t slen = (str_end > obj + i + 1) ? (size_t)(str_end - (obj + i) - 2) : 0;
         const char *content = obj + i + 1;
@@ -429,6 +646,7 @@ static void parse_ipc_workspaces(MbarApp *app, const char *json) {
   const char *p = json;
   const char *end = json + strlen(json);
   while (cnt < MBAR_MAX_WORKSPACES && p < end) {
+    /* find next object start that contains "index" */
     const char *obj_start = NULL;
     for (const char *q = p; q < end; q++) {
       if (*q == '"') { q = json_str_end(q); if (q >= end) break; q--; continue; }
@@ -447,9 +665,10 @@ static void parse_ipc_workspaces(MbarApp *app, const char *json) {
     int idx = (int)strtol(v, NULL, 10);
     memset(&parsed[cnt], 0, sizeof(parsed[cnt]));
     parsed[cnt].index = idx;
+    /* name must be a string */
     if (*nkey == '"') {
       const char *ns = nkey + 1;
-      const char *ne = json_str_end(nkey) - 1;
+      const char *ne = json_str_end(nkey) - 1; /* before closing quote */
       if (ne >= ns) json_unescape(ns, ne, parsed[cnt].name, sizeof(parsed[cnt].name));
     }
     const char *akey = json_find_key(obj_start, olen, "active", NULL);
@@ -474,12 +693,12 @@ static void parse_ipc_workspaces(MbarApp *app, const char *json) {
   }
 }
 
-void mbar_poll_ipc_state(MbarApp *app) {
+static void poll_ipc_state(MbarApp *app) {
   char buf[8192];
-  if (mbar_ipc_request("get_workspaces", buf, sizeof(buf))) {
+  if (ipc_request("get_workspaces", buf, sizeof(buf))) {
     parse_ipc_workspaces(app, buf);
   }
-  if (mbar_ipc_request("get_config", buf, sizeof(buf))) {
+  if (ipc_request("get_config", buf, sizeof(buf))) {
     const char *lk = strstr(buf, "\"tiling_layout\":\"");
     if (lk) {
       lk += 17;
@@ -495,22 +714,22 @@ void mbar_poll_ipc_state(MbarApp *app) {
         if (len >= sizeof(lay)) len = sizeof(lay) - 1;
         memcpy(lay, lk, len);
         lay[len] = '\0';
-        if (strcasecmp(lay, "fibonacci") == 0) modernwm_safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "FIBO");
-        else if (strcasecmp(lay, "master") == 0) modernwm_safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "MAST");
-        else if (strcasecmp(lay, "centered-master") == 0) modernwm_safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "CMST");
-        else if (strcasecmp(lay, "columns") == 0) modernwm_safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "COLS");
-        else if (strcasecmp(lay, "monocle") == 0) modernwm_safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "MONO");
-        else if (strcasecmp(lay, "float") == 0) modernwm_safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "FLOAT");
-        else modernwm_safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "DWIN");
+        if (strcasecmp(lay, "fibonacci") == 0) safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "FIBO");
+        else if (strcasecmp(lay, "master") == 0) safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "MAST");
+        else if (strcasecmp(lay, "centered-master") == 0) safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "CMST");
+        else if (strcasecmp(lay, "columns") == 0) safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "COLS");
+        else if (strcasecmp(lay, "monocle") == 0) safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "MONO");
+        else if (strcasecmp(lay, "float") == 0) safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "FLOAT");
+        else safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "DWIN");
       }
     }
   }
   if (!app->metrics.layout_label[0]) {
-    modernwm_safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "DWIN");
+    safe_copy(app->metrics.layout_label, sizeof(app->metrics.layout_label), "DWIN");
   }
 }
 
-/* ---- Async wpctl volume probe ---- */
+/* ---- async wpctl job (nonblocking, reaped in main loop) ---- */
 static int g_wp_pid = -1;
 static int g_wp_fd = -1;
 static char g_wp_buf[128];
@@ -520,8 +739,8 @@ static MbarMetrics *g_wp_target = NULL;
 
 static void wp_reap(void) {
   if (g_wp_pid > 0) {
-    int st = 0;
-    pid_t r;
+    int st = 0; pid_t r;
+    /* don't block; kill if still running, then reap with EINTR retry */
     pid_t w = waitpid(g_wp_pid, &st, WNOHANG);
     if (w == 0) {
       kill(g_wp_pid, SIGKILL);
@@ -570,6 +789,7 @@ static void wp_kick(MbarMetrics *m, bool show_volume) {
   if (g_wp_deadline.tv_nsec >= 1000000000L) { g_wp_deadline.tv_sec++; g_wp_deadline.tv_nsec -= 1000000000L; }
 }
 
+/* returns true if volume state changed; called from main poll loop */
 static bool wp_collect(short revents) {
   if (g_wp_fd < 0) return false;
   bool eof = false;
@@ -585,8 +805,8 @@ static bool wp_collect(short revents) {
         continue;
       }
       if (rn < 0 && errno == EINTR) continue;
-      if (rn == 0) eof = true;
-      break;
+      if (rn == 0) eof = true; /* child closed pipe */
+      break; /* EAGAIN / EOF / error */
     }
   }
   bool hup = (revents & (POLLHUP | POLLERR)) != 0;
@@ -604,6 +824,7 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
   localtime_r(&now, &tm_now);
   strftime(m->clock_str, sizeof(m->clock_str), "%a %b %d · %H:%M", &tm_now);
 
+  /* CPU */
   if (cfg->show_cpu_mem) {
     FILE *fp = fopen("/proc/stat", "r");
     if (fp) {
@@ -615,9 +836,9 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
         if (m->prev_cpu_total > 0 && total > m->prev_cpu_total) {
           uint64_t dt = total - m->prev_cpu_total;
           uint64_t di = idle - m->prev_cpu_idle;
-          if (di > dt) di = dt;
+          if (di > dt) di = dt;                 /* clamp counter jitter underflow */
           int pct = (int)(((dt - di) * 100) / dt);
-          if (pct < 0) pct = 0; else if (pct > 100) pct = 100;
+          if (pct < 0) pct = 0; else if (pct > 100) pct = 100; /* clamp 0..100 */
           m->cpu_pct = pct;
         }
         m->prev_cpu_total = total;
@@ -626,6 +847,7 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
       fclose(fp);
     }
 
+    /* RAM */
     fp = fopen("/proc/meminfo", "r");
     if (fp) {
       unsigned long long tot_kb = 0, avail_kb = 0;
@@ -642,6 +864,7 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
     }
   }
 
+  /* GPU busy percent via DRM sysfs (skip suspended dGPUs to avoid waking them) */
   m->has_gpu = false;
   if (cfg->show_gpu) {
     for (int card = 0; card < 4; card++) {
@@ -660,7 +883,7 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
         int pct = 0;
         bool got = (fscanf(fp, "%d", &pct) == 1);
         fclose(fp);
-        if (got) {
+        if (got) {           /* only stop scanning if we actually read a value */
           m->has_gpu = true;
           m->gpu_pct = pct;
           break;
@@ -669,6 +892,7 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
     }
   }
 
+  /* Battery */
   m->has_battery = false;
   FILE *fp = NULL;
   if (cfg->show_battery) {
@@ -699,9 +923,10 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
     }
   }
 
+  /* Network (WiFi / Ethernet) */
   m->net_up = false;
   m->net_is_wifi = false;
-  modernwm_safe_copy(m->net_label, sizeof(m->net_label), "OFF");
+  safe_copy(m->net_label, sizeof(m->net_label), "OFF");
   if (cfg->show_network) {
     DIR *nd = opendir("/sys/class/net");
     if (nd) {
@@ -715,7 +940,7 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
           char st[32] = "";
           if (fgets(st, sizeof(st), fp) && strncasecmp(st, "up", 2) == 0) {
             m->net_up = true;
-            modernwm_safe_copy(m->net_label, sizeof(m->net_label), ent->d_name);
+            safe_copy(m->net_label, sizeof(m->net_label), ent->d_name);
             char wp[512];
             snprintf(wp, sizeof(wp), "/sys/class/net/%s/wireless", ent->d_name);
             m->net_is_wifi = (access(wp, F_OK) == 0 || strncmp(ent->d_name, "wl", 2) == 0);
@@ -729,6 +954,7 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
     }
   }
 
+  /* Bluetooth via /sys/class/bluetooth & /sys/class/rfkill */
   m->bt_present = false;
   m->bt_powered = false;
   if (cfg->show_bluetooth) {
@@ -773,10 +999,12 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
     }
   }
 
+  /* PipeWire / WirePlumber Volume: async wpctl via main poll loop (no /bin/sh) */
   if (cfg->show_volume) {
     wp_kick(m, true);
   }
 
+  /* Backlight brightness via sysfs */
   m->has_brightness = false;
   if (cfg->show_brightness) {
     MwmBacklightInfo bl;
@@ -786,6 +1014,7 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
     }
   }
 
+  /* MPRIS2 active media track via sd-bus */
   m->has_media = false;
   m->media_playing = false;
   m->media_title[0] = '\0';
@@ -795,20 +1024,18 @@ static void poll_metrics(MbarMetrics *m, const MbarConfig *cfg) {
     if (mwm_mpris_get_status(title, sizeof(title), &playing) == MWM_OK && title[0]) {
       m->has_media = true;
       m->media_playing = playing;
-      modernwm_safe_copy(m->media_title, sizeof(m->media_title), title);
+      safe_copy(m->media_title, sizeof(m->media_title), title);
     }
   }
 }
 
-/* ---- Shared process launch helpers ---- */
-
-bool mbar_has_executable(const char *cmd) {
+static bool has_executable(const char *cmd) {
   if (!cmd || !cmd[0]) return false;
   if (strchr(cmd, '/')) return access(cmd, X_OK) == 0;
   const char *path = getenv("PATH");
   if (!path || !path[0]) path = "/usr/local/bin:/usr/bin:/bin";
   char copy[1024];
-  modernwm_safe_copy(copy, sizeof(copy), path);
+  safe_copy(copy, sizeof(copy), path);
   char *save = NULL;
   for (char *dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save)) {
     char cand[512];
@@ -818,17 +1045,17 @@ bool mbar_has_executable(const char *cmd) {
   return false;
 }
 
-const char *mbar_detect_terminal(void) {
+static const char *detect_terminal(void) {
   const char *env = getenv("TERMINAL");
-  if (env && env[0] && mbar_has_executable(env)) return env;
+  if (env && env[0] && has_executable(env)) return env;
   static const char *const terms[] = {"foot", "kitty", "alacritty", "wezterm", "xterm", NULL};
   for (int i = 0; terms[i]; i++) {
-    if (mbar_has_executable(terms[i])) return terms[i];
+    if (has_executable(terms[i])) return terms[i];
   }
   return "foot";
 }
 
-void mbar_spawn_argv(char *const argv[]) {
+static void spawn_argv(char *const argv[]) {
   if (!argv || !argv[0]) return;
   pid_t p = fork();
   if (p == 0) {
@@ -853,8 +1080,8 @@ void mbar_spawn_argv(char *const argv[]) {
   }
 }
 
-void mbar_spawn_in_terminal(char *const inner_argv[]) {
-  const char *term = mbar_detect_terminal();
+static void spawn_in_terminal(char *const inner_argv[]) {
+  const char *term = detect_terminal();
   char *argv[16];
   int idx = 0;
   argv[idx++] = (char *)term;
@@ -863,7 +1090,7 @@ void mbar_spawn_in_terminal(char *const inner_argv[]) {
     argv[idx++] = "--";
   } else if (strcmp(term, "gnome-terminal") == 0 || strcmp(term, "kgx") == 0 ||
              strcmp(term, "ptyxis") == 0) {
-    argv[idx++] = "--";
+    argv[idx++] = "--"; /* these terminals require -- before the command */
   } else {
     argv[idx++] = "-e";
   }
@@ -871,23 +1098,10 @@ void mbar_spawn_in_terminal(char *const inner_argv[]) {
     argv[idx++] = inner_argv[i];
   }
   argv[idx] = NULL;
-  mbar_spawn_argv(argv);
+  spawn_argv(argv);
 }
 
-bool mbar_ipc_exec_or_fallback(const char *exec_str, char *const fallback_argv[]) {
-  char cmd[320];
-  char reply[128] = "";
-  int n = snprintf(cmd, sizeof(cmd), "exec %s", exec_str);
-  if (n > 0 && (size_t)n < sizeof(cmd) && mbar_ipc_request(cmd, reply, sizeof(reply))) {
-    if (strstr(reply, "\"ok\":true") != NULL) return true;
-  }
-  mbar_spawn_argv(fallback_argv);
-  return true;
-}
-
-/* ---- Shared Cairo/Pango drawing helpers ---- */
-
-void mbar_rounded_rect_path(cairo_t *cr, double x, double y, double w, double h, double r) {
+static void rounded_rect_path(cairo_t *cr, double x, double y, double w, double h, double r) {
   if (r <= 0.5) {
     cairo_rectangle(cr, x, y, w, h);
     return;
@@ -960,16 +1174,16 @@ static MbarRgb mix_rgb_smooth(MbarRgb ca, MbarRgb cb, double t) {
   return (MbarRgb){r, g, b};
 }
 
-void mbar_draw_styled_box(cairo_t *cr, const MbarConfig *cfg,
-                          double x, double y, double w, double h, double r,
-                          MbarRgb fill, double fill_alpha,
-                          MbarRgb ca, MbarRgb cb, double border_alpha, double bw) {
-  mbar_rounded_rect_path(cr, x, y, w, h, r);
+static void draw_styled_box(cairo_t *cr, const MbarConfig *cfg,
+                            double x, double y, double w, double h, double r,
+                            MbarRgb fill, double fill_alpha,
+                            MbarRgb ca, MbarRgb cb, double border_alpha, double bw) {
+  rounded_rect_path(cr, x, y, w, h, r);
   cairo_set_source_rgba(cr, fill.r, fill.g, fill.b, fill_alpha);
   cairo_fill_preserve(cr);
 
   if (bw > 0.0 && border_alpha > 0.001) {
-    double ang_rad = (double)cfg->border_angle * (M_PI / 180.0);
+    double ang_rad = (double)cfg->border_angle * (3.14159265358979323846 / 180.0);
     double dx = cos(ang_rad), dy = sin(ang_rad);
     double cx = x + w * 0.5, cy = y + h * 0.5;
     double span = 0.5 * (fabs(dx) * w + fabs(dy) * h);
@@ -987,7 +1201,7 @@ void mbar_draw_styled_box(cairo_t *cr, const MbarConfig *cfg,
       cairo_stroke(cr);
       double off = bw + 1.5;
       if (w - off * 2.0 > 6.0 && h - off * 2.0 > 6.0) {
-        mbar_rounded_rect_path(cr, x + off, y + off, w - off * 2.0, h - off * 2.0, fmax(0.0, r - off));
+        rounded_rect_path(cr, x + off, y + off, w - off * 2.0, h - off * 2.0, fmax(0.0, r - off));
         cairo_set_source_rgba(cr, cb.r, cb.g, cb.b, border_alpha * 0.85);
         cairo_set_line_width(cr, 1.0);
         cairo_stroke(cr);
@@ -1066,7 +1280,34 @@ void mbar_draw_styled_box(cairo_t *cr, const MbarConfig *cfg,
   }
 }
 
-void mbar_draw_shield_icon(cairo_t *cr, double cx, double cy, double sz, MbarRgb col) {
+/* cached font descriptions (reused across pills/frames) */
+static PangoFontDescription *g_font_reg = NULL;
+static PangoFontDescription *g_font_bold = NULL;
+static PangoFontDescription *font_desc(bool bold) {
+  if (bold) {
+    if (!g_font_bold) g_font_bold = pango_font_description_from_string("JetBrains Mono, Monospace Bold 9");
+    return g_font_bold;
+  }
+  if (!g_font_reg) g_font_reg = pango_font_description_from_string("JetBrains Mono, Monospace 9");
+  return g_font_reg;
+}
+
+/* true if name is exactly the decimal index string (no atoi prefix matching) */
+static bool ws_name_is_plain_index(const char *name, int index) {
+  char buf[16];
+  int n = snprintf(buf, sizeof(buf), "%d", index);
+  return n > 0 && (size_t)n < sizeof(buf) && strcmp(name, buf) == 0;
+}
+
+static int measure_pill_w(PangoLayout *layout, const char *txt, bool bold) {
+  pango_layout_set_font_description(layout, font_desc(bold));
+  pango_layout_set_text(layout, txt, -1);
+  int tw = 0, th = 0;
+  pango_layout_get_pixel_size(layout, &tw, &th);
+  return tw + 16;
+}
+
+static void draw_shield_icon(cairo_t *cr, double cx, double cy, double sz, MbarRgb col) {
   double hw = sz * 0.42;
   double hh = sz * 0.50;
   cairo_save(cr);
@@ -1086,80 +1327,21 @@ void mbar_draw_shield_icon(cairo_t *cr, double cx, double cy, double sz, MbarRgb
   cairo_restore(cr);
 }
 
-#define MBAR_FONT_CACHE_MAX 20
-static PangoFontDescription *g_font_cache[MBAR_FONT_CACHE_MAX];
-static char g_font_cache_name[MBAR_FONT_CACHE_MAX][64];
-static int g_font_cache_count = 0;
-
-PangoFontDescription *mbar_cached_font_desc(const char *font) {
-  if (!font) font = "JetBrains Mono, Monospace 9";
-  for (int i = 0; i < g_font_cache_count; i++) {
-    if (strcmp(g_font_cache_name[i], font) == 0) return g_font_cache[i];
-  }
-  PangoFontDescription *d = pango_font_description_from_string(font);
-  if (!d) return NULL;
-  if (g_font_cache_count < MBAR_FONT_CACHE_MAX) {
-    modernwm_safe_copy(g_font_cache_name[g_font_cache_count], sizeof(g_font_cache_name[0]), font);
-    g_font_cache[g_font_cache_count++] = d;
-  }
-  return d;
-}
-
-static void free_font_cache(void) {
-  for (int i = 0; i < g_font_cache_count; i++) {
-    if (g_font_cache[i]) {
-      pango_font_description_free(g_font_cache[i]);
-      g_font_cache[i] = NULL;
-    }
-  }
-  g_font_cache_count = 0;
-}
-
-void mbar_draw_label(cairo_t *cr, PangoLayout *layout, const char *font,
-                     int x, int y, MbarRgb col, const char *txt) {
-  if (!cr || !layout) return;
-  PangoFontDescription *d = mbar_cached_font_desc(font);
-  if (d) pango_layout_set_font_description(layout, d);
-  pango_layout_set_text(layout, txt ? txt : "", -1);
-  cairo_set_source_rgba(cr, col.r, col.g, col.b, 1.0);
-  cairo_move_to(cr, x, y);
-  pango_cairo_show_layout(cr, layout);
-}
-
-static PangoFontDescription *bar_font_desc(bool bold) {
-  return mbar_cached_font_desc(bold ? "JetBrains Mono, Monospace Bold 9"
-                                    : "JetBrains Mono, Monospace 9");
-}
-
-static bool ws_name_is_plain_index(const char *name, int index) {
-  char buf[16];
-  int n = snprintf(buf, sizeof(buf), "%d", index);
-  return n > 0 && (size_t)n < sizeof(buf) && strcmp(name, buf) == 0;
-}
-
-static int measure_pill_w(PangoLayout *layout, const char *txt, bool bold) {
-  pango_layout_set_font_description(layout, bar_font_desc(bold));
-  pango_layout_set_text(layout, txt, -1);
-  int tw = 0, th = 0;
-  pango_layout_get_pixel_size(layout, &tw, &th);
-  return tw + 16;
-}
-
 static int draw_pill_icon(cairo_t *cr, PangoLayout *layout, const MbarConfig *cfg,
                           int x, int y, int h, double r, const char *txt,
                           bool with_shield, MbarRgb shield_col,
                           MbarRgb fill, double fill_alpha,
                           MbarRgb txt_col, MbarRgb ca, MbarRgb cb, double border_alpha, bool bold) {
-  pango_layout_set_font_description(layout, bar_font_desc(bold));
+  pango_layout_set_font_description(layout, font_desc(bold));
   pango_layout_set_text(layout, txt, -1);
   int tw = 0, th = 0;
   pango_layout_get_pixel_size(layout, &tw, &th);
   int icon_w = with_shield ? 14 : 0;
   int w = tw + 16 + icon_w;
-  mbar_draw_styled_box(cr, cfg, x + 0.5, y + 0.5, w - 1, h - 1, r,
-                       fill, fill_alpha, ca, cb, border_alpha, 1.0);
+  draw_styled_box(cr, cfg, x + 0.5, y + 0.5, w - 1, h - 1, r,
+                  fill, fill_alpha, ca, cb, border_alpha, 1.0);
   if (with_shield) {
-    mbar_draw_shield_icon(cr, x + 12.0, y + h * 0.5, 11.0, shield_col);
+    draw_shield_icon(cr, x + 12.0, y + h * 0.5, 11.0, shield_col);
   }
   cairo_set_source_rgba(cr, txt_col.r, txt_col.g, txt_col.b, 0.98);
   cairo_move_to(cr, x + 8 + icon_w, y + (h - th) * 0.5);
@@ -1180,26 +1362,48 @@ static void add_zone(MbarApp *app, int x, int y, int w, int h, MbarActionKind ki
   app->zones[app->zone_count++] = (MbarHitZone){x, y, w, h, kind, arg};
 }
 
+static int create_shm_file(size_t size) {
+  int fd = -1;
+#ifdef SYS_memfd_create
+  fd = (int)syscall(SYS_memfd_create, "modernwm-mbar", 0x0001U);
+#endif
+  if (fd < 0) {
+    const char *dir = getenv("XDG_RUNTIME_DIR");
+    if (!dir || !dir[0]) dir = "/tmp";
+    char tmpl[512];
+    snprintf(tmpl, sizeof(tmpl), "%.460s/modernwm-mbar-XXXXXX", dir);
+    fd = mkostemp(tmpl, O_CLOEXEC); /* atomic CLOEXEC */
+    if (fd < 0) return -1;
+    unlink(tmpl);
+  }
+  if (ftruncate(fd, (off_t)size) < 0) {
+    close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 static void buffer_release(void *data, struct wl_buffer *buf) {
   (void)data;
   wl_buffer_destroy(buf);
 }
 
-const struct wl_buffer_listener g_mbar_buf_listener = {
+static const struct wl_buffer_listener g_buf_listener = {
     .release = buffer_release,
 };
 
 static void render_mbar(MbarApp *app) {
-  if (!app->surface || !app->configured || !app->shm || app->width <= 0 || app->height <= 0) return;
+  if (!app->configured || !app->shm || app->width <= 0 || app->height <= 0) return;
 
   int w = app->width;
   int h = app->height;
+  /* bound w/h against INT32_MAX/4 stride overflow + size_t overflow */
   if (w > INT32_MAX / 4 || h > INT32_MAX / 4) return;
   int stride = w * 4;
-  if ((size_t)h > (size_t)-1 / (size_t)stride) return;
+  if ((size_t)h > (size_t)-1 / (size_t)stride) return; /* size_t overflow */
   size_t size = (size_t)stride * (size_t)h;
-  if (size == 0 || size > (size_t)INT32_MAX) return;
-  int fd = modernwm_create_shm_file(size);
+  if (size == 0 || size > (size_t)INT32_MAX) return;   /* wl_shm int32 size */
+  int fd = create_shm_file(size);
   if (fd < 0) return;
   uint8_t *data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
   if (data == MAP_FAILED) {
@@ -1228,10 +1432,10 @@ static void render_mbar(MbarApp *app) {
   double pill_r = c->floating ? (bar_r > 4 ? 5.0 : bar_r) : 3.0;
   double bw = c->border_size > 0 ? (c->border_size > 4 ? 4.0 : c->border_size) : 1.5;
 
-  mbar_draw_styled_box(cr, c, 0.75, 0.75, w - 1.5, h - 1.5, bar_r,
-                       c->surface_bg, 0.88, c->border_a, c->border_b, 1.0, bw);
+  draw_styled_box(cr, c, 0.75, 0.75, w - 1.5, h - 1.5, bar_r,
+                  c->surface_bg, 0.88, c->border_a, c->border_b, 1.0, bw);
   cairo_save(cr);
-  mbar_rounded_rect_path(cr, 1.5, 1.5, w - 3.0, h - 3.0, fmax(0.0, bar_r - 1.0));
+  rounded_rect_path(cr, 1.5, 1.5, w - 3.0, h - 3.0, fmax(0.0, bar_r - 1.0));
   cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.06);
   cairo_set_line_width(cr, 1.0);
   cairo_stroke(cr);
@@ -1242,22 +1446,17 @@ static void render_mbar(MbarApp *app) {
   int py = 5;
   int ph = h - 10;
 
-  /* Start menu button (in-process MBAR_OV_MENU toggle) */
+  /* Start menu button */
   {
-    bool active = (app->ov_mode == MBAR_OV_MENU);
     int pw = draw_pill(cr, layout, c, lx, py, ph, pill_r, "Start",
-                       c->accent, active ? 1.0 : 0.94, c->void_bg,
-                       c->border_a, c->border_b, active ? 1.0 : 0.90, true);
+                       c->accent, 0.96, c->void_bg, c->border_a, c->border_b, 0.90, true);
     add_zone(app, lx, py, pw, ph, MBAR_ACT_START_MENU, 0);
     lx += pw + 6;
   }
-  /* Apps button (in-process MBAR_OV_LAUNCHER toggle) */
+  /* Apps (modernwm-launcher) */
   {
-    bool active = (app->ov_mode == MBAR_OV_LAUNCHER);
     int pw = draw_pill(cr, layout, c, lx, py, ph, pill_r, "Apps",
-                       active ? c->accent : c->panel_bg, active ? 0.95 : 0.64,
-                       active ? c->void_bg : c->text,
-                       c->border_a, c->border_b, active ? 0.96 : 0.44, true);
+                       c->panel_bg, 0.64, c->text, c->border_a, c->border_b, 0.44, true);
     add_zone(app, lx, py, pw, ph, MBAR_ACT_APPS, 0);
     lx += pw + 6;
   }
@@ -1289,7 +1488,7 @@ static void render_mbar(MbarApp *app) {
     }
   }
 
-  /* Layout indicator pill */
+  /* Layout indicator pill (optional) */
   if (c->show_layout && app->metrics.layout_label[0]) {
     bool hov = (app->hover_zone == app->zone_count);
     int pw = draw_pill(cr, layout, c, lx, py, ph, pill_r, app->metrics.layout_label,
@@ -1313,6 +1512,7 @@ static void render_mbar(MbarApp *app) {
     rx -= 6;
   }
 
+  /* Cfg button (optional) */
   if (c->show_cfg) {
     int pw = measure_pill_w(layout, "Cfg", true);
     rx -= pw;
@@ -1459,7 +1659,6 @@ static void render_mbar(MbarApp *app) {
     }
   }
 
-  cairo_surface_flush(cs);
   g_object_unref(layout);
   cairo_destroy(cr);
   cairo_surface_destroy(cs);
@@ -1472,14 +1671,12 @@ static void render_mbar(MbarApp *app) {
   close(fd);
   if (!buf) { app->dirty = false; return; }
 
-  wl_buffer_add_listener(buf, &g_mbar_buf_listener, NULL);
+  wl_buffer_add_listener(buf, &g_buf_listener, NULL);
   wl_surface_attach(app->surface, buf, 0, 0);
   wl_surface_damage_buffer(app->surface, 0, 0, w, h);
   wl_surface_commit(app->surface);
   app->dirty = false;
 }
-
-/* ---- Wayland listeners ---- */
 
 static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls,
                             uint32_t serial, uint32_t w, uint32_t h) {
@@ -1503,37 +1700,24 @@ static const struct zwlr_layer_surface_v1_listener g_layer_listener = {
 
 static void pointer_enter(void *data, struct wl_pointer *p, uint32_t serial,
                           struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
-  (void)p; (void)serial;
+  (void)p; (void)serial; (void)s;
   MbarApp *app = data;
-  app->ptr_surface = s;
   app->ptr_x = wl_fixed_to_double(x);
   app->ptr_y = wl_fixed_to_double(y);
-  if (s && s == app->ov_surface) {
-    mbar_overlay_pointer_motion(app, app->ptr_x, app->ptr_y);
-  }
 }
-
 static void pointer_leave(void *data, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
-  (void)p; (void)serial;
+  (void)p; (void)serial; (void)s;
   MbarApp *app = data;
-  if (s && s == app->ov_surface) {
-    mbar_overlay_pointer_leave(app);
-  } else if (app->hover_zone != -1) {
+  if (app->hover_zone != -1) {
     app->hover_zone = -1;
     app->dirty = true;
   }
-  if (app->ptr_surface == s) app->ptr_surface = NULL;
 }
-
 static void pointer_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixed_t x, wl_fixed_t y) {
   (void)p; (void)t;
   MbarApp *app = data;
   app->ptr_x = wl_fixed_to_double(x);
   app->ptr_y = wl_fixed_to_double(y);
-  if (app->ptr_surface && app->ptr_surface == app->ov_surface) {
-    mbar_overlay_pointer_motion(app, app->ptr_x, app->ptr_y);
-    return;
-  }
   int hz = -1;
   for (int i = 0; i < app->zone_count; i++) {
     const MbarHitZone *z = &app->zones[i];
@@ -1548,84 +1732,74 @@ static void pointer_motion(void *data, struct wl_pointer *p, uint32_t t, wl_fixe
     app->dirty = true;
   }
 }
-
 static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
                            uint32_t t, uint32_t button, uint32_t state) {
   (void)p; (void)serial; (void)t;
   MbarApp *app = data;
-  if (app->ptr_surface && app->ptr_surface == app->ov_surface) {
-    mbar_overlay_pointer_button(app, button, state);
-    return;
-  }
   if (button != BTN_LEFT || state != WL_POINTER_BUTTON_STATE_PRESSED) return;
   for (int i = 0; i < app->zone_count; i++) {
     const MbarHitZone *z = &app->zones[i];
     if (app->ptr_x >= z->x && app->ptr_x <= z->x + z->w &&
         app->ptr_y >= z->y && app->ptr_y <= z->y + z->h) {
       if (z->kind == MBAR_ACT_START_MENU) {
-        mbar_overlay_toggle(app, MBAR_OV_MENU);
-        app->dirty = true;
+        char *const argv[] = {"mmenu", NULL};
+        spawn_argv(argv);
       } else if (z->kind == MBAR_ACT_APPS) {
-        mbar_overlay_toggle(app, MBAR_OV_LAUNCHER);
-        app->dirty = true;
+        char *const inner[] = {"modernwm-launcher", NULL};
+        spawn_in_terminal(inner);
       } else if (z->kind == MBAR_ACT_WORKSPACE) {
         char cmd[64];
         snprintf(cmd, sizeof(cmd), "switch_workspace %d", z->arg);
-        mbar_ipc_request(cmd, NULL, 0);
-        mbar_poll_ipc_state(app);
+        ipc_request(cmd, NULL, 0);
+        poll_ipc_state(app);
         app->dirty = true;
       } else if (z->kind == MBAR_ACT_LAYOUT) {
-        mbar_ipc_request("cycle_layout", NULL, 0);
-        mbar_poll_ipc_state(app);
+        ipc_request("cycle_layout", NULL, 0);
+        poll_ipc_state(app);
         app->dirty = true;
       } else if (z->kind == MBAR_ACT_CPU_MEM) {
-        const char *mon = mbar_has_executable("btop") ? "btop"
-                        : (mbar_has_executable("htop") ? "htop" : "top");
+        const char *mon = has_executable("btop") ? "btop"
+                        : (has_executable("htop") ? "htop" : "top");
         char *const inner[] = {(char *)mon, NULL};
-        mbar_spawn_in_terminal(inner);
+        spawn_in_terminal(inner);
       } else if (z->kind == MBAR_ACT_GPU) {
-        const char *mon = mbar_has_executable("nvtop") ? "nvtop"
-                        : (mbar_has_executable("amdgpu_top") ? "amdgpu_top"
-                        : (mbar_has_executable("btop") ? "btop" : "top"));
+        const char *mon = has_executable("nvtop") ? "nvtop"
+                        : (has_executable("amdgpu_top") ? "amdgpu_top"
+                        : (has_executable("btop") ? "btop" : "top"));
         char *const inner[] = {(char *)mon, NULL};
-        mbar_spawn_in_terminal(inner);
+        spawn_in_terminal(inner);
       } else if (z->kind == MBAR_ACT_NET) {
         char *const inner[] = {"nmtui", NULL};
-        mbar_spawn_in_terminal(inner);
+        spawn_in_terminal(inner);
       } else if (z->kind == MBAR_ACT_BT) {
         char *const inner[] = {"bluetoothctl", NULL};
-        mbar_spawn_in_terminal(inner);
+        spawn_in_terminal(inner);
       } else if (z->kind == MBAR_ACT_VOL_TOGGLE) {
         char *const argv[] = {"wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle", NULL};
-        mbar_spawn_argv(argv);
+        spawn_argv(argv);
         app->last_metric_sec = 0;
       } else if (z->kind == MBAR_ACT_MEDIA) {
         mwm_mpris_send(MWM_MPRIS_PLAY_PAUSE, NULL, 0);
         app->last_metric_sec = 0;
       } else if (z->kind == MBAR_ACT_BATTERY) {
         char *const inner[] = {"sh", "-c", "upower -d | less", NULL};
-        mbar_spawn_in_terminal(inner);
+        spawn_in_terminal(inner);
       } else if (z->kind == MBAR_ACT_CFG) {
         char *const argv[] = {"mwm-config-cli", NULL};
-        mbar_spawn_argv(argv);
+        spawn_argv(argv);
       } else if (z->kind == MBAR_ACT_CLOCK) {
         char *const inner[] = {"sh", "-c", "cal -y; echo; read -n1 -r -p 'Press any key...'", NULL};
-        mbar_spawn_in_terminal(inner);
+        spawn_in_terminal(inner);
       }
       break;
     }
   }
 }
-
 static void pointer_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, wl_fixed_t v) {
   (void)p; (void)t;
   MbarApp *app = d;
   if (a != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
   double dv = wl_fixed_to_double(v);
-  if (app->ptr_surface && app->ptr_surface == app->ov_surface) {
-    mbar_overlay_pointer_axis(app, dv);
-    return;
-  }
   for (int i = 0; i < app->zone_count; i++) {
     const MbarHitZone *z = &app->zones[i];
     if (app->ptr_x >= z->x && app->ptr_x <= z->x + z->w &&
@@ -1633,10 +1807,10 @@ static void pointer_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, 
       if (z->kind == MBAR_ACT_VOL_TOGGLE) {
         if (dv < 0.0) {
           char *const argv[] = {"wpctl", "set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", "5%+", NULL};
-          mbar_spawn_argv(argv);
+          spawn_argv(argv);
         } else if (dv > 0.0) {
           char *const argv[] = {"wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "5%-", NULL};
-          mbar_spawn_argv(argv);
+          spawn_argv(argv);
         }
         app->last_metric_sec = 0;
         break;
@@ -1649,7 +1823,6 @@ static void pointer_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, 
     }
   }
 }
-
 static void pointer_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
 static void pointer_axis_source(void *d, struct wl_pointer *p, uint32_t s) { (void)d; (void)p; (void)s; }
 static void pointer_axis_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t a) { (void)d; (void)p; (void)t; (void)a; }
@@ -1671,67 +1844,6 @@ static const struct wl_pointer_listener g_ptr_listener = {
     .axis_relative_direction = pointer_axis_relative_direction,
 };
 
-/* ---- Keyboard / XKB listener for overlay menu & graphical launcher ---- */
-
-static void kbd_keymap(void *d, struct wl_keyboard *k, uint32_t format, int fd, uint32_t size) {
-  (void)k;
-  MbarApp *app = d;
-  if (format != WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1 || size == 0 || !app->xkb_ctx) {
-    close(fd);
-    return;
-  }
-  char *map_shm = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-  close(fd);
-  if (map_shm == MAP_FAILED) return;
-  if (app->xkb_state) { xkb_state_unref(app->xkb_state); app->xkb_state = NULL; }
-  if (app->xkb_keymap) { xkb_keymap_unref(app->xkb_keymap); app->xkb_keymap = NULL; }
-  app->xkb_keymap = xkb_keymap_new_from_string(
-      app->xkb_ctx, map_shm, XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS);
-  munmap(map_shm, size);
-  if (app->xkb_keymap) app->xkb_state = xkb_state_new(app->xkb_keymap);
-}
-
-static void kbd_enter(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf, struct wl_array *keys) {
-  (void)d; (void)k; (void)s; (void)sf; (void)keys;
-}
-
-static void kbd_leave(void *d, struct wl_keyboard *k, uint32_t s, struct wl_surface *sf) {
-  (void)k; (void)s;
-  MbarApp *app = d;
-  if (sf && sf == app->ov_surface && app->ov_mode != MBAR_OV_NONE) {
-    mbar_overlay_close(app);
-    app->dirty = true;
-  }
-}
-
-static void kbd_key(void *d, struct wl_keyboard *k, uint32_t s, uint32_t t, uint32_t key, uint32_t state) {
-  (void)k; (void)s; (void)t;
-  MbarApp *app = d;
-  mbar_overlay_key(app, key, state);
-}
-
-static void kbd_modifiers(void *d, struct wl_keyboard *k, uint32_t s,
-                          uint32_t dep, uint32_t lat, uint32_t lock, uint32_t group) {
-  (void)k; (void)s;
-  MbarApp *app = d;
-  if (app->xkb_state) {
-    xkb_state_update_mask(app->xkb_state, dep, lat, lock, 0, 0, group);
-  }
-}
-
-static void kbd_repeat_info(void *d, struct wl_keyboard *k, int32_t rate, int32_t delay) {
-  (void)d; (void)k; (void)rate; (void)delay;
-}
-
-static const struct wl_keyboard_listener g_kbd_listener = {
-    .keymap = kbd_keymap,
-    .enter = kbd_enter,
-    .leave = kbd_leave,
-    .key = kbd_key,
-    .modifiers = kbd_modifiers,
-    .repeat_info = kbd_repeat_info,
-};
-
 static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
   MbarApp *app = data;
   if (caps & WL_SEAT_CAPABILITY_POINTER) {
@@ -1739,22 +1851,14 @@ static void seat_caps(void *data, struct wl_seat *seat, uint32_t caps) {
       app->pointer = wl_seat_get_pointer(seat);
       if (app->pointer) wl_pointer_add_listener(app->pointer, &g_ptr_listener, app);
     }
-  } else if (app->pointer) {
-    wl_pointer_destroy(app->pointer);
-    app->pointer = NULL;
-  }
-
-  if (caps & WL_SEAT_CAPABILITY_KEYBOARD) {
-    if (!app->keyboard) {
-      app->keyboard = wl_seat_get_keyboard(seat);
-      if (app->keyboard) wl_keyboard_add_listener(app->keyboard, &g_kbd_listener, app);
+  } else {
+    /* capability removed: destroy pointer proxy */
+    if (app->pointer) {
+      wl_pointer_destroy(app->pointer);
+      app->pointer = NULL;
     }
-  } else if (app->keyboard) {
-    wl_keyboard_destroy(app->keyboard);
-    app->keyboard = NULL;
   }
 }
-
 static void seat_name(void *d, struct wl_seat *s, const char *n) { (void)d; (void)s; (void)n; }
 static const struct wl_seat_listener g_seat_listener = {
     .capabilities = seat_caps,
@@ -1769,6 +1873,7 @@ static void reg_global(void *data, struct wl_registry *reg, uint32_t name,
   } else if (strcmp(iface, wl_shm_interface.name) == 0 && !app->shm) {
     app->shm = wl_registry_bind(reg, name, &wl_shm_interface, 1);
   } else if (strcmp(iface, wl_seat_interface.name) == 0 && !app->seat) {
+    /* bind up to v9 to match registered pointer listeners (axis_value120 etc.) */
     app->seat = wl_registry_bind(reg, name, &wl_seat_interface, ver < 9 ? ver : 9);
     if (app->seat) wl_seat_add_listener(app->seat, &g_seat_listener, app);
   } else if (strcmp(iface, zwlr_layer_shell_v1_interface.name) == 0 && !app->layer_shell) {
@@ -1782,7 +1887,6 @@ static const struct wl_registry_listener g_reg_listener = {
 };
 
 static void apply_layer_geometry(MbarApp *app) {
-  if (!app->layer_surface || !app->surface) return;
   uint32_t anchor = (app->cfg.bottom ? ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM
                                      : ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP) |
                     ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
@@ -1796,102 +1900,16 @@ static void apply_layer_geometry(MbarApp *app) {
   wl_surface_commit(app->surface);
 }
 
-static bool ensure_bar_surface(MbarApp *app) {
-  if (app->surface && app->layer_surface) return true;
-  if (!app->compositor || !app->layer_shell) return false;
-  app->surface = wl_compositor_create_surface(app->compositor);
-  if (!app->surface) return false;
-  app->layer_surface = zwlr_layer_shell_v1_get_layer_surface(
-      app->layer_shell, app->surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "mbar");
-  if (!app->layer_surface) {
-    wl_surface_destroy(app->surface);
-    app->surface = NULL;
-    return false;
-  }
-  zwlr_layer_surface_v1_add_listener(app->layer_surface, &g_layer_listener, app);
-  zwlr_layer_surface_v1_set_keyboard_interactivity(
-      app->layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-  apply_layer_geometry(app);
-  return true;
-}
-
-static const char *prog_basename(const char *argv0) {
-  if (!argv0) return "mbar";
-  const char *sl = strrchr(argv0, '/');
-  return sl ? sl + 1 : argv0;
-}
-
-static void print_usage(void) {
-  printf(
-      "mbar (ModernWM Unified Shell v0.2.0)\n"
-      "Usage: mbar [OPTIONS]\n\n"
-      "Shell Daemon Mode (default):\n"
-      "  mbar                       Run status bar + overlay daemon\n\n"
-      "Overlay Controls (toggles running daemon, or opens standalone):\n"
-      "  --menu, --toggle-menu      Toggle the System Menu overlay (alias: mmenu)\n"
-      "  --launcher, --toggle-launcher\n"
-      "                             Toggle the Graphical App Launcher (alias: modernwm-launcher)\n"
-      "  --close-overlay            Close any open mbar overlay\n\n"
-      "CLI / Headless App Launcher Mode:\n"
-      "  --launcher-cli [ARGS...]   Interactive TUI / CLI fuzzy launcher\n"
-      "  --list                     List discovered applications to stdout\n"
-      "  --run <cmd> [args...]      Launch command detached via compositor IPC\n\n"
-      "  -h, --help                 Show this help message\n"
-      "  -v, --version              Show version\n");
-}
-
 int main(int argc, char **argv) {
-  const char *base = prog_basename(argv[0]);
-  bool mode_menu = (strcmp(base, "mmenu") == 0);
-  bool mode_launcher = (strcmp(base, "modernwm-launcher") == 0);
-  bool mode_launcher_cli = false;
-  bool mode_close = false;
-
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
-      printf("mbar 0.2.0 (ModernWM unified bar + menu + launcher shell)\n");
+      printf("mbar 0.1.0 (mwm-bar)\n");
       return 0;
     }
     if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-      if (mode_launcher) return mbar_launcher_run_cli(argc, argv);
-      print_usage();
+      printf("mbar (mwm-bar v0.1.0) — ModernWM Wayland status bar & tray\n");
       return 0;
     }
-    if (strcmp(argv[i], "--menu") == 0 || strcmp(argv[i], "--toggle-menu") == 0) {
-      mode_menu = true;
-    } else if (strcmp(argv[i], "--launcher") == 0 || strcmp(argv[i], "--toggle-launcher") == 0) {
-      mode_launcher = true;
-    } else if (strcmp(argv[i], "--close-overlay") == 0) {
-      mode_close = true;
-    } else if (strcmp(argv[i], "--launcher-cli") == 0 ||
-               strcmp(argv[i], "--cli") == 0 ||
-               strcmp(argv[i], "--list") == 0 ||
-               strcmp(argv[i], "--run") == 0) {
-      mode_launcher_cli = true;
-    } else if (mode_launcher && argv[i][0] != '-') {
-      /* Positional query passed to `modernwm-launcher <query>` -> run CLI mode */
-      mode_launcher_cli = true;
-    }
-  }
-
-  if (mode_launcher_cli) {
-    return mbar_launcher_run_cli(argc, argv);
-  }
-
-  if (mode_close) {
-    return mbar_ctrl_send("close_overlay") ? 0 : 1;
-  }
-
-  if (mode_menu) {
-    if (mbar_ctrl_send("toggle_menu")) return 0;
-  }
-
-  if (mode_launcher) {
-    const char *wld = getenv("WAYLAND_DISPLAY");
-    if (!wld || !wld[0]) {
-      return mbar_launcher_run_cli(argc, argv);
-    }
-    if (mbar_ctrl_send("toggle_launcher")) return 0;
   }
 
   signal(SIGPIPE, SIG_IGN);
@@ -1903,22 +1921,17 @@ int main(int argc, char **argv) {
   memset(&app, 0, sizeof(app));
   app.running = true;
   app.hover_zone = -1;
-  app.ov_hover_idx = -1;
-  app.ctrl_fd = -1;
   app.height = MBAR_HEIGHT;
-  app.ov_standalone = (mode_menu || mode_launcher);
-  app.xkb_ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
   load_modernwm_config(&app.cfg);
+  /* [status_bar] enabled=false: don't map a surface / reserve exclusive zone */
+  if (!app.cfg.enabled) {
+    return 0;
+  }
 
   int exit_code = 1;
   app.display = wl_display_connect(NULL);
   if (!app.display) {
-    if (mode_launcher) {
-      if (app.xkb_ctx) xkb_context_unref(app.xkb_ctx);
-      return mbar_launcher_run_cli(argc, argv);
-    }
     fprintf(stderr, "mbar: failed to connect to Wayland display\n");
-    if (app.xkb_ctx) xkb_context_unref(app.xkb_ctx);
     return 1;
   }
   app.registry = wl_display_get_registry(app.display);
@@ -1934,93 +1947,88 @@ int main(int argc, char **argv) {
     goto cleanup;
   }
 
-  if (app.ov_standalone) {
-    /* Standalone overlay invocation when mbar daemon isn't running */
-    mbar_overlay_open(&app, mode_menu ? MBAR_OV_MENU : MBAR_OV_LAUNCHER);
-    wl_display_roundtrip(app.display);
-    if (app.ov_configured && app.ov_dirty) mbar_overlay_render(&app);
-  } else {
-    app.ctrl_fd = mbar_ctrl_listen(app.ctrl_sock_path, sizeof(app.ctrl_sock_path));
-    if (app.cfg.enabled) {
-      if (!ensure_bar_surface(&app)) {
-        fprintf(stderr, "mbar: failed to create status bar layer surface\n");
-        goto cleanup;
-      }
-      wl_display_roundtrip(app.display);
-      poll_metrics(&app.metrics, &app.cfg);
-      mbar_poll_ipc_state(&app);
-      render_mbar(&app);
-    }
+  app.surface = wl_compositor_create_surface(app.compositor);
+  if (!app.surface) {
+    fprintf(stderr, "mbar: wl_compositor_create_surface failed\n");
+    goto cleanup;
   }
+  app.layer_surface = zwlr_layer_shell_v1_get_layer_surface(
+      app.layer_shell, app.surface, NULL, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "mbar");
+  if (!app.layer_surface) {
+    fprintf(stderr, "mbar: zwlr_layer_shell_v1_get_layer_surface failed\n");
+    goto cleanup;
+  }
+  zwlr_layer_surface_v1_add_listener(app.layer_surface, &g_layer_listener, &app);
+  zwlr_layer_surface_v1_set_keyboard_interactivity(
+      app.layer_surface, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+  apply_layer_geometry(&app);
+  wl_display_roundtrip(app.display);
+
+  poll_metrics(&app.metrics, &app.cfg);
+  poll_ipc_state(&app);
+  render_mbar(&app);
 
   int wl_fd = wl_display_get_fd(app.display);
   while (app.running && !g_quit_req) {
-    if (!app.ov_standalone && g_reload_req) {
+    if (g_reload_req) {
       g_reload_req = 0;
+      bool was_enabled = app.cfg.enabled;
       load_modernwm_config(&app.cfg);
       if (!app.cfg.enabled) {
-        if (app.layer_surface && app.surface) {
-          zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surface, 0);
-          wl_surface_attach(app.surface, NULL, 0, 0);
-          wl_surface_commit(app.surface);
-        }
+        /* hide layer surface + drop exclusive zone */
+        zwlr_layer_surface_v1_set_exclusive_zone(app.layer_surface, 0);
+        wl_surface_attach(app.surface, NULL, 0, 0);
+        wl_surface_commit(app.surface);
         app.dirty = false;
+        (void)was_enabled;
       } else {
-        if (ensure_bar_surface(&app)) {
-          apply_layer_geometry(&app);
-          app.dirty = true;
-        }
-      }
-      if (app.ov_mode != MBAR_OV_NONE) app.ov_dirty = true;
-    }
-
-    if (!app.ov_standalone && app.cfg.enabled) {
-      time_t now = time(NULL);
-      if (now - app.last_metric_sec >= 2) {
-        MbarMetrics prev_m = app.metrics;
-        MbarWorkspace prev_ws[MBAR_MAX_WORKSPACES];
-        int prev_ws_cnt = app.workspace_count;
-        memcpy(prev_ws, app.workspaces, sizeof(prev_ws));
-
-        app.last_metric_sec = now;
-        poll_metrics(&app.metrics, &app.cfg);
-        mbar_poll_ipc_state(&app);
-
-        bool changed = (prev_ws_cnt != app.workspace_count) ||
-                       (memcmp(prev_ws, app.workspaces, sizeof(prev_ws)) != 0) ||
-                       (strcmp(prev_m.clock_str, app.metrics.clock_str) != 0) ||
-                       (prev_m.cpu_pct != app.metrics.cpu_pct) ||
-                       ((int)llround(prev_m.mem_used_gb * 10.0) != (int)llround(app.metrics.mem_used_gb * 10.0)) ||
-                       (prev_m.has_gpu != app.metrics.has_gpu) ||
-                       (prev_m.gpu_pct != app.metrics.gpu_pct) ||
-                       (prev_m.has_battery != app.metrics.has_battery) ||
-                       (prev_m.bat_pct != app.metrics.bat_pct) ||
-                       (prev_m.bat_charging != app.metrics.bat_charging) ||
-                       (prev_m.net_up != app.metrics.net_up) ||
-                       (prev_m.net_is_wifi != app.metrics.net_is_wifi) ||
-                       (strcmp(prev_m.net_label, app.metrics.net_label) != 0) ||
-                       (prev_m.bt_present != app.metrics.bt_present) ||
-                       (prev_m.bt_powered != app.metrics.bt_powered) ||
-                       (prev_m.has_vol != app.metrics.has_vol) ||
-                       (prev_m.vol_pct != app.metrics.vol_pct) ||
-                       (prev_m.vol_muted != app.metrics.vol_muted) ||
-                       (prev_m.has_brightness != app.metrics.has_brightness) ||
-                       (prev_m.bright_pct != app.metrics.bright_pct) ||
-                       (prev_m.has_media != app.metrics.has_media) ||
-                       (prev_m.media_playing != app.metrics.media_playing) ||
-                       (strcmp(prev_m.media_title, app.metrics.media_title) != 0) ||
-                       (strcmp(prev_m.layout_label, app.metrics.layout_label) != 0);
-        if (changed) app.dirty = true;
+        apply_layer_geometry(&app);
+        app.dirty = true;
       }
     }
+    time_t now = time(NULL);
+    if (now - app.last_metric_sec >= 2) {
+      MbarMetrics prev_m = app.metrics;
+      MbarWorkspace prev_ws[MBAR_MAX_WORKSPACES];
+      int prev_ws_cnt = app.workspace_count;
+      memcpy(prev_ws, app.workspaces, sizeof(prev_ws));
 
-    if (!app.ov_standalone && app.cfg.enabled && app.dirty && app.configured) {
+      app.last_metric_sec = now;
+      poll_metrics(&app.metrics, &app.cfg);
+      poll_ipc_state(&app);
+
+      bool changed = (prev_ws_cnt != app.workspace_count) ||
+                     (memcmp(prev_ws, app.workspaces, sizeof(prev_ws)) != 0) ||
+                     (strcmp(prev_m.clock_str, app.metrics.clock_str) != 0) ||
+                     (prev_m.cpu_pct != app.metrics.cpu_pct) ||
+                     ((int)llround(prev_m.mem_used_gb * 10.0) != (int)llround(app.metrics.mem_used_gb * 10.0)) ||
+                     (prev_m.has_gpu != app.metrics.has_gpu) ||
+                     (prev_m.gpu_pct != app.metrics.gpu_pct) ||
+                     (prev_m.has_battery != app.metrics.has_battery) ||
+                     (prev_m.bat_pct != app.metrics.bat_pct) ||
+                     (prev_m.bat_charging != app.metrics.bat_charging) ||
+                     (prev_m.net_up != app.metrics.net_up) ||
+                     (prev_m.net_is_wifi != app.metrics.net_is_wifi) ||
+                     (strcmp(prev_m.net_label, app.metrics.net_label) != 0) ||
+                     (prev_m.bt_present != app.metrics.bt_present) ||
+                     (prev_m.bt_powered != app.metrics.bt_powered) ||
+                     (prev_m.has_vol != app.metrics.has_vol) ||
+                     (prev_m.vol_pct != app.metrics.vol_pct) ||
+                     (prev_m.vol_muted != app.metrics.vol_muted) ||
+                     (prev_m.has_brightness != app.metrics.has_brightness) ||
+                     (prev_m.bright_pct != app.metrics.bright_pct) ||
+                     (prev_m.has_media != app.metrics.has_media) ||
+                     (prev_m.media_playing != app.metrics.media_playing) ||
+                     (strcmp(prev_m.media_title, app.metrics.media_title) != 0) ||
+                     (strcmp(prev_m.layout_label, app.metrics.layout_label) != 0);
+      if (changed) {
+        app.dirty = true;
+      }
+    }
+    if (app.cfg.enabled && app.dirty && app.configured) {
       render_mbar(&app);
     }
-    if (app.ov_mode != MBAR_OV_NONE && app.ov_dirty && app.ov_configured) {
-      mbar_overlay_render(&app);
-    }
-
+    /* standard libwayland read pattern: prepare_read + dispatch_pending + flush + poll */
     while (wl_display_prepare_read(app.display) != 0) {
       if (wl_display_dispatch_pending(app.display) < 0) { app.running = false; break; }
     }
@@ -2032,76 +2040,45 @@ int main(int argc, char **argv) {
       break;
     }
 
-    struct pollfd pfds[3];
-    int nfds = 0;
-    int wl_idx = nfds++;
-    pfds[wl_idx].fd = wl_fd;
-    pfds[wl_idx].events = POLLIN | (need_flush ? POLLOUT : 0);
-    pfds[wl_idx].revents = 0;
-
-    int ctrl_idx = -1;
-    if (app.ctrl_fd >= 0) {
-      ctrl_idx = nfds++;
-      pfds[ctrl_idx].fd = app.ctrl_fd;
-      pfds[ctrl_idx].events = POLLIN;
-      pfds[ctrl_idx].revents = 0;
-    }
-
-    int wp_idx = -1;
-    if (g_wp_fd >= 0) {
-      wp_idx = nfds++;
-      pfds[wp_idx].fd = g_wp_fd;
-      pfds[wp_idx].events = POLLIN;
-      pfds[wp_idx].revents = 0;
-    }
-
-    int timeout_ms = app.ov_standalone ? -1 : 1000;
-    int pr = poll(pfds, (nfds_t)nfds, timeout_ms);
+    struct pollfd pfds[2];
+    pfds[0].fd = wl_fd;
+    pfds[0].events = POLLIN | (need_flush ? POLLOUT : 0);
+    pfds[0].revents = 0;
+    int nfds = 1;
+    if (g_wp_fd >= 0) { pfds[1].fd = g_wp_fd; pfds[1].events = POLLIN; pfds[1].revents = 0; nfds = 2; }
+    int pr = poll(pfds, (nfds_t)nfds, 1000);
     if (pr < 0) {
       wl_display_cancel_read(app.display);
       if (errno == EINTR) continue;
       break;
     }
-
-    bool wl_have_data = (pr > 0 && (pfds[wl_idx].revents & POLLIN));
+    /* dispatch already-buffered events + read new ones */
+    bool wl_have_data = (pr > 0 && (pfds[0].revents & POLLIN));
     if (wl_have_data) {
-      if (wl_display_read_events(app.display) < 0) break;
-      if (wl_display_dispatch_pending(app.display) < 0) break;
+      if (wl_display_read_events(app.display) < 0) { break; }
+      if (wl_display_dispatch_pending(app.display) < 0) { break; }
     } else {
       wl_display_cancel_read(app.display);
       if (wl_display_dispatch_pending(app.display) < 0) break;
-      if (pr > 0 && (pfds[wl_idx].revents & (POLLERR | POLLHUP))) break;
+      if (pr > 0 && (pfds[0].revents & (POLLERR | POLLHUP))) break;
     }
-    if (pr > 0 && (pfds[wl_idx].revents & POLLOUT)) {
+    if (pr > 0 && (pfds[0].revents & POLLOUT)) {
       if (wl_display_flush(app.display) < 0 && errno != EAGAIN) break;
     }
-
-    if (ctrl_idx >= 0 && pr > 0 && (pfds[ctrl_idx].revents & POLLIN)) {
-      mbar_ctrl_handle(&app);
-    }
-
-    short wp_rev = (wp_idx >= 0 && pr > 0) ? pfds[wp_idx].revents : 0;
+    /* async wpctl: collect output / reap; no-op if idle. also enforce deadline. */
+    short wp_rev = (nfds == 2) ? pfds[1].revents : 0;
     if (wp_collect(wp_rev)) app.dirty = true;
   }
 
   exit_code = 0;
 
 cleanup:
-  mbar_overlay_cleanup(&app);
-  if (app.ctrl_fd >= 0) {
-    close(app.ctrl_fd);
-    app.ctrl_fd = -1;
-  }
-  if (app.ctrl_sock_path[0]) {
-    unlink(app.ctrl_sock_path);
-    app.ctrl_sock_path[0] = '\0';
-  }
   if (g_wp_fd >= 0) { close(g_wp_fd); g_wp_fd = -1; }
   if (g_wp_pid > 0) { kill(g_wp_pid, SIGKILL); wp_reap(); }
-  free_font_cache();
+  if (g_font_reg) { pango_font_description_free(g_font_reg); g_font_reg = NULL; }
+  if (g_font_bold) { pango_font_description_free(g_font_bold); g_font_bold = NULL; }
   if (app.layer_surface) zwlr_layer_surface_v1_destroy(app.layer_surface);
   if (app.surface) wl_surface_destroy(app.surface);
-  if (app.keyboard) { wl_keyboard_destroy(app.keyboard); app.keyboard = NULL; }
   if (app.pointer) { wl_pointer_destroy(app.pointer); app.pointer = NULL; }
   if (app.seat) { wl_seat_destroy(app.seat); app.seat = NULL; }
   if (app.shm) { wl_shm_destroy(app.shm); app.shm = NULL; }
@@ -2109,8 +2086,5 @@ cleanup:
   if (app.layer_shell) { zwlr_layer_shell_v1_destroy(app.layer_shell); app.layer_shell = NULL; }
   if (app.registry) { wl_registry_destroy(app.registry); app.registry = NULL; }
   if (app.display) wl_display_disconnect(app.display);
-  if (app.xkb_state) { xkb_state_unref(app.xkb_state); app.xkb_state = NULL; }
-  if (app.xkb_keymap) { xkb_keymap_unref(app.xkb_keymap); app.xkb_keymap = NULL; }
-  if (app.xkb_ctx) { xkb_context_unref(app.xkb_ctx); app.xkb_ctx = NULL; }
   return exit_code;
 }

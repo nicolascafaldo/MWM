@@ -1,6 +1,3 @@
-#ifndef _GNU_SOURCE
-#define _GNU_SOURCE
-#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -18,7 +15,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <unistd.h>
 
 void modernwm_safe_copy(char *dst, size_t cap, const char *src) {
@@ -30,45 +26,6 @@ void modernwm_safe_copy(char *dst, size_t cap, const char *src) {
   size_t len = strnlen(src, cap - 1);
   if (len > 0) memmove(dst, src, len);
   dst[len] = '\0';
-}
-
-char *modernwm_trim_inplace(char *s) {
-  if (!s) return NULL;
-  while (*s && isspace((unsigned char)*s)) s++;
-  size_t n = strlen(s);
-  while (n > 0 && isspace((unsigned char)s[n - 1])) s[--n] = '\0';
-  return s;
-}
-
-int modernwm_create_shm_file(size_t size) {
-  if (size == 0 || size > (256u * 1024u * 1024u)) return -1;
-  int fd = -1;
-#ifdef __NR_memfd_create
-  fd = (int)syscall(__NR_memfd_create, "modernwm-shm", 0x0001U /* MFD_CLOEXEC */);
-#endif
-  if (fd < 0) {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (!rt || rt[0] != '/') rt = "/tmp";
-    char tmpl[512];
-    int nw = snprintf(tmpl, sizeof(tmpl), "%s/modernwm-shm-XXXXXX", rt);
-    if (nw < 0 || (size_t)nw >= sizeof(tmpl)) return -1;
-    fd = mkstemp(tmpl);
-    if (fd >= 0) {
-      unlink(tmpl);
-      int fl = fcntl(fd, F_GETFD);
-      if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
-    }
-  }
-  if (fd < 0) return -1;
-  int rc;
-  do {
-    rc = ftruncate(fd, (off_t)size);
-  } while (rc < 0 && errno == EINTR);
-  if (rc < 0) {
-    close(fd);
-    return -1;
-  }
-  return fd;
 }
 
 static bool mkdir_one_dir(const char *path) {

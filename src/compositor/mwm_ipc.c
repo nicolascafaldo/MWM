@@ -125,8 +125,8 @@ static void format_hex_rgb_u32(uint32_t col, char *out, size_t cap) {
 
 static int count_workspace_windows(struct modernwm_server *server, int ws_idx) {
   int cnt = 0;
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
     if (p->mapped && !p->is_override_redirect && p->workspace_idx == ws_idx) {
       cnt++;
     }
@@ -281,7 +281,7 @@ static bool apply_ipc_output_set(struct modernwm_server *server, const char *arg
     }
     sync_all_outputs_geometry(server);
     arrange_layers(server);
-    arrange_tiled_planets(server);
+    arrange_tiled_windows(server);
     sync_output_manager_config(server);
   }
   return ok;
@@ -477,7 +477,7 @@ static void build_ipc_reply(struct modernwm_server *server, const char *req,
     server->autotile_enabled = true;
     server->tiling_layout = parse_tiling_layout_str(cmd + 11);
     server->monocle_fullscreen = false;
-    arrange_tiled_planets(server);
+    arrange_tiled_windows(server);
     wake_compositor_loop(server);
     jb_kv_bool(&jb, &first, "ok", true);
     jb_kv_str(&jb, &first, "layout", tiling_layout_str(server->tiling_layout));
@@ -730,18 +730,18 @@ static void build_ipc_reply(struct modernwm_server *server, const char *req,
   } else if (strcasecmp(cmd, "get_windows") == 0 || strcasecmp(cmd, "get_tree") == 0) {
     jb_append_raw(&jb, "\"windows\":[");
     bool wfirst = true;
-    struct modernwm_planet *p;
-    wl_list_for_each(p, &server->planets, link) {
+    struct modernwm_window *p;
+    wl_list_for_each(p, &server->windows, link) {
       if (!p->mapped) continue;
       if (!wfirst) jb_append_ch(&jb, ',');
       wfirst = false;
       bool f2 = true;
       jb_append_ch(&jb, '{');
-      jb_kv_str(&jb, &f2, "app_id", planet_app_id(p));
+      jb_kv_str(&jb, &f2, "app_id", window_app_id(p));
       jb_kv_str(&jb, &f2, "title", p->title);
       jb_kv_bool(&jb, &f2, "xwayland", p->is_xwayland);
       jb_kv_bool(&jb, &f2, "floating", p->is_floating);
-      jb_kv_bool(&jb, &f2, "focused", p == server->focused_planet);
+      jb_kv_bool(&jb, &f2, "focused", p == server->focused_window);
       jb_kv_bool(&jb, &f2, "sandboxed", p->is_sandboxed);
       jb_kv_int(&jb, &f2, "workspace", p->workspace_idx);
       jb_kv_int(&jb, &f2, "x", p->tile_x);

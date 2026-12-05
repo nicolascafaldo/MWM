@@ -63,29 +63,17 @@ while [ $# -gt 0 ]; do
       WP_ARGS=(--wallpaper-color "${2:?Missing hex color or 'none' for --wallpaper-color}")
       shift 2
       ;;
-    --session)
-      MODE="session"
-      shift
-      EXTRA_ARGS=("$@")
-      break
-      ;;
     --launcher)
       MODE="launcher"
       shift
-      EXTRA_ARGS=("$@")
-      break
       ;;
     --bar)
       MODE="bar"
       shift
-      EXTRA_ARGS=("$@")
-      break
       ;;
     --menu)
       MODE="menu"
       shift
-      EXTRA_ARGS=("$@")
-      break
       ;;
     --lock)
       MODE="lock"
@@ -213,10 +201,9 @@ Options:
       --wallpaper-color HEX    Set wallpaper solid/letterbox hex color (or 'none')
       --config             Open ModernWM Configuration (mwm-config-cli)
       --cli                Force terminal TUI mode when launching --config
-      --session [ARGS]     Run display-manager session entry (SDDM/GDM/greetd) with persistent logging
-      --launcher [ARGS]    Open App Launcher via unified mbar (graphical overlay or --cli/--list/--run)
-      --bar [ARGS]         Launch unified Wayland shell: status bar + menu + launcher (mbar)
-      --menu [ARGS]        Toggle Wayland system menu via unified mbar (mbar --menu)
+      --launcher           Open CLI Application Launcher (modernwm-launcher)
+      --bar                Launch standalone Wayland status bar (mbar)
+      --menu               Launch standalone Wayland system menu (mmenu)
       --lock               Lock the current Wayland session (mlock)
       --notify [ARGS]      Run native Wayland notification daemon or --send CLI (mnotify)
       --screenshot [ARGS]  Capture full-screen or region screenshot (mshot)
@@ -233,8 +220,8 @@ Keybinds inside ModernWM compositor:
   Alt+Return             Spawn terminal (foot / alacritty / ptyxis / kitty)
   Alt+W                  Launch default Wayland browser
   Alt+E                  Launch file manager
-  Alt+D                  Toggle Graphical Application Launcher (mbar --toggle-launcher)
-  Alt+M                  Toggle System Menu (mbar --toggle-menu)
+  Alt+D                  Open Application Launcher (modernwm-launcher / built-in)
+  Alt+M                  Toggle System Menu (mmenu / XP tray)
   Alt+T                  Launch ModernWM Configuration (mwm-config-cli)
   Alt+K / Alt+Shift+K    Close active window cleanly / SIGKILL active window
   Alt+G                  Cycle Autotiler layout (Dwindle / Fibonacci / Master / Centered-Master / Columns / Monocle / Float)
@@ -332,8 +319,7 @@ show_bluetooth = false
 show_volume = false
 
 [menu]
-command = "mbar --toggle-menu"
-launcher_command = "mbar --toggle-launcher"
+command = "mmenu"
 
 [idle]
 lock_timeout = 600
@@ -466,48 +452,6 @@ run_helper_bin() {
   fi
 }
 
-if [ "$MODE" = "session" ]; then
-  if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
-    cd "$HOME" 2>/dev/null || true
-  fi
-
-  LOG_FILE=""
-  if [ ! -t 1 ] && [ ! -t 2 ]; then
-    STATE_DIR=""
-    if [ -n "${XDG_STATE_HOME:-}" ]; then
-      STATE_DIR="$XDG_STATE_HOME/modernwm"
-    elif [ -n "${HOME:-}" ]; then
-      STATE_DIR="$HOME/.local/state/modernwm"
-    fi
-    if [ -n "$STATE_DIR" ] && mkdir -p "$STATE_DIR" 2>/dev/null; then
-      LOG_FILE="$STATE_DIR/session.log"
-      if [ -L "$LOG_FILE" ]; then
-        rm -f "$LOG_FILE" 2>/dev/null || LOG_FILE=""
-      fi
-      if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ ! -L "${LOG_FILE%.log}.prev.log" ]; then
-        mv -f "$LOG_FILE" "${LOG_FILE%.log}.prev.log" 2>/dev/null || true
-      fi
-    else
-      LOG_FILE="$(mktemp "/tmp/modernwm-session-$(id -u).XXXXXX.log" 2>/dev/null || true)"
-      [ -n "$LOG_FILE" ] && chmod 0600 "$LOG_FILE" 2>/dev/null || true
-    fi
-    if [ -n "$LOG_FILE" ]; then
-      exec >"$LOG_FILE" 2>&1 || true
-    fi
-    echo "[modernwm-session] starting at $(date -Is 2>/dev/null || date) pid=$$ uid=$(id -u) tty=$(tty 2>/dev/null || echo none)"
-  fi
-
-  export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-  if command -v xdg-user-dirs-update >/dev/null 2>&1; then
-    xdg-user-dirs-update >/dev/null 2>&1 || true
-  fi
-
-  case "${WLR_BACKENDS:-}" in
-    wayland|x11) ;;
-    *) unset WAYLAND_DISPLAY DISPLAY XAUTHORITY ;;
-  esac
-fi
-
 check_kernel
 bootstrap_config_if_missing
 ensure_modernwm_fonts
@@ -521,11 +465,11 @@ if [ "$MODE" = "config" ]; then
 elif [ "$MODE" = "wallpaper" ]; then
   run_helper_bin mwm-config-cli "${WP_ARGS[@]}"
 elif [ "$MODE" = "launcher" ]; then
-  run_helper_bin mbar --launcher "${EXTRA_ARGS[@]}"
+  run_helper_bin modernwm-launcher
 elif [ "$MODE" = "bar" ]; then
-  run_helper_bin mbar "${EXTRA_ARGS[@]}"
+  run_helper_bin mbar
 elif [ "$MODE" = "menu" ]; then
-  run_helper_bin mbar --menu "${EXTRA_ARGS[@]}"
+  run_helper_bin mmenu
 elif [ "$MODE" = "lock" ]; then
   run_helper_bin mlock
 elif [ "$MODE" = "notify" ]; then
@@ -576,7 +520,7 @@ launch_compositor() {
   exec "$@"
 }
 
-if [ "$MODE" = "compositor" ] || [ "$MODE" = "session" ]; then
+if [ "$MODE" = "compositor" ]; then
   if [ ! -x "$COMPOSITOR_BIN" ]; then
     printf '[modernwm:error] Native compositor binary not found at %s\n' "$COMPOSITOR_BIN" >&2
     printf '[modernwm:error] Run: make deps && make\n' >&2
@@ -612,9 +556,6 @@ if [ "$MODE" = "compositor" ] || [ "$MODE" = "session" ]; then
   fi
 
   COMP_ARGS=()
-  if [ "$MODE" = "session" ] && [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
-    COMP_ARGS+=("${EXTRA_ARGS[@]}")
-  fi
   if [ -n "$BACKEND_OVERRIDE" ]; then
     COMP_ARGS+=(-b "$BACKEND_OVERRIDE")
   fi
@@ -671,17 +612,15 @@ if [ "$MODE" = "compositor" ] || [ "$MODE" = "session" ]; then
       ;;
   esac
 
-  if [ "$MODE" = "compositor" ]; then
-    if [ -z "$EFFECTIVE_BACKEND" ] && { [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; }; then
-      printf '[modernwm] Active host desktop detected (%s) -> opening ModernWM in a nested window.\n' "${WAYLAND_DISPLAY:-$DISPLAY}"
-      printf '[modernwm] To switch into a standalone full-screen DE session:\n'
-      printf '[modernwm]   TTY : Switch to a TTY (Ctrl+Alt+F3), log in, and run: modernwm\n'
-      printf '[modernwm]   SDDM/GDM: Run "sudo make install" and select "ModernWM (Wayland)" at login.\n'
-      launch_compositor "$COMPOSITOR_BIN" "${COMP_ARGS[@]}"
-    elif [ "$EFFECTIVE_BACKEND" = "wayland" ] || [ "$EFFECTIVE_BACKEND" = "x11" ]; then
-      printf '[modernwm] Starting nested ModernWM window (WLR_BACKENDS=%s)\n' "$EFFECTIVE_BACKEND"
-      launch_compositor "$COMPOSITOR_BIN" "${COMP_ARGS[@]}"
-    fi
+  if [ -z "$EFFECTIVE_BACKEND" ] && { [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ]; }; then
+    printf '[modernwm] Active host desktop detected (%s) -> opening ModernWM in a nested window.\n' "${WAYLAND_DISPLAY:-$DISPLAY}"
+    printf '[modernwm] To switch into a standalone full-screen DE session:\n'
+    printf '[modernwm]   TTY : Switch to a TTY (Ctrl+Alt+F3), log in, and run: modernwm\n'
+    printf '[modernwm]   SDDM/GDM: Run "sudo make install" and select "ModernWM (Wayland)" at login.\n'
+    launch_compositor "$COMPOSITOR_BIN" "${COMP_ARGS[@]}"
+  elif [ "$EFFECTIVE_BACKEND" = "wayland" ] || [ "$EFFECTIVE_BACKEND" = "x11" ]; then
+    printf '[modernwm] Starting nested ModernWM window (WLR_BACKENDS=%s)\n' "$EFFECTIVE_BACKEND"
+    launch_compositor "$COMPOSITOR_BIN" "${COMP_ARGS[@]}"
   fi
 
   export XDG_SESSION_TYPE=wayland
@@ -704,25 +643,10 @@ if [ "$MODE" = "compositor" ] || [ "$MODE" = "session" ]; then
   if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
     RUN_CMD=(dbus-run-session -- "${RUN_CMD[@]}")
   fi
-  if [ -n "${LOG_FILE:-}" ]; then
-    echo "[modernwm-session] env: XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-} XDG_SESSION_ID=${XDG_SESSION_ID:-} XDG_SEAT=${XDG_SEAT:-} XDG_VTNR=${XDG_VTNR:-} DBUS=${DBUS_SESSION_BUS_ADDRESS:+set} WLR_BACKENDS=${WLR_BACKENDS:-auto} WLR_RENDERER=${WLR_RENDERER:-auto}"
-    echo "[modernwm-session] exec: ${RUN_CMD[*]}"
-  fi
   if [ -z "${MODERNWM_INHIBITED:-}" ] && [ "$EFFECTIVE_BACKEND" != "headless" ] && \
      command -v systemd-inhibit >/dev/null 2>&1 && systemd-inhibit --what=idle true >/dev/null 2>&1; then
     export MODERNWM_INHIBITED=1
-    RUN_CMD=(systemd-inhibit --who=ModernWM --why="ModernWM manages idle & lock" --what=idle --mode=block "${RUN_CMD[@]}")
-  fi
-  if [ -n "${LOG_FILE:-}" ]; then
-    if [ -n "$TMP_RUNTIME_DIR" ]; then
-      trap 'rm -rf -- "$TMP_RUNTIME_DIR"' EXIT
-      trap 'exit 143' TERM
-      trap 'exit 130' INT HUP
-    fi
-    "${RUN_CMD[@]}"
-    RC=$?
-    echo "[modernwm-session] compositor exited with status $RC at $(date -Is 2>/dev/null || date)"
-    exit "$RC"
+    launch_compositor systemd-inhibit --who=ModernWM --why="ModernWM manages idle & lock" --what=idle --mode=block "${RUN_CMD[@]}"
   fi
   launch_compositor "${RUN_CMD[@]}"
 fi

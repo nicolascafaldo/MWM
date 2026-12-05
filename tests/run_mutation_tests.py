@@ -24,7 +24,6 @@ from dataclasses import dataclass
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 COMMON_DIR = ROOT / "src" / "common"
 WAYKEY_DIR = ROOT / "src" / "waykey"
-MBAR_DIR = ROOT / "src" / "mbar"
 
 ALL_CORE_SRCS = [
     COMMON_DIR / "modernwm-common.c",
@@ -38,7 +37,6 @@ ALL_CORE_SRCS = [
     WAYKEY_DIR / "waykey_common.c",
     WAYKEY_DIR / "waykey_policy.c",
     WAYKEY_DIR / "waykey_vault.c",
-    MBAR_DIR / "mbar_launcher.c",
 ]
 
 TARGETS = [
@@ -166,8 +164,6 @@ def collect_mutants(path: pathlib.Path) -> list[Mutant]:
     mutants: list[Mutant] = []
 
     ifdef_skip = 0
-    openssl_skip = False
-    openssl_depth = 0
     in_destructive_fn = False
     for idx, line in enumerate(lines):
         stripped = line.strip()
@@ -177,22 +173,6 @@ def collect_mutants(path: pathlib.Path) -> list[Mutant]:
         if in_destructive_fn:
             if line.startswith("}"):
                 in_destructive_fn = False
-            continue
-        if openssl_skip:
-            if stripped.startswith("#if"):
-                openssl_depth += 1
-            elif stripped.startswith("#else") and openssl_depth == 1:
-                openssl_skip = False
-                openssl_depth = 0
-            elif stripped.startswith("#endif"):
-                openssl_depth -= 1
-                if openssl_depth <= 0:
-                    openssl_skip = False
-                    openssl_depth = 0
-            continue
-        if stripped.startswith("#ifdef WAYKEY_USE_OPENSSL"):
-            openssl_skip = True
-            openssl_depth = 1
             continue
         if stripped.startswith("#ifdef MODERNWM_HAS_"):
             ifdef_skip += 1
@@ -263,7 +243,6 @@ def _base_cflags(use_asan: bool) -> list[str]:
         "-DWAYKEY_ALLOW_TEST_CRYPTO=1",
         f"-I{ROOT / 'src' / 'common'}",
         f"-I{ROOT / 'src' / 'compositor'}",
-        f"-I{ROOT / 'src' / 'mbar'}",
         f"-I{ROOT / 'src' / 'waykey'}",
     ]
     if use_asan:

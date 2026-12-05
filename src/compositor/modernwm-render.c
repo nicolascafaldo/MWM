@@ -6,12 +6,15 @@
 #endif
 
 #include "modernwm-render.h"
+#include "modernwm-icons.h"
 
+#include <ctype.h>
 #include <drm_fourcc.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 #include <pixman.h>
 #include <wlr/interfaces/wlr_buffer.h>
@@ -25,6 +28,7 @@
 #else
 #include <cairo.h>
 #endif
+#include <pango/pangocairo.h>
 #endif
 
 #include "modernwm-img.h"
@@ -35,9 +39,15 @@
 
 /* ModernWM Dark Ash palette (ARGB8888) */
 #define PAL_VOID         0xFF1C2027u
+#define PAL_HUD_BG       0xF22C323Eu
+#define PAL_HUD_BORDER   0xFF414A5Cu
 #define PAL_BORDER       0xFF414A5Cu
+#define PAL_TEXT         0xFFE8EDF5u
+#define PAL_WHITE        0xFFF8FAFCu
+#define PAL_MUTED        0xFF96A3B8u
 #define PAL_ACCENT       0xFF22D3EEu
 #define PAL_SECONDARY    0xFFA78BFAu
+#define PAL_STAR_CORE    0xFFE0F2FEu
 
 static inline uint32_t make_argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b) {
   return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
@@ -170,6 +180,34 @@ static inline void blend_pixel_premul(uint32_t *dst, int w, int h, int x, int y,
   dst[(size_t)y * (size_t)w + (size_t)x] = make_argb(oa, or_, og, ob);
 }
 
+static void fill_rect(uint32_t *dst, int w, int h, int rx, int ry, int rw, int rh,
+                      uint32_t col, double alpha, bool premul) {
+  int x0 = rx < 0 ? 0 : rx;
+  int y0 = ry < 0 ? 0 : ry;
+  int x1 = rx + rw > w ? w : rx + rw;
+  int y1 = ry + rh > h ? h : ry + rh;
+  if (x0 >= x1 || y0 >= y1) return;
+  if (!premul && alpha >= 0.99) {
+    uint32_t c = col | 0xFF000000u;
+    for (int y = y0; y < y1; y++) {
+      uint32_t *row = &dst[(size_t)y * (size_t)w];
+      for (int x = x0; x < x1; x++) {
+        row[x] = c;
+      }
+    }
+    return;
+  }
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      if (premul) {
+        blend_pixel_premul(dst, w, h, x, y, col, alpha);
+      } else {
+        blend_pixel_opaque(dst, w, h, x, y, col, alpha);
+      }
+    }
+  }
+}
+
 #ifdef MODERNWM_HAS_CAIRO_PANGO
 static void cairo_set_argb(cairo_t *cr, uint32_t col, double alpha) {
   cairo_set_source_rgba(cr,
@@ -226,6 +264,44 @@ static double rounded_rect_sdf(double px, double py, double x, double y,
   double my = qy > 0.0 ? qy : 0.0;
   double inside = fmin(fmax(qx, qy), 0.0);
   return hypot(mx, my) + inside - r;
+}
+
+static void mask_rounded_rect_corners(uint32_t *px, int w, int h,
+                                      double rx, double ry, double rw, double rh,
+                                      double r) {
+  if (!px || w <= 0 || h <= 0) return;
+  double max_r = fmin(rw, rh) * 0.5;
+  if (r > max_r) r = max_r;
+  if (r < 0.0) r = 0.0;
+  double ix0 = rx + r;
+  double ix1 = rx + rw - r;
+  double iy0 = ry + r;
+  double iy1 = ry + rh - r;
+  for (int y = 0; y < h; y++) {
+    double py = (double)y + 0.5;
+    bool in_y_mid = (py >= iy0 && py <= iy1);
+    for (int x = 0; x < w; x++) {
+      double pxx = (double)x + 0.5;
+      if ((in_y_mid && pxx >= rx && pxx <= rx + rw) ||
+          (pxx >= ix0 && pxx <= ix1 && py >= ry && py <= ry + rh)) {
+        continue;
+      }
+      double d = rounded_rect_sdf(pxx, py, rx, ry, rw, rh, r);
+      if (d >= 0.5) {
+        px[(size_t)y * (size_t)w + (size_t)x] = 0u;
+      } else if (d > -0.5) {
+        double cov = 0.5 - d;
+        if (cov < 0.0) cov = 0.0;
+        if (cov > 1.0) cov = 1.0;
+        uint32_t c = px[(size_t)y * (size_t)w + (size_t)x];
+        uint8_t a = (uint8_t)llround(((c >> 24) & 0xFFu) * cov);
+        uint8_t rr = (uint8_t)llround(((c >> 16) & 0xFFu) * cov);
+        uint8_t gg = (uint8_t)llround(((c >> 8) & 0xFFu) * cov);
+        uint8_t bb = (uint8_t)llround((c & 0xFFu) * cov);
+        px[(size_t)y * (size_t)w + (size_t)x] = make_argb(a, rr, gg, bb);
+      }
+    }
+  }
 }
 
 static void apply_icc_color_transform(const struct modernwm_server *server,
@@ -373,6 +449,8 @@ static void draw_rounded_rect(uint32_t *dst, int dst_w, int dst_h,
     }
   }
 }
+
+static int g_border_angle_deg = 45;
 
 static void modernwm_resolve_border_colors(const struct modernwm_server *s,
                                          uint32_t c_accent, uint32_t c_sec,
@@ -676,6 +754,19 @@ static void draw_styled_rounded_rect_ex(uint32_t *dst, int dst_w, int dst_h,
   }
 }
 
+static void draw_styled_rounded_rect(uint32_t *dst, int dst_w, int dst_h,
+                                     int rx, int ry, int rw, int rh, int radius,
+                                     uint32_t fill_col, double fill_alpha,
+                                     int border_sz, enum modernwm_border_style style,
+                                     bool lit_active, uint32_t border_col_a,
+                                     uint32_t border_col_b, double border_alpha,
+                                     bool premul) {
+  draw_styled_rounded_rect_ex(dst, dst_w, dst_h, rx, ry, rw, rh, radius,
+                              fill_col, fill_alpha, border_sz, style, g_border_angle_deg,
+                              lit_active, border_col_a, border_col_b,
+                              border_alpha, premul);
+}
+
 static void box_blur_argb(uint32_t *pix, uint32_t *tmp, int w, int h, int radius) {
   if (radius <= 0 || w <= 1 || h <= 1) return;
   if (radius > 16) radius = 16;
@@ -731,6 +822,372 @@ static void box_blur_argb(uint32_t *pix, uint32_t *tmp, int w, int h, int radius
 }
 
 
+
+/* ---------------- Compact 5x7 Pixel Bitmap Font ---------------- */
+
+static const uint8_t *glyph_5x7(char ch) {
+  unsigned char uc = (unsigned char)toupper((unsigned char)ch);
+  static const uint8_t GL_SPACE[7] = {0,0,0,0,0,0,0};
+  static const uint8_t GL_A[7] = {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11};
+  static const uint8_t GL_B[7] = {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E};
+  static const uint8_t GL_C[7] = {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E};
+  static const uint8_t GL_D[7] = {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C};
+  static const uint8_t GL_E[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F};
+  static const uint8_t GL_F[7] = {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10};
+  static const uint8_t GL_G[7] = {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F};
+  static const uint8_t GL_H[7] = {0x11,0x11,0x11,0x1F,0x11,0x11,0x11};
+  static const uint8_t GL_I[7] = {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E};
+  static const uint8_t GL_J[7] = {0x07,0x02,0x02,0x02,0x12,0x12,0x0C};
+  static const uint8_t GL_K[7] = {0x11,0x12,0x14,0x18,0x14,0x12,0x11};
+  static const uint8_t GL_L[7] = {0x10,0x10,0x10,0x10,0x10,0x10,0x1F};
+  static const uint8_t GL_M[7] = {0x11,0x1B,0x15,0x15,0x11,0x11,0x11};
+  static const uint8_t GL_N[7] = {0x11,0x19,0x15,0x13,0x11,0x11,0x11};
+  static const uint8_t GL_O[7] = {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E};
+  static const uint8_t GL_P[7] = {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10};
+  static const uint8_t GL_Q[7] = {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D};
+  static const uint8_t GL_R[7] = {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11};
+  static const uint8_t GL_S[7] = {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E};
+  static const uint8_t GL_T[7] = {0x1F,0x04,0x04,0x04,0x04,0x04,0x04};
+  static const uint8_t GL_U[7] = {0x11,0x11,0x11,0x11,0x11,0x11,0x0E};
+  static const uint8_t GL_V[7] = {0x11,0x11,0x11,0x11,0x11,0x0A,0x04};
+  static const uint8_t GL_W[7] = {0x11,0x11,0x11,0x15,0x15,0x1B,0x11};
+  static const uint8_t GL_X[7] = {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11};
+  static const uint8_t GL_Y[7] = {0x11,0x11,0x0A,0x04,0x04,0x04,0x04};
+  static const uint8_t GL_Z[7] = {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F};
+  static const uint8_t GL_0[7] = {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E};
+  static const uint8_t GL_1[7] = {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E};
+  static const uint8_t GL_2[7] = {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F};
+  static const uint8_t GL_3[7] = {0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E};
+  static const uint8_t GL_4[7] = {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02};
+  static const uint8_t GL_5[7] = {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E};
+  static const uint8_t GL_6[7] = {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E};
+  static const uint8_t GL_7[7] = {0x1F,0x01,0x02,0x04,0x08,0x08,0x08};
+  static const uint8_t GL_8[7] = {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E};
+  static const uint8_t GL_9[7] = {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C};
+  static const uint8_t GL_DOT[7]   = {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C};
+  static const uint8_t GL_COLON[7] = {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00};
+  static const uint8_t GL_DASH[7]  = {0x00,0x00,0x00,0x1F,0x00,0x00,0x00};
+  static const uint8_t GL_PLUS[7]  = {0x00,0x04,0x04,0x1F,0x04,0x04,0x00};
+  static const uint8_t GL_SLASH[7] = {0x01,0x02,0x02,0x04,0x08,0x08,0x10};
+  static const uint8_t GL_LBR[7]   = {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E};
+  static const uint8_t GL_RBR[7]   = {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E};
+  static const uint8_t GL_PIPE[7]  = {0x04,0x04,0x04,0x04,0x04,0x04,0x04};
+  static const uint8_t GL_MIDOT[7] = {0x00,0x00,0x00,0x04,0x00,0x00,0x00};
+  static const uint8_t GL_AMP[7]   = {0x0C,0x12,0x14,0x08,0x15,0x12,0x0D};
+  static const uint8_t GL_US[7]    = {0x00,0x00,0x00,0x00,0x00,0x00,0x1F};
+  static const uint8_t GL_COMMA[7] = {0x00,0x00,0x00,0x00,0x0C,0x04,0x08};
+  static const uint8_t GL_BANG[7]  = {0x04,0x04,0x04,0x04,0x00,0x04,0x04};
+  static const uint8_t GL_QMARK[7] = {0x0E,0x11,0x01,0x02,0x04,0x00,0x04};
+  static const uint8_t GL_LPAR[7]  = {0x02,0x04,0x08,0x08,0x08,0x04,0x02};
+  static const uint8_t GL_RPAR[7]  = {0x08,0x04,0x02,0x02,0x02,0x04,0x08};
+  static const uint8_t GL_HASH[7]  = {0x0A,0x1F,0x0A,0x0A,0x1F,0x0A,0x00};
+  static const uint8_t GL_EQ[7]    = {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00};
+  static const uint8_t GL_APOS[7]  = {0x04,0x04,0x08,0x00,0x00,0x00,0x00};
+  static const uint8_t GL_DQUOT[7] = {0x0A,0x0A,0x14,0x00,0x00,0x00,0x00};
+  static const uint8_t GL_PCT[7]   = {0x19,0x1A,0x02,0x04,0x08,0x0B,0x13};
+  static const uint8_t GL_TILDE[7] = {0x00,0x00,0x08,0x15,0x02,0x00,0x00};
+  static const uint8_t GL_AT[7]    = {0x0E,0x11,0x17,0x15,0x17,0x10,0x0E};
+  static const uint8_t GL_LT[7]    = {0x02,0x04,0x08,0x10,0x08,0x04,0x02};
+  static const uint8_t GL_GT[7]    = {0x08,0x04,0x02,0x01,0x02,0x04,0x08};
+
+  if (uc >= 'A' && uc <= 'Z') {
+    static const uint8_t *alpha[26] = {
+        GL_A,GL_B,GL_C,GL_D,GL_E,GL_F,GL_G,GL_H,GL_I,GL_J,GL_K,GL_L,GL_M,
+        GL_N,GL_O,GL_P,GL_Q,GL_R,GL_S,GL_T,GL_U,GL_V,GL_W,GL_X,GL_Y,GL_Z};
+    return alpha[uc - 'A'];
+  }
+  if (uc >= '0' && uc <= '9') {
+    static const uint8_t *digits[10] = {
+        GL_0,GL_1,GL_2,GL_3,GL_4,GL_5,GL_6,GL_7,GL_8,GL_9};
+    return digits[uc - '0'];
+  }
+  switch (uc) {
+    case '.': return GL_DOT;
+    case ',': return GL_COMMA;
+    case ':': return GL_COLON;
+    case '-': return GL_DASH;
+    case '+': return GL_PLUS;
+    case '/': return GL_SLASH;
+    case '[': return GL_LBR;
+    case ']': return GL_RBR;
+    case '(': return GL_LPAR;
+    case ')': return GL_RPAR;
+    case '|': return GL_PIPE;
+    case '*': return GL_MIDOT;
+    case '&': return GL_AMP;
+    case '_': return GL_US;
+    case '!': return GL_BANG;
+    case '?': return GL_QMARK;
+    case '#': return GL_HASH;
+    case '=': return GL_EQ;
+    case '\'': return GL_APOS;
+    case '"': return GL_DQUOT;
+    case '%': return GL_PCT;
+    case '~': return GL_TILDE;
+    case '@': return GL_AT;
+    case '<': return GL_LT;
+    case '>': return GL_GT;
+    default:  return GL_SPACE;
+  }
+}
+
+static struct modernwm_icon_atlas_masks g_icon_atlas = {0};
+
+static void draw_modernwm_icon(uint32_t *dst, int w, int h, int cx, int cy,
+                             enum modernwm_icon_kind kind,
+                             uint32_t fg, uint32_t hi,
+                             double alpha, bool premul) {
+  if (!dst || w <= 0 || h <= 0) return;
+  if ((unsigned)kind >= MODERNWM_ICON_COUNT) kind = ICON_ROCKET;
+  modernwm_ensure_icon_atlas(&g_icon_atlas);
+
+  int x0 = cx - 8;
+  int y0 = cy - 8;
+  uint32_t cut_col = mix_argb(PAL_VOID, fg, 0.22);
+  for (int r = 0; r < 16; r++) {
+    int py = y0 + r;
+    if ((unsigned)py >= (unsigned)h) continue;
+    uint16_t pm = g_icon_atlas.primary[kind][r];
+    uint16_t hm = g_icon_atlas.highlight[kind][r];
+    uint16_t cm = g_icon_atlas.cutout[kind][r];
+    if ((pm | hm | cm) == 0) continue;
+    for (int c = 0; c < 16; c++) {
+      int px_x = x0 + c;
+      if ((unsigned)px_x >= (unsigned)w) continue;
+      uint16_t bit = (uint16_t)(1u << (15 - c));
+      uint32_t col = 0;
+      double pix_a = alpha;
+      if (pm & bit) {
+        col = fg;
+      } else if (hm & bit) {
+        col = hi;
+      } else if (cm & bit) {
+        col = cut_col;
+        pix_a = alpha * 0.22;
+      } else {
+        continue;
+      }
+      if (premul) blend_pixel_premul(dst, w, h, px_x, py, col, pix_a);
+      else blend_pixel_opaque(dst, w, h, px_x, py, col, pix_a);
+    }
+  }
+}
+
+#ifdef MODERNWM_HAS_CAIRO_PANGO
+static PangoFontDescription *get_cached_font_desc(int scale, bool bold) {
+  static PangoFontDescription *descs[4][2] = {{NULL, NULL}};
+  int slot = scale >= 2 ? 1 : (scale == 0 ? 0 : 2);
+  if (scale < 0) slot = 3;
+  int b = bold ? 1 : 0;
+  if (!descs[slot][b]) {
+    const char *spec = "JetBrains Mono, Monospace 8.5";
+    if (slot == 1) spec = bold ? "JetBrains Mono, Monospace Bold 12" : "JetBrains Mono, Monospace 12";
+    else if (slot == 0) spec = bold ? "JetBrains Mono, Monospace Bold 7.8" : "JetBrains Mono, Monospace 7.8";
+    else if (slot == 3) spec = bold ? "JetBrains Mono, Monospace Bold 10" : "JetBrains Mono, Monospace 10";
+    else spec = bold ? "JetBrains Mono, Monospace Bold 8.6" : "JetBrains Mono, Monospace 8.6";
+    descs[slot][b] = pango_font_description_from_string(spec);
+  }
+  return descs[slot][b];
+}
+
+static int text_width_px(const char *s, int scale);
+
+/* Bitmap glyph fallback used when Cairo/Pango is unavailable or fails at runtime. */
+static void bitmap_render_text(uint32_t *dst, int w, int h, int x, int y,
+                               const char *s, int scale, uint32_t fg,
+                               double alpha, bool outline, bool centered,
+                               bool vcenter, bool premul) {
+  if (!s || !s[0]) return;
+  int eff = scale < 1 ? 1 : scale;
+  int total_w = text_width_px(s, eff);
+  int start_x = centered ? x - total_w / 2 : x;
+  int draw_y = vcenter ? (y - (7 * eff) / 2) : y;
+  if (outline) {
+    for (int oy = -1; oy <= 1; oy++)
+      for (int ox = -1; ox <= 1; ox++) {
+        if (ox == 0 && oy == 0) continue;
+        int cx = start_x + ox, cy = draw_y + oy;
+        for (const char *p = s; *p; p++) {
+          const uint8_t *g = glyph_5x7(*p);
+          for (int row = 0; row < 7; row++)
+            for (int col = 0; col < 5; col++)
+              if (g[row] & (1u << (4 - col)))
+                fill_rect(dst, w, h, cx + col * eff, cy + row * eff, eff, eff, PAL_VOID, alpha * 0.9, premul);
+          cx += 6 * eff;
+        }
+      }
+  }
+  int cx = start_x;
+  for (const char *p = s; *p; p++) {
+    const uint8_t *g = glyph_5x7(*p);
+    for (int row = 0; row < 7; row++)
+      for (int col = 0; col < 5; col++)
+        if (g[row] & (1u << (4 - col)))
+          fill_rect(dst, w, h, cx + col * eff, draw_y + row * eff, eff, eff, fg, alpha, premul);
+    cx += 6 * eff;
+  }
+}
+
+static void pango_render_text(uint32_t *dst, int w, int h, int x, int y,
+                              const char *s, int scale, uint32_t fg,
+                              double alpha, bool outline, bool centered,
+                              bool vcenter, bool bold) {
+  cairo_surface_t *surf = cairo_image_surface_create_for_data(
+      (unsigned char *)dst, CAIRO_FORMAT_ARGB32, w, h, w * 4);
+  if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(surf);
+    return;
+  }
+  cairo_t *cr = cairo_create(surf);
+  if (!cr || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+    /* runtime fallback to bitmap font */
+    if (cr) cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    bitmap_render_text(dst, w, h, x, y, s, scale, fg, alpha, outline, centered, vcenter, false);
+    return;
+  }
+  PangoLayout *layout = pango_cairo_create_layout(cr);
+  if (!layout) {
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+    bitmap_render_text(dst, w, h, x, y, s, scale, fg, alpha, outline, centered, vcenter, false);
+    return;
+  }
+  pango_layout_set_font_description(layout, get_cached_font_desc(scale, bold));
+  pango_layout_set_text(layout, s, -1);
+
+  int pw = 0, ph = 0;
+  pango_layout_get_pixel_size(layout, &pw, &ph);
+  double start_x = centered ? (double)x - pw * 0.5 : (double)x;
+  double start_y = vcenter ? ((double)y - ph * 0.5) : (double)y;
+
+  if (outline) {
+    cairo_save(cr);
+    cairo_move_to(cr, start_x, start_y);
+    pango_cairo_layout_path(cr, layout);
+    cairo_set_argb(cr, PAL_VOID, alpha * 0.88);
+    cairo_set_line_width(cr, scale >= 2 ? 3.2 : 2.5);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_stroke(cr);
+    cairo_restore(cr);
+  }
+
+  cairo_set_argb(cr, fg, alpha);
+  cairo_move_to(cr, start_x, start_y);
+  pango_cairo_show_layout(cr, layout);
+
+  g_object_unref(layout);
+  cairo_destroy(cr);
+  cairo_surface_flush(surf);
+  cairo_surface_destroy(surf);
+}
+
+static int pango_measure_text(const char *s, int scale, bool bold) {
+  static cairo_surface_t *m_surf = NULL;
+  static cairo_t *m_cr = NULL;
+  static PangoLayout *m_layout = NULL;
+  if (!m_layout) {
+    /* (Re)build measurement context; only publish after full success. */
+    if (m_cr) { cairo_destroy(m_cr); m_cr = NULL; }
+    if (m_surf) { cairo_surface_destroy(m_surf); m_surf = NULL; }
+    m_surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 4, 4);
+    cairo_t *tcr = NULL;
+    PangoLayout *tlayout = NULL;
+    if (cairo_surface_status(m_surf) != CAIRO_STATUS_SUCCESS ||
+        (tcr = cairo_create(m_surf)) == NULL ||
+        cairo_status(tcr) != CAIRO_STATUS_SUCCESS ||
+        (tlayout = pango_cairo_create_layout(tcr)) == NULL) {
+      /* measuring unavailable; bitmap width estimate fallback */
+      if (tlayout) g_object_unref(tlayout);
+      if (tcr) cairo_destroy(tcr);
+      if (m_surf) { cairo_surface_destroy(m_surf); m_surf = NULL; }
+      int eff = scale < 1 ? 1 : scale;
+      return text_width_px(s, eff);
+    }
+    m_cr = tcr;
+    m_layout = tlayout;
+  }
+  pango_layout_set_font_description(m_layout, get_cached_font_desc(scale, bold));
+  pango_layout_set_text(m_layout, s, -1);
+  int pw = 0, ph = 0;
+  pango_layout_get_pixel_size(m_layout, &pw, &ph);
+  (void)ph;
+  return pw;
+}
+#endif
+
+static int text_width_px(const char *s, int scale) {
+  if (!s || !s[0]) return 0;
+#ifdef MODERNWM_HAS_CAIRO_PANGO
+  return pango_measure_text(s, scale, true);
+#else
+  int len = (int)strlen(s);
+  int eff = scale < 1 ? 1 : scale;
+  return len * 6 * eff - eff;
+#endif
+}
+
+static void draw_text_vcentered(uint32_t *dst, int w, int h, int x, int y,
+                                const char *s, int scale, uint32_t fg,
+                                double alpha, bool outline, bool centered,
+                                bool vcenter, bool bold, bool premul) {
+  if (!s || !s[0]) return;
+#ifdef MODERNWM_HAS_CAIRO_PANGO
+  (void)premul;
+  (void)glyph_5x7;
+  pango_render_text(dst, w, h, x, y, s, scale, fg, alpha, outline, centered, vcenter, bold);
+#else
+  (void)bold;
+  int eff = scale < 1 ? 1 : scale;
+  int total_w = text_width_px(s, eff);
+  int start_x = centered ? x - total_w / 2 : x;
+  int draw_y = vcenter ? (y - (7 * eff) / 2) : y;
+
+  if (outline) {
+    for (int oy = -1; oy <= 1; oy++) {
+      for (int ox = -1; ox <= 1; ox++) {
+        if (ox == 0 && oy == 0) continue;
+        int cx = start_x + ox;
+        int cy = draw_y + oy;
+        for (const char *p = s; *p; p++) {
+          const uint8_t *g = glyph_5x7(*p);
+          for (int row = 0; row < 7; row++) {
+            uint8_t bits = g[row];
+            for (int col = 0; col < 5; col++) {
+              if (bits & (1u << (4 - col))) {
+                fill_rect(dst, w, h, cx + col * eff, cy + row * eff,
+                          eff, eff, PAL_VOID, alpha * 0.9, premul);
+              }
+            }
+          }
+          cx += 6 * eff;
+        }
+      }
+    }
+  }
+
+  int cx = start_x;
+  for (const char *p = s; *p; p++) {
+    const uint8_t *g = glyph_5x7(*p);
+    for (int row = 0; row < 7; row++) {
+      uint8_t bits = g[row];
+      for (int col = 0; col < 5; col++) {
+        if (bits & (1u << (4 - col))) {
+          fill_rect(dst, w, h, cx + col * eff, draw_y + row * eff,
+                    eff, eff, fg, alpha, premul);
+        }
+      }
+    }
+    cx += 6 * eff;
+  }
+#endif
+}
+
+static void draw_text(uint32_t *dst, int w, int h, int x, int y, const char *s,
+                      int scale, uint32_t fg, double alpha, bool outline,
+                      bool centered, bool premul) {
+  draw_text_vcentered(dst, w, h, x, y, s, scale, fg, alpha, outline, centered, false, true, premul);
+}
 
 /* ---------------- Double-Buffered wlr_buffer Slab Pool ---------------- */
 
@@ -1463,4 +1920,1753 @@ void modernwm_render_window_fx(struct modernwm_server *server, int out_x, int ou
     wlr_scene_buffer_set_dest_size(server->win_border_scene_buf, out_w, out_h);
     wlr_buffer_drop(&bbuf->base);
   }
+}
+
+/* ---------------- Status Bar Layout & Render (ModernWM) ---------------- */
+
+struct hud_layout {
+  int start_x, start_w;
+  int apps_x, apps_w;
+  int ws_x[MODERNWM_MAX_WORKSPACES];
+  int ws_w[MODERNWM_MAX_WORKSPACES];
+  int ws_shown;
+  int layout_x, layout_w;
+
+  int right_bound;
+  int clock_x, clock_w;
+  int tui_x, tui_w;
+  int bat_x, bat_w;
+  int vol_x, vol_w;
+  int bt_x, bt_w;
+  int net_x, net_w;
+  int gpu_x, gpu_w;
+  int sys_x, sys_w;
+
+  char clock_lbl[20];
+  char bat_lbl[20];
+  char vol_lbl[20];
+  char bt_lbl[16];
+  char net_lbl[24];
+  char gpu_lbl[20];
+  char sys_lbl[40];
+};
+
+static const char *tiling_layout_short_label(const struct modernwm_server *server) {
+  if (!server->autotile_enabled || server->tiling_layout == MODERNWM_LAYOUT_FLOAT) return "FLOAT";
+  if (server->monocle_fullscreen || server->tiling_layout == MODERNWM_LAYOUT_MONOCLE) return "MONO";
+  if (server->tiling_layout == MODERNWM_LAYOUT_FIBONACCI) return "FIBO";
+  if (server->tiling_layout == MODERNWM_LAYOUT_MASTER) return "MAST";
+  if (server->tiling_layout == MODERNWM_LAYOUT_CENTERED_MASTER) return "CMST";
+  if (server->tiling_layout == MODERNWM_LAYOUT_COLUMNS) return "COLS";
+  return "DWIN";
+}
+
+static void compute_hud_layout(struct modernwm_server *server, int out_w,
+                               struct hud_layout *l) {
+  memset(l, 0, sizeof(*l));
+
+  int rx = out_w - 8;
+
+  if (server->status_bar_show_clock) {
+    const char *clk = server->metrics.clock_str[0] ? server->metrics.clock_str : "--:--:--";
+    snprintf(l->clock_lbl, sizeof(l->clock_lbl), "%.18s", clk);
+    l->clock_w = text_width_px(l->clock_lbl, 1) + 14;
+    rx -= l->clock_w;
+    l->clock_x = rx;
+    rx -= 6;
+  }
+
+  if (server->status_bar_show_cfg) {
+    l->tui_w = text_width_px("CFG", 1) + 28;
+    rx -= l->tui_w;
+    l->tui_x = rx;
+    rx -= 6;
+  }
+
+  if (server->status_bar_show_battery && server->metrics.has_battery) {
+    snprintf(l->bat_lbl, sizeof(l->bat_lbl), "BAT %d%%%s",
+             server->metrics.bat_pct, server->metrics.bat_charging ? "+" : "");
+    l->bat_w = text_width_px(l->bat_lbl, 1) + 26;
+    if (rx - l->bat_w > 340) {
+      rx -= l->bat_w;
+      l->bat_x = rx;
+      rx -= 6;
+    } else {
+      l->bat_w = 0;
+    }
+  }
+
+  if (server->status_bar_show_volume) {
+    if (server->metrics.vol_muted) {
+      snprintf(l->vol_lbl, sizeof(l->vol_lbl), "MUTE");
+    } else if (server->metrics.has_vol) {
+      snprintf(l->vol_lbl, sizeof(l->vol_lbl), "VOL %d%%", server->metrics.vol_pct);
+    } else {
+      snprintf(l->vol_lbl, sizeof(l->vol_lbl), "VOL");
+    }
+    l->vol_w = text_width_px(l->vol_lbl, 1) + 26;
+    if (rx - l->vol_w > 300) {
+      rx -= l->vol_w;
+      l->vol_x = rx;
+      rx -= 6;
+    } else {
+      l->vol_w = 0;
+    }
+  }
+
+  if (server->status_bar_show_bluetooth) {
+    if (!server->metrics.bt_present) {
+      snprintf(l->bt_lbl, sizeof(l->bt_lbl), "BT --");
+    } else {
+      snprintf(l->bt_lbl, sizeof(l->bt_lbl), "%s",
+               server->metrics.bt_powered ? "BT ON" : "BT OFF");
+    }
+    l->bt_w = text_width_px(l->bt_lbl, 1) + 26;
+    if (rx - l->bt_w > 290) {
+      rx -= l->bt_w;
+      l->bt_x = rx;
+      rx -= 6;
+    } else {
+      l->bt_w = 0;
+    }
+  }
+
+  if (server->status_bar_show_network) {
+    if (server->metrics.net_up && server->metrics.net_iface[0]) {
+      size_t ilen = strlen(server->metrics.net_iface);
+      if (ilen > 11) {
+        snprintf(l->net_lbl, sizeof(l->net_lbl), "%.9s..", server->metrics.net_iface);
+      } else {
+        snprintf(l->net_lbl, sizeof(l->net_lbl), "%.16s", server->metrics.net_iface);
+      }
+    } else {
+      snprintf(l->net_lbl, sizeof(l->net_lbl), "%s",
+               server->metrics.net_up ? "NET UP" : "OFFLINE");
+    }
+    l->net_w = text_width_px(l->net_lbl, 1) + 28;
+    if (rx - l->net_w > 280) {
+      rx -= l->net_w;
+      l->net_x = rx;
+      rx -= 6;
+    } else {
+      l->net_w = 0;
+    }
+  }
+
+  if (server->status_bar_show_gpu) {
+    if (server->metrics.has_gpu) {
+      snprintf(l->gpu_lbl, sizeof(l->gpu_lbl), "GPU %d%%", server->metrics.gpu_pct);
+    } else {
+      snprintf(l->gpu_lbl, sizeof(l->gpu_lbl), "GPU --");
+    }
+    l->gpu_w = text_width_px(l->gpu_lbl, 1) + 28;
+    if (rx - l->gpu_w > 260) {
+      rx -= l->gpu_w;
+      l->gpu_x = rx;
+      rx -= 6;
+    } else {
+      l->gpu_w = 0;
+    }
+  }
+
+  if (server->status_bar_show_cpu_mem) {
+    snprintf(l->sys_lbl, sizeof(l->sys_lbl), "CPU %d%% \xc2\xb7 %.1fG",
+             server->metrics.cpu_pct, server->metrics.mem_used_gb);
+    l->sys_w = text_width_px(l->sys_lbl, 1) + 28;
+    if (rx - l->sys_w > 240) {
+      rx -= l->sys_w;
+      l->sys_x = rx;
+      rx -= 6;
+    } else {
+      l->sys_w = 0;
+    }
+  }
+
+  l->right_bound = rx;
+
+  int lx = 10;
+  l->start_x = lx;
+  l->start_w = text_width_px("Start", 1) + 32;
+  lx += l->start_w + 6;
+
+  l->apps_x = lx;
+  l->apps_w = text_width_px("Apps", 1) + 30;
+  lx += l->apps_w + 8;
+
+  if (server->status_bar_show_workspaces) {
+    for (int i = 0; i < server->workspace_count && i < MODERNWM_MAX_WORKSPACES; i++) {
+      const struct modernwm_workspace *ws = &server->workspaces[i];
+      int win_cnt = 0;
+      struct modernwm_window *v;
+      wl_list_for_each(v, &server->windows, link) {
+        if (v->mapped && !v->is_override_redirect && v->workspace_idx == i) win_cnt++;
+      }
+      bool ws_sb = (ws->sandbox.mode != MWM_SANDBOX_OFF);
+      char tab[64];
+      if (ws_sb && win_cnt > 0) {
+        snprintf(tab, sizeof(tab), "S:%.20s [%d]", ws->name, win_cnt);
+      } else if (ws_sb) {
+        snprintf(tab, sizeof(tab), "S:%.22s", ws->name);
+      } else if (win_cnt > 0) {
+        snprintf(tab, sizeof(tab), "%.24s [%d]", ws->name, win_cnt);
+      } else {
+        snprintf(tab, sizeof(tab), "%.24s", ws->name);
+      }
+      int tw = text_width_px(tab, 1) + 18;
+      if (tw < 28) tw = 28;
+      if (lx + tw > l->right_bound - 76) break;
+      l->ws_x[i] = lx;
+      l->ws_w[i] = tw;
+      l->ws_shown = i + 1;
+      lx += tw + 5;
+    }
+  }
+
+  if (server->status_bar_show_layout) {
+    const char *lay_lbl = tiling_layout_short_label(server);
+    int lw = text_width_px(lay_lbl, 1) + 16;
+    if (lx + lw < l->right_bound) {
+      l->layout_x = lx + 2;
+      l->layout_w = lw;
+      lx += lw + 8;
+    }
+  }
+}
+
+static void draw_box_outline(uint32_t *dst, int w, int h, int x, int y, int bw, int bh,
+                             int thickness, uint32_t col, double alpha, bool premul) {
+  if (thickness <= 0 || bw <= 0 || bh <= 0) return;
+  fill_rect(dst, w, h, x, y, bw, thickness, col, alpha, premul);
+  fill_rect(dst, w, h, x, y + bh - thickness, bw, thickness, col, alpha, premul);
+  fill_rect(dst, w, h, x, y, thickness, bh, col, alpha, premul);
+  fill_rect(dst, w, h, x + bw - thickness, y, thickness, bh, col, alpha, premul);
+}
+
+void modernwm_render_hud_frame(struct modernwm_server *server, int out_w) {
+  if (!server->hud_scene_buf || out_w <= 0) return;
+  if (!server->status_bar_enabled) return;
+
+  int bar_w = modernwm_hud_bar_w(server, out_w);
+
+  struct modernwm_canvas_buffer *buf =
+      acquire_canvas_buffer(&server->hud_pool, bar_w, MODERNWM_HUD_HEIGHT, true);
+  if (!buf) return;
+
+  struct hud_layout l;
+  compute_hud_layout(server, bar_w, &l);
+
+  uint32_t c_void = pal_col(server->pal_void, PAL_VOID);
+  uint32_t c_surface = pal_col(server->pal_surface, 0xFF242933u);
+  uint32_t c_panel = pal_col(server->pal_panel, 0xFF2C323Eu);
+  uint32_t c_border = pal_col(server->pal_border, PAL_HUD_BORDER);
+  uint32_t c_accent = pal_col(server->pal_accent, PAL_ACCENT);
+  uint32_t c_sec = pal_col(server->pal_secondary, PAL_SECONDARY);
+  uint32_t c_text = pal_col(server->pal_text, PAL_TEXT);
+  uint32_t c_muted = pal_col(server->pal_muted, PAL_MUTED);
+  uint32_t c_star_core = mix_argb(c_text, PAL_STAR_CORE, 0.55);
+
+  uint32_t *px = buf->pixels;
+  memset(px, 0, (size_t)bar_w * (size_t)MODERNWM_HUD_HEIGHT * sizeof(uint32_t));
+
+  int bar_round = server->status_bar_floating
+                      ? (server->deco_rounding < 0 ? 0 : (server->deco_rounding > 14 ? 14 : server->deco_rounding))
+                      : 0;
+  int bar_border = server->deco_border_size > 0
+                       ? (server->deco_border_size > 4 ? 4 : server->deco_border_size)
+                       : 2;
+
+  g_border_angle_deg = server->deco_border_angle;
+  enum modernwm_border_style bstyle = server->deco_border_style;
+  uint32_t bar_col_a = 0, bar_col_b = 0;
+  uint32_t inact_col_a = 0, inact_col_b = 0;
+  modernwm_resolve_border_colors(server, c_accent, c_sec, c_border, true, &bar_col_a, &bar_col_b);
+  modernwm_resolve_border_colors(server, c_accent, c_sec, c_border, false, &inact_col_a, &inact_col_b);
+
+  /* Translucent glass bar matching Studio Surface + full-brightness chromatic border */
+  draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                           0, 0, bar_w, MODERNWM_HUD_HEIGHT, bar_round,
+                           c_surface, 0.88,
+                           bar_border, bstyle, true,
+                           bar_col_a, bar_col_b, 1.0, true);
+  /* Subtle inner glass top sheen */
+  fill_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+            bar_border + bar_round / 2, bar_border,
+            bar_w - (bar_border * 2 + bar_round), 1,
+            mix_argb(c_text, 0xFFFFFFFFu, 0.45), 0.08, true);
+
+  int pill_r = server->status_bar_floating
+                   ? (bar_round > 4 ? 6 : bar_round)
+                   : (server->deco_rounding > 4 ? 5 : (server->deco_rounding < 0 ? 0 : server->deco_rounding));
+  int sy_btn = (MODERNWM_HUD_HEIGHT - 26) / 2;
+  int sy_pill = (MODERNWM_HUD_HEIGHT - 24) / 2;
+  int ico_cy = MODERNWM_HUD_HEIGHT / 2;
+  uint32_t mod_idle_fill = mix_argb(c_surface, c_panel, 0.56);
+
+  {
+    int sx = l.start_x, sw = l.start_w, sh = 26;
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_START_MENU);
+    uint32_t fill = server->sys_menu_open
+                        ? c_accent
+                        : mix_argb(c_panel, c_accent, hov ? 0.32 : 0.16);
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             sx, sy_btn, sw, sh, pill_r,
+                             fill, server->sys_menu_open ? 0.96 : 0.86,
+                             1, bstyle, true,
+                             bar_col_a, bar_col_b, 0.92, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, sx + 14, ico_cy,
+                     ICON_START,
+                     server->sys_menu_open ? c_void : c_accent,
+                     server->sys_menu_open ? c_surface : c_sec,
+                     1.0, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, sx + 25, ico_cy, "Start", 1,
+                        server->sys_menu_open ? c_void : c_star_core, 1.0, false, false, true, true, true);
+  }
+
+  {
+    int ax = l.apps_x, aw = l.apps_w, ah = 26;
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_APPS);
+    bool hl = (server->launcher_open || hov);
+    uint32_t fill = server->launcher_open
+                        ? c_accent
+                        : (hov ? mix_argb(c_panel, c_accent, 0.20) : mod_idle_fill);
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             ax, sy_btn, aw, ah, pill_r,
+                             fill, hl ? 0.88 : 0.62, 1, bstyle, hl,
+                             hl ? bar_col_a : inact_col_a,
+                             hl ? bar_col_b : inact_col_b,
+                             hl ? 0.88 : 0.42, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, ax + 14, ico_cy,
+                     ICON_ROCKET,
+                     server->launcher_open ? c_void : c_accent,
+                     server->launcher_open ? c_surface : c_star_core,
+                     1.0, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, ax + 25, ico_cy, "Apps", 1,
+                        server->launcher_open ? c_void : c_text, 0.96, false, false, true, true, true);
+  }
+
+  for (int i = 0; i < l.ws_shown; i++) {
+    const struct modernwm_workspace *ws = &server->workspaces[i];
+    bool act = (i == server->active_workspace_idx);
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_WORKSPACE && server->hud_hover_arg == i);
+    int win_cnt = 0;
+    struct modernwm_window *v;
+    wl_list_for_each(v, &server->windows, link) {
+      if (v->mapped && !v->is_override_redirect && v->workspace_idx == i) win_cnt++;
+    }
+    bool ws_sb = (ws->sandbox.mode != MWM_SANDBOX_OFF);
+    char tab[64];
+    if (ws_sb && win_cnt > 0) {
+      snprintf(tab, sizeof(tab), "S:%.20s [%d]", ws->name, win_cnt);
+    } else if (ws_sb) {
+      snprintf(tab, sizeof(tab), "S:%.22s", ws->name);
+    } else if (win_cnt > 0) {
+      snprintf(tab, sizeof(tab), "%.24s [%d]", ws->name, win_cnt);
+    } else {
+      snprintf(tab, sizeof(tab), "%.24s", ws->name);
+    }
+    uint32_t sb_col = (ws->sandbox.mode == MWM_SANDBOX_PERSISTENT) ? 0xFF10B981u : 0xFFF59E0Bu;
+    uint32_t wfill = act ? mix_argb(c_panel, ws_sb ? sb_col : c_accent, 0.24)
+                         : (hov ? mix_argb(c_panel, ws_sb ? sb_col : c_accent, 0.14) : mod_idle_fill);
+    uint32_t wb_a = ws_sb ? sb_col : ((act || hov) ? bar_col_a : inact_col_a);
+    uint32_t wb_b = ws_sb ? mix_argb(sb_col, c_panel, 0.30) : ((act || hov) ? bar_col_b : inact_col_b);
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.ws_x[i], sy_pill, l.ws_w[i], 24, pill_r,
+                             wfill, (act || hov) ? 0.86 : 0.58,
+                             1, bstyle, (act || hov || ws_sb), wb_a, wb_b,
+                             (act || hov || ws_sb) ? 0.88 : 0.36, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.ws_x[i] + l.ws_w[i] / 2, ico_cy, tab, 1,
+                        (act || hov) ? c_star_core : (ws_sb ? sb_col : (win_cnt > 0 ? c_text : c_muted)),
+                        0.95, false, true, true, act, true);
+  }
+
+  if (l.layout_w > 0) {
+    const char *lay_lbl = tiling_layout_short_label(server);
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_LAYOUT);
+    uint32_t lb_a = hov ? bar_col_a : (server->autotile_enabled ? inact_col_a : c_muted);
+    uint32_t lb_b = hov ? bar_col_b : (server->autotile_enabled ? inact_col_b : mix_argb(c_muted, c_sec, 0.35));
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.layout_x, sy_pill, l.layout_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, c_accent, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.56, 1, bstyle, hov, lb_a, lb_b,
+                             hov ? 0.86 : 0.36, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.layout_x + l.layout_w / 2, ico_cy, lay_lbl, 1,
+                        server->autotile_enabled ? c_accent : c_muted, 0.92, false, true, true, true, true);
+  }
+
+  if (l.sys_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_CPU_MEM);
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.sys_x, sy_pill, l.sys_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, c_accent, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.58, 1,
+                             bstyle, hov,
+                             hov ? bar_col_a : inact_col_a,
+                             hov ? bar_col_b : inact_col_b,
+                             hov ? 0.88 : 0.38, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, l.sys_x + 12, ico_cy,
+                     ICON_CPU, c_accent, c_sec, 0.95, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.sys_x + 22, ico_cy, l.sys_lbl, 1,
+                        c_text, 0.92, false, false, true, false, true);
+  }
+  if (l.gpu_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_GPU);
+    uint32_t gcol = (server->metrics.has_gpu && server->metrics.gpu_pct >= 85)
+                        ? 0xFFFB7185u
+                        : ((server->metrics.has_gpu && server->metrics.gpu_pct >= 60) ? c_accent : c_sec);
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.gpu_x, sy_pill, l.gpu_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, gcol, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.58, 1,
+                             bstyle, hov,
+                             hov ? gcol : inact_col_a,
+                             hov ? bar_col_a : inact_col_b,
+                             hov ? 0.88 : 0.38, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, l.gpu_x + 12, ico_cy,
+                     ICON_GPU, gcol, c_accent, 0.95, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.gpu_x + 22, ico_cy, l.gpu_lbl, 1,
+                        c_text, 0.92, false, false, true, false, true);
+  }
+  if (l.net_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_NETWORK);
+    uint32_t ncol = server->metrics.net_up ? 0xFF34D399u : 0xFFFB7185u;
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.net_x, sy_pill, l.net_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, ncol, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.58, 1,
+                             bstyle, hov,
+                             hov ? ncol : inact_col_a,
+                             hov ? bar_col_b : inact_col_b,
+                             hov ? 0.88 : 0.38, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, l.net_x + 12, ico_cy,
+                     ICON_WIFI, ncol, c_sec, 0.95, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.net_x + 22, ico_cy, l.net_lbl, 1,
+                        ncol, 0.94, false, false, true, false, true);
+  }
+  if (l.bt_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_BLUETOOTH);
+    uint32_t btcol = (server->metrics.bt_present && server->metrics.bt_powered) ? c_sec : c_muted;
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.bt_x, sy_pill, l.bt_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, btcol, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.58, 1,
+                             bstyle, hov,
+                             hov ? btcol : inact_col_a,
+                             hov ? bar_col_b : inact_col_b,
+                             hov ? 0.88 : 0.38, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, l.bt_x + 12, ico_cy,
+                     ICON_BLUETOOTH, btcol, c_accent, 0.95, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.bt_x + 22, ico_cy, l.bt_lbl, 1,
+                        btcol, 0.94, false, false, true, false, true);
+  }
+  if (l.vol_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_VOLUME);
+    uint32_t vcol = server->metrics.vol_muted ? 0xFFFB7185u : c_sec;
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.vol_x, sy_pill, l.vol_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, vcol, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.58, 1,
+                             bstyle, hov,
+                             hov ? vcol : inact_col_a,
+                             hov ? bar_col_a : inact_col_b,
+                             hov ? 0.88 : 0.38, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, l.vol_x + 12, ico_cy,
+                     server->metrics.vol_muted ? ICON_MUTE : ICON_VOLUME,
+                     vcol, c_accent, 0.95, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.vol_x + 22, ico_cy, l.vol_lbl, 1,
+                        vcol, 0.94, false, false, true, false, true);
+  }
+  if (l.bat_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_BATTERY);
+    uint32_t bcol = server->metrics.bat_pct <= 20 ? 0xFFFB7185u :
+                    (server->metrics.bat_charging ? 0xFF34D399u : c_text);
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.bat_x, sy_pill, l.bat_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, bcol, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.58, 1,
+                             bstyle, hov,
+                             hov ? bcol : inact_col_a,
+                             hov ? bar_col_a : inact_col_b,
+                             hov ? 0.88 : 0.38, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, l.bat_x + 12, ico_cy,
+                     ICON_BATTERY, bcol, c_accent, 0.95, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.bat_x + 22, ico_cy, l.bat_lbl, 1,
+                        bcol, 0.94, false, false, true, false, true);
+  }
+  if (l.tui_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_TUI);
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.tui_x, sy_pill, l.tui_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, c_sec, 0.22) : mix_argb(c_panel, c_sec, 0.10),
+                             hov ? 0.88 : 0.72, 1,
+                             bstyle, true,
+                             bar_col_b, bar_col_a, hov ? 0.92 : 0.62, true);
+    draw_modernwm_icon(px, bar_w, MODERNWM_HUD_HEIGHT, l.tui_x + 12, ico_cy,
+                     ICON_TUI, c_sec, c_accent, 0.98, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.tui_x + 22, ico_cy, "CFG", 1,
+                        c_sec, 0.96, false, false, true, true, true);
+  }
+  if (l.clock_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_CLOCK || server->clock_popup_pinned);
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.clock_x, sy_pill, l.clock_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, c_accent, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.58, 1,
+                             bstyle, hov,
+                             hov ? bar_col_a : inact_col_a,
+                             hov ? bar_col_b : inact_col_b,
+                             hov ? 0.88 : 0.38, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.clock_x + l.clock_w / 2, ico_cy, l.clock_lbl, 1,
+                        c_text, 0.96, false, true, true, true, true);
+  }
+
+  apply_icc_color_transform(server, px, bar_w, MODERNWM_HUD_HEIGHT, true);
+  wlr_scene_buffer_set_buffer(server->hud_scene_buf, &buf->base);
+  wlr_scene_buffer_set_dest_size(server->hud_scene_buf, bar_w, MODERNWM_HUD_HEIGHT);
+  wlr_buffer_drop(&buf->base);
+}
+
+static void draw_meter_bar(uint32_t *dst, int w, int h, int bx, int by,
+                           int bw, int bh, int pct, uint32_t bg_col,
+                           uint32_t border_col, uint32_t fill_col) {
+  if (bw <= 2 || bh <= 2) return;
+  int clamped = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+  fill_rect(dst, w, h, bx, by, bw, bh, bg_col, 0.95, true);
+  draw_box_outline(dst, w, h, bx, by, bw, bh, 1, border_col, 0.95, true);
+  int inner_w = bw - 2;
+  int fill_w = (inner_w * clamped + 50) / 100;
+  if (clamped > 0 && fill_w < 1) fill_w = 1;
+  if (fill_w > 0) {
+    fill_rect(dst, w, h, bx + 1, by + 1, fill_w, bh - 2, fill_col, 0.98, true);
+  }
+}
+
+static uint32_t load_heat_color(int pct, uint32_t sec_col, uint32_t accent_col) {
+  if (pct >= 85) return 0xFFFB7185u;
+  if (pct >= 60) return accent_col;
+  if (pct >= 30) return sec_col;
+  return 0xFF34D399u;
+}
+
+static void format_mhz_short(int mhz, char *out, size_t out_sz) {
+  if (mhz >= 1000) {
+    snprintf(out, out_sz, "%.2fG", (double)mhz / 1000.0);
+  } else if (mhz > 0) {
+    snprintf(out, out_sz, "%dM", mhz);
+  } else {
+    snprintf(out, out_sz, "----");
+  }
+}
+
+void modernwm_render_hud_tooltip(struct modernwm_server *server,
+                               int out_w, int out_h,
+                               int *out_tip_x, int *out_tip_y) {
+  if (!server || !server->tooltip_scene_buf || out_w <= 0 || out_h <= 0) return;
+
+  enum modernwm_hud_action act = (enum modernwm_hud_action)server->hud_hover_action;
+  if (act == MODERNWM_HUD_ACT_NONE && server->clock_popup_pinned) {
+    act = MODERNWM_HUD_ACT_CLOCK;
+  }
+  if (act == MODERNWM_HUD_ACT_NONE) {
+    wlr_scene_node_set_enabled(&server->tooltip_scene_buf->node, false);
+    return;
+  }
+
+  int bar_w = modernwm_hud_bar_w(server, out_w);
+  int bar_off_x = modernwm_hud_bar_x(server, out_w);
+
+  struct hud_layout l;
+  compute_hud_layout(server, bar_w, &l);
+
+  int anchor_cx = out_w / 2;
+  int tip_w = 290;
+  int tip_h = 84;
+  const struct modernwm_sys_metrics *m = &server->metrics;
+
+  int cores = m->cpu_core_count > 0 ? m->cpu_core_count : 1;
+  if (cores > MODERNWM_MAX_CPU_CORES) cores = MODERNWM_MAX_CPU_CORES;
+  int cpu_cols = (cores > 16) ? 4 : ((cores > 1) ? 2 : 1);
+  int cpu_rows = (cores + cpu_cols - 1) / cpu_cols;
+  int cpu_cell_w = (cpu_cols == 4) ? 168 : 204;
+
+  switch (act) {
+    case MODERNWM_HUD_ACT_CPU_MEM:
+      anchor_cx = (l.sys_w > 0) ? (bar_off_x + l.sys_x + l.sys_w / 2) : (out_w - 220);
+      tip_w = cpu_cols * cpu_cell_w + 24;
+      if (tip_w < 380) tip_w = 380;
+      if (tip_w > out_w - 16) tip_w = out_w - 16;
+      tip_h = 40 + cpu_rows * 15 + (m->mem_swap_total_gb > 0.05 ? 42 : 28) + 24;
+      break;
+    case MODERNWM_HUD_ACT_GPU:
+      anchor_cx = (l.gpu_w > 0) ? (bar_off_x + l.gpu_x + l.gpu_w / 2) : (out_w - 180);
+      tip_w = 310;
+      tip_h = 128;
+      break;
+    case MODERNWM_HUD_ACT_NETWORK:
+      anchor_cx = (l.net_w > 0) ? (bar_off_x + l.net_x + l.net_w / 2) : (out_w - 160);
+      tip_w = 324;
+      tip_h = 124;
+      break;
+    case MODERNWM_HUD_ACT_BLUETOOTH:
+      anchor_cx = (l.bt_w > 0) ? (bar_off_x + l.bt_x + l.bt_w / 2) : (out_w - 150);
+      tip_w = 296;
+      tip_h = 92;
+      break;
+    case MODERNWM_HUD_ACT_VOLUME:
+      anchor_cx = (l.vol_w > 0) ? (bar_off_x + l.vol_x + l.vol_w / 2) : (out_w - 140);
+      tip_w = 304;
+      tip_h = 98;
+      break;
+    case MODERNWM_HUD_ACT_BATTERY:
+      anchor_cx = (l.bat_w > 0) ? (bar_off_x + l.bat_x + l.bat_w / 2) : (out_w - 120);
+      tip_w = 296;
+      tip_h = 110;
+      break;
+    case MODERNWM_HUD_ACT_CLOCK:
+      anchor_cx = (l.clock_w > 0) ? (bar_off_x + l.clock_x + l.clock_w / 2) : (out_w - 60);
+      tip_w = 248;
+      tip_h = 182;
+      break;
+    case MODERNWM_HUD_ACT_START_MENU:
+      anchor_cx = bar_off_x + l.start_x + l.start_w / 2;
+      tip_w = 264;
+      tip_h = 56;
+      break;
+    case MODERNWM_HUD_ACT_APPS:
+      anchor_cx = bar_off_x + l.apps_x + l.apps_w / 2;
+      tip_w = 268;
+      tip_h = 56;
+      break;
+    case MODERNWM_HUD_ACT_WORKSPACE:
+      if (server->hud_hover_arg >= 0 && server->hud_hover_arg < l.ws_shown) {
+        anchor_cx = bar_off_x + l.ws_x[server->hud_hover_arg] + l.ws_w[server->hud_hover_arg] / 2;
+      }
+      tip_w = 286;
+      tip_h = 56;
+      break;
+    case MODERNWM_HUD_ACT_LAYOUT:
+      anchor_cx = bar_off_x + l.layout_x + l.layout_w / 2;
+      tip_w = 286;
+      tip_h = 56;
+      break;
+    case MODERNWM_HUD_ACT_TUI:
+      anchor_cx = bar_off_x + l.tui_x + l.tui_w / 2;
+      tip_w = 286;
+      tip_h = 56;
+      break;
+    default:
+      wlr_scene_node_set_enabled(&server->tooltip_scene_buf->node, false);
+      return;
+  }
+
+  int hud_reserved = modernwm_hud_reserved_h(server);
+  if (tip_w > out_w - 16) tip_w = out_w - 16;
+  if (tip_h > out_h - hud_reserved - 12) tip_h = out_h - hud_reserved - 12;
+  if (tip_w < 120 || tip_h < 40) return;
+
+  int tip_edge_x = server->status_bar_floating ? MODERNWM_HUD_MARGIN_X : 6;
+  int tip_my = modernwm_hud_margin_y(server);
+  int tip_gap = server->status_bar_floating ? 6 : 2;
+  int tip_x = anchor_cx - tip_w / 2;
+  if (tip_x < tip_edge_x) tip_x = tip_edge_x;
+  if (tip_x + tip_w > out_w - tip_edge_x) tip_x = out_w - tip_w - tip_edge_x;
+  int tip_y = server->status_bar_bottom
+                  ? (out_h - tip_my - MODERNWM_HUD_HEIGHT - tip_h - tip_gap)
+                  : (tip_my + MODERNWM_HUD_HEIGHT + tip_gap);
+  if (tip_y < 4) tip_y = 4;
+
+  struct modernwm_canvas_buffer *buf =
+      acquire_canvas_buffer(&server->tooltip_pool, tip_w, tip_h, true);
+  if (!buf) return;
+
+  uint32_t c_void = pal_col(server->pal_void, PAL_VOID);
+  uint32_t c_surface = pal_col(server->pal_surface, 0xFF242933u);
+  uint32_t c_panel = pal_col(server->pal_panel, 0xFF2C323Eu);
+  uint32_t c_border = pal_col(server->pal_border, PAL_HUD_BORDER);
+  uint32_t c_accent = pal_col(server->pal_accent, PAL_ACCENT);
+  uint32_t c_sec = pal_col(server->pal_secondary, PAL_SECONDARY);
+  uint32_t c_text = pal_col(server->pal_text, PAL_TEXT);
+  uint32_t c_muted = pal_col(server->pal_muted, PAL_MUTED);
+  uint32_t c_green = 0xFF34D399u;
+  uint32_t c_red = 0xFFFB7185u;
+
+  uint32_t *px = buf->pixels;
+  memset(px, 0, (size_t)tip_w * (size_t)tip_h * sizeof(uint32_t));
+  int tip_round = server->deco_rounding > 8 ? 8 : (server->deco_rounding < 0 ? 0 : server->deco_rounding);
+  uint32_t tip_col_a = 0, tip_col_b = 0;
+  modernwm_resolve_border_colors(server, c_accent, c_sec, c_border, true, &tip_col_a, &tip_col_b);
+  draw_styled_rounded_rect(px, tip_w, tip_h, 0, 0, tip_w, tip_h, tip_round,
+                           c_surface, 0.97, 2, server->deco_border_style, true,
+                           tip_col_a, tip_col_b, 0.98, true);
+  fill_rect(px, tip_w, tip_h, 4, 3, tip_w - 8, 23, c_panel, 0.98, true);
+  fill_rect(px, tip_w, tip_h, 2, 26, tip_w - 4, 1, c_border, 1.0, true);
+
+  if (act == MODERNWM_HUD_ACT_CPU_MEM) {
+    char hdr[96], avg_s[16];
+    format_mhz_short(m->cpu_avg_mhz, avg_s, sizeof(avg_s));
+    if (m->cpu_temp_c > 0) {
+      snprintf(hdr, sizeof(hdr), "CPU %d%%  AVG %s  %dC  LOAD %.2f",
+               m->cpu_pct, avg_s, m->cpu_temp_c, m->load_avg_1);
+    } else {
+      snprintf(hdr, sizeof(hdr), "CPU %d%%  AVG %s  LOAD %.2f  (%d CORES)",
+               m->cpu_pct, avg_s, m->load_avg_1, cores);
+    }
+    draw_text(px, tip_w, tip_h, 10, 11, hdr, 1, c_accent, 1.0, false, false, true);
+
+    int grid_y = 33;
+    int actual_cell_w = (tip_w - 20) / cpu_cols;
+    for (int i = 0; i < cores; i++) {
+      int col = i % cpu_cols;
+      int row = i / cpu_cols;
+      int cx = 10 + col * actual_cell_w;
+      int cy = grid_y + row * 15;
+      char cidx[8], cpct[8], cmhz[12];
+      snprintf(cidx, sizeof(cidx), "C%02d", i);
+      int pct = m->core_pct[i];
+      snprintf(cpct, sizeof(cpct), "%3d%%", pct);
+      format_mhz_short(m->core_mhz[i], cmhz, sizeof(cmhz));
+      uint32_t bar_col = load_heat_color(pct, c_sec, c_accent);
+
+      draw_text(px, tip_w, tip_h, cx, cy + 2, cidx, 1, c_muted, 0.95, false, false, true);
+      int bar_x = cx + 24;
+      int bar_w_c = actual_cell_w - 94;
+      if (bar_w_c < 24) bar_w_c = 24;
+      draw_meter_bar(px, tip_w, tip_h, bar_x, cy + 1, bar_w_c, 9, pct,
+                     c_void, c_border, bar_col);
+      draw_text(px, tip_w, tip_h, bar_x + bar_w_c + 4, cy + 2, cpct, 1,
+                c_text, 0.96, false, false, true);
+      draw_text(px, tip_w, tip_h, bar_x + bar_w_c + 32, cy + 2, cmhz, 1,
+                c_sec, 0.95, false, false, true);
+    }
+
+    int mem_y = grid_y + cpu_rows * 15 + 6;
+    fill_rect(px, tip_w, tip_h, 8, mem_y - 3, tip_w - 16, 1, c_border, 0.9, true);
+    int mem_pct = (m->mem_total_gb > 0.01)
+                      ? (int)llround((m->mem_used_gb / m->mem_total_gb) * 100.0)
+                      : 0;
+    char mem_line[64];
+    snprintf(mem_line, sizeof(mem_line), "RAM %.1f/%.1fG (%d%%)",
+             m->mem_used_gb, m->mem_total_gb, mem_pct);
+    draw_text(px, tip_w, tip_h, 10, mem_y + 2, mem_line, 1, c_text, 0.98, false, false, true);
+    draw_meter_bar(px, tip_w, tip_h, 160, mem_y + 1, tip_w - 172, 10, mem_pct,
+                   c_void, c_border, load_heat_color(mem_pct, c_sec, c_accent));
+
+    if (m->mem_swap_total_gb > 0.05) {
+      int sw_pct = (int)llround((m->mem_swap_used_gb / m->mem_swap_total_gb) * 100.0);
+      char sw_line[64];
+      snprintf(sw_line, sizeof(sw_line), "SWP %.1f/%.1fG (%d%%)",
+               m->mem_swap_used_gb, m->mem_swap_total_gb, sw_pct);
+      draw_text(px, tip_w, tip_h, 10, mem_y + 16, sw_line, 1, c_muted, 0.95, false, false, true);
+      draw_meter_bar(px, tip_w, tip_h, 160, mem_y + 15, tip_w - 172, 10, sw_pct,
+                     c_void, c_border, c_sec);
+    }
+
+    draw_text(px, tip_w, tip_h, 10, tip_h - 15,
+              "CLICK: OPEN SYSTEM MONITOR (BTOP / HTOP)", 1, c_muted, 0.95, false, false, true);
+  } else if (act == MODERNWM_HUD_ACT_GPU) {
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "GPU  %s",
+             m->gpu_vendor_name[0] ? m->gpu_vendor_name : "GRAPHICS");
+    draw_text(px, tip_w, tip_h, 10, 11, hdr, 1, c_accent, 1.0, false, false, true);
+
+    char lstr[48];
+    snprintf(lstr, sizeof(lstr), "LOAD  %3d%%", m->has_gpu ? m->gpu_pct : 0);
+    draw_text(px, tip_w, tip_h, 10, 36, lstr, 1, c_text, 0.98, false, false, true);
+    draw_meter_bar(px, tip_w, tip_h, 90, 35, tip_w - 102, 10,
+                   m->has_gpu ? m->gpu_pct : 0, c_void, c_border,
+                   load_heat_color(m->gpu_pct, c_sec, c_accent));
+
+    char clk_s[64];
+    if (m->gpu_sclk_mhz > 0) {
+      snprintf(clk_s, sizeof(clk_s), "CLOCK: %d MHZ", m->gpu_sclk_mhz);
+    } else {
+      snprintf(clk_s, sizeof(clk_s), "CLOCK: AUTO / DYNAMIC");
+    }
+    draw_text(px, tip_w, tip_h, 10, 54, clk_s, 1, c_sec, 0.96, false, false, true);
+
+    char therm_s[64];
+    if (m->gpu_temp_c > 0 && m->gpu_power_dw >= 0) {
+      snprintf(therm_s, sizeof(therm_s), "TEMP: %dC   POWER: %.1f W",
+               m->gpu_temp_c, (double)m->gpu_power_dw / 10.0);
+    } else if (m->gpu_temp_c > 0) {
+      snprintf(therm_s, sizeof(therm_s), "TEMP: %dC", m->gpu_temp_c);
+    } else if (m->gpu_power_dw >= 0) {
+      snprintf(therm_s, sizeof(therm_s), "POWER: %.1f W", (double)m->gpu_power_dw / 10.0);
+    } else {
+      snprintf(therm_s, sizeof(therm_s), "STATE: %s", m->has_gpu ? "ACTIVE" : "IDLE / SUSPENDED");
+    }
+    draw_text(px, tip_w, tip_h, 10, 70, therm_s, 1, c_text, 0.95, false, false, true);
+
+    if (m->gpu_vram_total_mb > 0) {
+      int vp = (int)llround(((double)m->gpu_vram_used_mb / (double)m->gpu_vram_total_mb) * 100.0);
+      char vram_s[64];
+      if (m->gpu_vram_total_mb >= 2048) {
+        snprintf(vram_s, sizeof(vram_s), "VRAM %.1f/%.1fG",
+                 (double)m->gpu_vram_used_mb / 1024.0,
+                 (double)m->gpu_vram_total_mb / 1024.0);
+      } else {
+        snprintf(vram_s, sizeof(vram_s), "VRAM %llu/%lluM",
+                 m->gpu_vram_used_mb, m->gpu_vram_total_mb);
+      }
+      draw_text(px, tip_w, tip_h, 10, 88, vram_s, 1, c_text, 0.96, false, false, true);
+      draw_meter_bar(px, tip_w, tip_h, 128, 87, tip_w - 140, 10, vp,
+                     c_void, c_border, load_heat_color(vp, c_sec, c_accent));
+    } else {
+      draw_text(px, tip_w, tip_h, 10, 88, "VRAM: SHARED / SYSTEM", 1, c_muted, 0.94, false, false, true);
+    }
+
+    draw_text(px, tip_w, tip_h, 10, tip_h - 15,
+              "CLICK: OPEN GPU MONITOR (NVTOP / BTOP)", 1, c_muted, 0.95, false, false, true);
+  } else if (act == MODERNWM_HUD_ACT_NETWORK) {
+    char hdr[64];
+    snprintf(hdr, sizeof(hdr), "NETWORK  %s",
+             m->net_up ? (m->net_is_wifi ? "WI-FI CONNECTED" : "WIRED CONNECTED") : "DISCONNECTED");
+    draw_text(px, tip_w, tip_h, 10, 11, hdr, 1, m->net_up ? c_green : c_red,
+              1.0, false, false, true);
+
+    char if_line[64];
+    snprintf(if_line, sizeof(if_line), "IFACE: %s (%s)",
+             m->net_iface[0] ? m->net_iface : "NONE",
+             m->net_is_wifi ? "WI-FI" : "ETHERNET");
+    draw_text(px, tip_w, tip_h, 10, 36, if_line, 1, c_text, 0.98, false, false, true);
+
+    if (m->net_is_wifi && m->net_up) {
+      char ssid_line[64];
+      snprintf(ssid_line, sizeof(ssid_line), "SSID:  %s",
+               m->net_ssid[0] ? m->net_ssid : "(WIRELESS)");
+      draw_text(px, tip_w, tip_h, 10, 52, ssid_line, 1, c_accent, 0.98, false, false, true);
+      char sig_line[64];
+      if (m->net_signal_dbm != 0) {
+        snprintf(sig_line, sizeof(sig_line), "SIG %d%% (%d dBm)",
+                 m->net_signal_pct, m->net_signal_dbm);
+      } else {
+        snprintf(sig_line, sizeof(sig_line), "SIG %d%%", m->net_signal_pct);
+      }
+      draw_text(px, tip_w, tip_h, 10, 68, sig_line, 1, c_text, 0.96, false, false, true);
+      draw_meter_bar(px, tip_w, tip_h, 146, 67, tip_w - 158, 10, m->net_signal_pct,
+                     c_void, c_border, c_green);
+    } else if (m->net_up && m->net_speed_mbps > 0) {
+      char spd_line[64];
+      snprintf(spd_line, sizeof(spd_line), "LINK:  %d MBPS FULL", m->net_speed_mbps);
+      draw_text(px, tip_w, tip_h, 10, 52, spd_line, 1, c_sec, 0.96, false, false, true);
+    } else {
+      draw_text(px, tip_w, tip_h, 10, 52,
+                m->net_up ? "LINK:  ACTIVE" : "NO ACTIVE CARRIER",
+                1, c_muted, 0.95, false, false, true);
+    }
+
+    char ip_line[64];
+    snprintf(ip_line, sizeof(ip_line), "IPV4:  %s", m->net_ipv4[0] ? m->net_ipv4 : "--");
+    draw_text(px, tip_w, tip_h, 10, 84, ip_line, 1, c_sec, 0.96, false, false, true);
+
+    draw_text(px, tip_w, tip_h, 10, tip_h - 15,
+              "L-CLICK: NETWORKMANAGER   R-CLICK: NMTUI", 1, c_muted, 0.95, false, false, true);
+  } else if (act == MODERNWM_HUD_ACT_BLUETOOTH) {
+    char bhdr[64];
+    snprintf(bhdr, sizeof(bhdr), "BLUETOOTH  %s",
+             !m->bt_present ? "NO ADAPTER" : (m->bt_powered ? "POWERED ON" : "SOFT BLOCKED"));
+    draw_text(px, tip_w, tip_h, 10, 11, bhdr, 1,
+              (m->bt_present && m->bt_powered) ? c_sec : c_muted, 1.0, false, false, true);
+    draw_text(px, tip_w, tip_h, 10, 38,
+              !m->bt_present ? "ADAPTER: NOT DETECTED (/sys/class/bluetooth)"
+                             : (m->bt_powered ? "RADIO: ACTIVE & READY TO PAIR"
+                                              : "RADIO: DISABLED VIA RFKILL"),
+              1, c_text, 0.96, false, false, true);
+    draw_text(px, tip_w, tip_h, 10, tip_h - 15,
+              "CLICK: OPEN BLUETOOTH MANAGER / BLUETOOTHCTL", 1, c_muted, 0.95, false, false, true);
+  } else if (act == MODERNWM_HUD_ACT_VOLUME) {
+    draw_text(px, tip_w, tip_h, 10, 11, "AUDIO OUTPUT (PIPEWIRE)", 1, c_accent, 1.0, false, false, true);
+    char vline[48];
+    if (m->vol_muted) {
+      snprintf(vline, sizeof(vline), "STATE: MUTED (%d%%)", m->has_vol ? m->vol_pct : 0);
+    } else {
+      snprintf(vline, sizeof(vline), "LEVEL: %d%%", m->has_vol ? m->vol_pct : 0);
+    }
+    draw_text(px, tip_w, tip_h, 10, 38, vline, 1, m->vol_muted ? c_red : c_text, 0.98, false, false, true);
+    draw_meter_bar(px, tip_w, tip_h, 10, 54, tip_w - 20, 11,
+                   m->vol_muted ? 0 : (m->has_vol ? m->vol_pct : 0),
+                   c_void, c_border, m->vol_muted ? c_red : c_sec);
+    draw_text(px, tip_w, tip_h, 10, tip_h - 15,
+              "L-CLICK: MUTE  SCROLL: +/-5%  R-CLICK: MIXER", 1, c_muted, 0.95, false, false, true);
+  } else if (act == MODERNWM_HUD_ACT_BATTERY) {
+    draw_text(px, tip_w, tip_h, 10, 11, "POWER & BATTERY", 1, c_accent, 1.0, false, false, true);
+    char bline[64];
+    snprintf(bline, sizeof(bline), "CHARGE: %d%% (%s)",
+             m->bat_pct, m->bat_charging ? "CHARGING" : "DISCHARGING");
+    draw_text(px, tip_w, tip_h, 10, 36, bline, 1,
+              m->bat_pct <= 20 ? c_red : (m->bat_charging ? c_green : c_text),
+              0.98, false, false, true);
+    draw_meter_bar(px, tip_w, tip_h, 10, 51, tip_w - 20, 10, m->bat_pct,
+                   c_void, c_border, m->bat_pct <= 20 ? c_red : (m->bat_charging ? c_green : c_sec));
+    char pline[64];
+    if (m->bat_power_dw >= 0 && m->bat_rem_min > 0) {
+      snprintf(pline, sizeof(pline), "DRAW: %.1f W   EST: %dh %02dm",
+               (double)m->bat_power_dw / 10.0, m->bat_rem_min / 60, m->bat_rem_min % 60);
+    } else if (m->bat_power_dw >= 0) {
+      snprintf(pline, sizeof(pline), "POWER DRAW: %.1f W", (double)m->bat_power_dw / 10.0);
+    } else {
+      snprintf(pline, sizeof(pline), "AC / BATTERY TELEMETRY ACTIVE");
+    }
+    draw_text(px, tip_w, tip_h, 10, 68, pline, 1, c_sec, 0.96, false, false, true);
+    draw_text(px, tip_w, tip_h, 10, tip_h - 15,
+              "CLICK: OPEN POWER / SYSTEM STATS", 1, c_muted, 0.95, false, false, true);
+  } else if (act == MODERNWM_HUD_ACT_CLOCK) {
+    time_t now_t = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now_t, &tm_now);
+    char hdr[64];
+    strftime(hdr, sizeof(hdr), "%a %Y-%m-%d  %H:%M:%S", &tm_now);
+    draw_text(px, tip_w, tip_h, 10, 11, hdr, 1, c_accent, 1.0, false, false, true);
+
+    long up_s = (long)m->uptime_sec;
+    int up_d = (int)(up_s / 86400);
+    int up_h = (int)((up_s % 86400) / 3600);
+    int up_m = (int)((up_s % 3600) / 60);
+    char upline[64];
+    snprintf(upline, sizeof(upline), "UPTIME: %dd %02dh %02dm", up_d, up_h, up_m);
+    draw_text(px, tip_w, tip_h, 10, 34, upline, 1, c_sec, 0.96, false, false, true);
+
+    static const char *const k_dow[7] = {"MO", "TU", "WE", "TH", "FR", "SA", "SU"};
+    int gx0 = 16;
+    int col_step = (tip_w - 32) / 7;
+    for (int d = 0; d < 7; d++) {
+      draw_text(px, tip_w, tip_h, gx0 + d * col_step + 4, 52, k_dow[d], 1,
+                c_muted, 0.95, false, false, true);
+    }
+    int yr = tm_now.tm_year + 1900;
+    int mon = tm_now.tm_mon;
+    static const int mdays[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    int dim = mdays[mon];
+    if (mon == 1 && ((yr % 4 == 0 && yr % 100 != 0) || (yr % 400 == 0))) dim = 29;
+    struct tm first = tm_now;
+    first.tm_mday = 1;
+    mktime(&first);
+    int start_col = (first.tm_wday + 6) % 7;
+
+    for (int day = 1; day <= dim; day++) {
+      int idx = start_col + (day - 1);
+      int c = idx % 7;
+      int r = idx / 7;
+      int dx = gx0 + c * col_step;
+      int dy = 68 + r * 15;
+      char dstr[8];
+      snprintf(dstr, sizeof(dstr), "%2d", day);
+      bool today = (day == tm_now.tm_mday);
+      if (today) {
+        fill_rect(px, tip_w, tip_h, dx + 1, dy - 2, col_step - 4, 12, c_accent, 0.95, true);
+      }
+      draw_text(px, tip_w, tip_h, dx + 4, dy, dstr, 1,
+                today ? c_void : c_text, 0.98, false, false, true);
+    }
+    draw_text(px, tip_w, tip_h, 10, tip_h - 15,
+              server->clock_popup_pinned ? "PINNED (CLICK TO UNPIN)" : "CLICK: PIN / CALENDAR APP",
+              1, c_muted, 0.95, false, false, true);
+  } else {
+    const char *title = "MODERNWM HUD";
+    const char *sub = "CLICK TO ACTIVATE";
+    char dyn_title[64];
+    if (act == MODERNWM_HUD_ACT_START_MENU) {
+      title = "MODERNWM SYSTEM MENU";
+      sub = "CLICK OR ALT+M TO TOGGLE";
+    } else if (act == MODERNWM_HUD_ACT_APPS) {
+      title = "BUILT-IN APP LAUNCHER";
+      sub = "CLICK OR ALT+D TO SEARCH APPS";
+    } else if (act == MODERNWM_HUD_ACT_WORKSPACE) {
+      int idx = server->hud_hover_arg;
+      if (idx >= 0 && idx < server->workspace_count) {
+        snprintf(dyn_title, sizeof(dyn_title), "WORKSPACE %s",
+                 server->workspaces[idx].name);
+        title = dyn_title;
+      } else {
+        title = "WORKSPACE";
+      }
+      sub = "CLICK OR ALT+1..9 TO SWITCH";
+    } else if (act == MODERNWM_HUD_ACT_LAYOUT) {
+      title = "AUTOTILER LAYOUT";
+      sub = "CLICK OR ALT+G TO CYCLE LAYOUT";
+    } else if (act == MODERNWM_HUD_ACT_TUI) {
+      title = "MODERNWM CONFIG";
+      sub = "CLICK OR ALT+T TO OPEN";
+    }
+    draw_text(px, tip_w, tip_h, 10, 11, title, 1, c_accent, 1.0, false, false, true);
+    draw_text(px, tip_w, tip_h, 10, 36, sub, 1, c_text, 0.96, false, false, true);
+  }
+
+  apply_icc_color_transform(server, px, tip_w, tip_h, true);
+  wlr_scene_buffer_set_buffer(server->tooltip_scene_buf, &buf->base);
+  wlr_scene_buffer_set_dest_size(server->tooltip_scene_buf, tip_w, tip_h);
+  wlr_buffer_drop(&buf->base);
+  if (out_tip_x) *out_tip_x = tip_x;
+  if (out_tip_y) *out_tip_y = tip_y;
+}
+
+bool modernwm_hud_hit_test(struct modernwm_server *server, int out_w, int out_h,
+                         double sx, double sy,
+                         enum modernwm_hud_action *out_action,
+                         int *out_system_idx) {
+  *out_action = MODERNWM_HUD_ACT_NONE;
+  *out_system_idx = -1;
+  if (!server->status_bar_enabled) return false;
+
+  int bar_w = modernwm_hud_bar_w(server, out_w);
+  int hud_x = modernwm_hud_bar_x(server, out_w);
+  int hud_my = modernwm_hud_margin_y(server);
+  int hud_y = server->status_bar_bottom
+                  ? (out_h - hud_my - MODERNWM_HUD_HEIGHT)
+                  : hud_my;
+  if (sy < hud_y || sy > hud_y + MODERNWM_HUD_HEIGHT) return false;
+  if (sx < hud_x || sx > hud_x + bar_w) return false;
+
+  double lx = sx - hud_x;
+  struct hud_layout l;
+  compute_hud_layout(server, bar_w, &l);
+
+  if (lx >= l.start_x && lx <= l.start_x + l.start_w) {
+    *out_action = MODERNWM_HUD_ACT_START_MENU;
+    return true;
+  }
+  if (lx >= l.apps_x && lx <= l.apps_x + l.apps_w) {
+    *out_action = MODERNWM_HUD_ACT_APPS;
+    return true;
+  }
+  for (int i = 0; i < l.ws_shown; i++) {
+    if (lx >= l.ws_x[i] && lx <= l.ws_x[i] + l.ws_w[i]) {
+      *out_action = MODERNWM_HUD_ACT_WORKSPACE;
+      *out_system_idx = i;
+      return true;
+    }
+  }
+  if (l.layout_w > 0 && lx >= l.layout_x && lx <= l.layout_x + l.layout_w) {
+    *out_action = MODERNWM_HUD_ACT_LAYOUT;
+    return true;
+  }
+  if (l.sys_w > 0 && lx >= l.sys_x && lx <= l.sys_x + l.sys_w) {
+    *out_action = MODERNWM_HUD_ACT_CPU_MEM;
+    return true;
+  }
+  if (l.gpu_w > 0 && lx >= l.gpu_x && lx <= l.gpu_x + l.gpu_w) {
+    *out_action = MODERNWM_HUD_ACT_GPU;
+    return true;
+  }
+  if (l.net_w > 0 && lx >= l.net_x && lx <= l.net_x + l.net_w) {
+    *out_action = MODERNWM_HUD_ACT_NETWORK;
+    return true;
+  }
+  if (l.bt_w > 0 && lx >= l.bt_x && lx <= l.bt_x + l.bt_w) {
+    *out_action = MODERNWM_HUD_ACT_BLUETOOTH;
+    return true;
+  }
+  if (l.vol_w > 0 && lx >= l.vol_x && lx <= l.vol_x + l.vol_w) {
+    *out_action = MODERNWM_HUD_ACT_VOLUME;
+    return true;
+  }
+  if (l.bat_w > 0 && lx >= l.bat_x && lx <= l.bat_x + l.bat_w) {
+    *out_action = MODERNWM_HUD_ACT_BATTERY;
+    return true;
+  }
+  if (l.tui_w > 0 && lx >= l.tui_x && lx <= l.tui_x + l.tui_w) {
+    *out_action = MODERNWM_HUD_ACT_TUI;
+    return true;
+  }
+  if (l.clock_w > 0 && lx >= l.clock_x && lx <= l.clock_x + l.clock_w) {
+    *out_action = MODERNWM_HUD_ACT_CLOCK;
+    return true;
+  }
+  return true;
+}
+
+/* ---------------- Windows XP-Inspired System Menu & Launcher (ModernWM v0.1.0) ---------------- */
+
+static const struct {
+  const char *title;
+  const char *sub;
+  enum modernwm_icon_kind icon_kind;
+  enum modernwm_xp_menu_action action;
+  int tone_idx;
+} XP_LEFT_ITEMS[6] = {
+    {"BUILT-IN APP LAUNCHER", "ALT+D * SEARCH DESKTOP APPS", ICON_ROCKET, MODERNWM_XP_LAUNCHER, 0},
+    {"TERMINAL / TMUX", "ALT+RET * SPAWN TERMINAL", ICON_TERMINAL, MODERNWM_XP_TERMINAL, 1},
+    {"WEB BROWSER", "ALT+W * SPAWN BROWSER", ICON_BROWSER, MODERNWM_XP_BROWSER, 2},
+    {"MODERNWM CONFIG", "ALT+T * WALLPAPER, BAR & TILING", ICON_SLIDERS, MODERNWM_XP_TUI, 0},
+    {"FILE MANAGER", "Alt+F", ICON_FOLDER, MODERNWM_XP_FILES, 1},
+    {"RELOAD CONFIG", "ALT+R * RELOAD CONFIG & WALLPAPER", ICON_RELOAD, MODERNWM_XP_RELOAD, 2},
+};
+
+/* Hover / Hit-test IDs:
+ *   0..5      = left 6 program items
+ *   100..104  = right workspace tabs
+ *   200..203  = right quick actions (200=Cycle Layout, 201=Reload Config,
+ *               202=Warp Config, 203=App Launcher)
+ *   300       = bottom EXIT COMPOSITOR
+ *   301       = header [X] close button
+ */
+static int xp_menu_compute_right_actions(const struct modernwm_server *server,
+                                         enum modernwm_xp_menu_action *acts,
+                                         const char **labels,
+                                         enum modernwm_icon_kind *icons,
+                                         int *hover_ids) {
+  (void)server;
+  int count = 0;
+  acts[count] = MODERNWM_XP_CYCLE_LAYOUT;
+  labels[count] = "CYCLE LAYOUT";
+  icons[count] = ICON_OVERVIEW;
+  hover_ids[count] = 200;
+  count++;
+
+  acts[count] = MODERNWM_XP_RELOAD;
+  labels[count] = "RELOAD CONFIG";
+  icons[count] = ICON_RELOAD;
+  hover_ids[count] = 201;
+  count++;
+
+  acts[count] = MODERNWM_XP_TUI;
+  labels[count] = "MODERNWM CONFIG";
+  icons[count] = ICON_SLIDERS;
+  hover_ids[count] = 202;
+  count++;
+
+  acts[count] = MODERNWM_XP_LAUNCHER;
+  labels[count] = "APP LAUNCHER";
+  icons[count] = ICON_ROCKET;
+  hover_ids[count] = 203;
+  count++;
+
+  return count;
+}
+
+void modernwm_render_xp_menu(struct modernwm_server *server) {
+  if (!server->menu_scene_buf || !server->sys_menu_open) return;
+
+  const int w = MODERNWM_XP_MENU_W;
+  const int h = MODERNWM_XP_MENU_H;
+  struct modernwm_canvas_buffer *buf =
+      acquire_canvas_buffer(&server->menu_pool, w, h, true);
+  if (!buf) return;
+
+  uint32_t c_void = pal_col(server->pal_void, PAL_VOID);
+  uint32_t c_surface = pal_col(server->pal_surface, 0xFF242933u);
+  uint32_t c_panel = pal_col(server->pal_panel, 0xFF2C323Eu);
+  uint32_t c_border = pal_col(server->pal_border, PAL_BORDER);
+  uint32_t c_accent = pal_col(server->pal_accent, PAL_ACCENT);
+  uint32_t c_sec = pal_col(server->pal_secondary, PAL_SECONDARY);
+  uint32_t c_text = pal_col(server->pal_text, PAL_TEXT);
+  uint32_t c_muted = pal_col(server->pal_muted, PAL_MUTED);
+  uint32_t c_star_core = mix_argb(c_text, PAL_STAR_CORE, 0.55);
+
+  g_border_angle_deg = server->deco_border_angle;
+  enum modernwm_border_style bstyle = server->deco_border_style;
+  uint32_t m_col_a = 0, m_col_b = 0;
+  modernwm_resolve_border_colors(server, c_accent, c_sec, c_border, true, &m_col_a, &m_col_b);
+
+  uint32_t *px = buf->pixels;
+  memset(px, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
+  int m_round = server->deco_rounding > 12 ? 12 : (server->deco_rounding < 0 ? 0 : server->deco_rounding);
+  int m_btn_r = m_round > 5 ? 5 : m_round;
+  draw_styled_rounded_rect(px, w, h, 0, 0, w, h, m_round,
+                           c_surface, 0.96, 0, bstyle, true, m_col_a, m_col_b, 0.0, true);
+
+  fill_rect(px, w, h, 2, 2, w - 4, 50, c_panel, 0.96, true);
+  fill_rect(px, w, h, 2, 52, (w - 4) / 2, 2, m_col_a, 1.0, true);
+  fill_rect(px, w, h, 2 + (w - 4) / 2, 52, (w - 4) - (w - 4) / 2, 2, m_col_b, 1.0, true);
+
+  /* Bold [M] badge */
+  draw_styled_rounded_rect(px, w, h, 12, 12, 28, 28, m_btn_r,
+                           c_accent, 1.0, 2, bstyle, true, c_star_core, m_col_b, 1.0, true);
+  draw_text(px, w, h, 26, 19, "M", 2, c_void, 1.0, false, true, true);
+
+  draw_text(px, w, h, 50, 12, "MODERNWM v0.1.0", 2, c_star_core, 1.0, false, false, true);
+  draw_text(px, w, h, 50, 31, "WAYLAND COMPOSITOR * SYSTEM MENU", 1, c_sec, 1.0, false, false, true);
+
+  bool hover_close = (server->sys_menu_hover == 301);
+  draw_styled_rounded_rect(px, w, h, w - 34, 15, 22, 22, m_btn_r,
+                           hover_close ? c_accent : c_void, 1.0, 1, bstyle, true,
+                           m_col_a, m_col_b, 1.0, true);
+  draw_modernwm_icon(px, w, h, w - 23, 26, ICON_CLOSE,
+                   hover_close ? c_void : c_accent,
+                   hover_close ? c_surface : c_sec,
+                   1.0, true);
+
+  const int left_w = 260;
+  const int body_y = 54;
+  const int footer_y = h - 36;
+  const int body_h = footer_y - body_y;
+  fill_rect(px, w, h, 2, body_y, left_w, body_h, c_void, 0.96, true);
+  fill_rect(px, w, h, 2 + left_w, body_y, 1, body_h, c_border, 1.0, true);
+  fill_rect(px, w, h, 3 + left_w, body_y, w - 5 - left_w, body_h, c_panel, 0.96, true);
+
+  int active_left = (server->sys_menu_hover >= 0 && server->sys_menu_hover < 6)
+                        ? server->sys_menu_hover
+                        : (server->sys_menu_hover < 0 ? server->sys_menu_selected : -1);
+  uint32_t icon_cols[3] = {c_accent, c_sec, mix_argb(c_sec, c_star_core, 0.35)};
+
+  for (int i = 0; i < 6; i++) {
+    int ry = 62 + i * 46;
+    bool sel = (active_left == i);
+    if (sel) {
+      draw_styled_rounded_rect(px, w, h, 8, ry, left_w - 12, 42, m_btn_r,
+                               c_accent, 1.0, 0, bstyle, true, m_col_a, m_col_b, 0.0, true);
+    } else if (i > 0) {
+      fill_rect(px, w, h, 12, ry - 2, left_w - 20, 1, c_border, 0.65, true);
+    }
+
+    uint32_t ic = sel ? c_void : icon_cols[XP_LEFT_ITEMS[i].tone_idx % 3];
+    uint32_t ihi = sel ? c_surface : (ic == c_accent ? c_sec : c_accent);
+    if (!sel) {
+      draw_styled_rounded_rect(px, w, h, 14, ry + 9, 22, 24, 4,
+                               mix_argb(c_void, ic, 0.14), 1.0, 1, bstyle, true,
+                               ic, ihi, 0.85, true);
+    }
+    draw_modernwm_icon(px, w, h, 25, ry + 21,
+                     XP_LEFT_ITEMS[i].icon_kind, ic, ihi, 1.0, true);
+
+    draw_text(px, w, h, 42, ry + 9, XP_LEFT_ITEMS[i].title, 1,
+              sel ? c_void : c_text, 1.0, false, false, true);
+    draw_text(px, w, h, 42, ry + 24, XP_LEFT_ITEMS[i].sub, 1,
+              sel ? c_void : c_muted, 0.95, false, false, true);
+  }
+
+  fill_rect(px, w, h, 10, 344, left_w - 16, 1, c_border, 1.0, true);
+  draw_text(px, w, h, 14, 354, "ALT+M TOGGLE  *  ARROW / CLICK", 1,
+            c_muted, 0.92, false, false, true);
+  char lay_status[64];
+  snprintf(lay_status, sizeof(lay_status), "LAYOUT: %s  *  WALLPAPER: %s",
+           tiling_layout_short_label(server),
+           modernwm_wallpaper_mode_str(server->wallpaper_mode));
+  draw_text(px, w, h, 14, 370, lay_status, 1, c_sec, 0.86, false, false, true);
+
+  /* Right Column: Workspaces + Quick Actions */
+  int rx = 3 + left_w;
+  int rw = w - 2 - rx;
+  draw_text(px, w, h, rx + 12, 62, "WORKSPACES", 1, c_sec, 1.0, false, false, true);
+
+  int shown_ws = server->workspace_count < 5 ? server->workspace_count : 5;
+  for (int i = 0; i < shown_ws; i++) {
+    const struct modernwm_workspace *ws = &server->workspaces[i];
+    int sy_pos = 78 + i * 26;
+    bool act = (i == server->active_workspace_idx);
+    bool hov = (server->sys_menu_hover == 100 + i);
+    int win_cnt = 0;
+    struct modernwm_window *v;
+    wl_list_for_each(v, &server->windows, link) {
+      if (v->mapped && !v->is_override_redirect && v->workspace_idx == i) win_cnt++;
+    }
+    if (hov) {
+      draw_styled_rounded_rect(px, w, h, rx + 8, sy_pos, rw - 16, 22, 4,
+                               c_accent, 1.0, 0, bstyle, true, m_col_a, m_col_b, 0.0, true);
+    } else if (act) {
+      draw_styled_rounded_rect(px, w, h, rx + 8, sy_pos, rw - 16, 22, 4,
+                               mix_argb(c_panel, c_accent, 0.22), 1.0,
+                               0, bstyle, true, m_col_a, m_col_b, 0.0, true);
+      fill_rect(px, w, h, rx + 8, sy_pos + 2, 2, 18, c_accent, 1.0, true);
+    }
+    fill_rect(px, w, h, rx + 14, sy_pos + 7, 8, 8, hov ? c_void : (act ? c_accent : c_sec), 1.0, true);
+    char lbl[40];
+    snprintf(lbl, sizeof(lbl), "WS %.16s", ws->name);
+    draw_text(px, w, h, rx + 28, sy_pos + 8, lbl, 1,
+              hov ? c_void : (act ? c_star_core : c_text), 1.0, false, false, true);
+    char cnt_str[16];
+    snprintf(cnt_str, sizeof(cnt_str), "[%d]", win_cnt);
+    draw_text(px, w, h, w - 38, sy_pos + 8, cnt_str, 1,
+              hov ? c_void : c_muted, 0.9, false, false, true);
+  }
+
+  int act_y0 = 78 + shown_ws * 26 + 8;
+  fill_rect(px, w, h, rx + 10, act_y0 - 5, rw - 20, 1, c_border, 1.0, true);
+
+  enum modernwm_xp_menu_action r_acts[6];
+  const char *r_lbls[6];
+  enum modernwm_icon_kind r_icons[6];
+  int r_hids[6];
+  int r_cnt = xp_menu_compute_right_actions(server, r_acts, r_lbls, r_icons, r_hids);
+  for (int i = 0; i < r_cnt; i++) {
+    int ay = act_y0 + i * 28;
+    if (ay + 24 > footer_y - 2) break;
+    bool hov = (server->sys_menu_hover == r_hids[i]);
+    if (hov) {
+      draw_styled_rounded_rect(px, w, h, rx + 8, ay, rw - 16, 24, 4,
+                               c_accent, 1.0, 0, bstyle,
+                               true, m_col_a, m_col_b, 0.0, true);
+    }
+    uint32_t rcol = hov ? c_void : c_text;
+    draw_modernwm_icon(px, w, h, rx + 19, ay + 12, r_icons[i],
+                     hov ? c_void : c_sec,
+                     hov ? c_surface : c_accent, 1.0, true);
+    draw_text(px, w, h, rx + 31, ay + 8, r_lbls[i], 1, rcol, 1.0, false, false, true);
+  }
+
+  /* Footer Bar */
+  fill_rect(px, w, h, 2, footer_y, w - 4, 1, c_border, 1.0, true);
+  fill_rect(px, w, h, 2, footer_y + 1, w - 4, h - footer_y - 3, c_panel, 0.96, true);
+
+  draw_modernwm_icon(px, w, h, 19, footer_y + 18, ICON_START, c_accent, c_sec, 1.0, true);
+  draw_text(px, w, h, 30, footer_y + 14, "MODERNWM * WAYLAND COMPOSITOR", 1,
+            c_muted, 0.94, false, false, true);
+
+  bool hover_exit = (server->sys_menu_hover == 300);
+  int ex_x = w - 138, ex_y = footer_y + 6, ex_w = 126, ex_h = 24;
+  draw_styled_rounded_rect(px, w, h, ex_x, ex_y, ex_w, ex_h, m_btn_r,
+                           hover_exit ? c_accent : mix_argb(c_panel, c_accent, 0.16),
+                           1.0, 1, bstyle, true, m_col_a, m_col_b, 1.0, true);
+  draw_text(px, w, h, ex_x + ex_w / 2, ex_y + 8, "EXIT COMPOSITOR", 1,
+            hover_exit ? c_void : c_accent, 1.0, false, true, true);
+
+  mask_rounded_rect_corners(px, w, h, 1.0, 1.0, (double)(w - 2), (double)(h - 2), (double)m_round);
+  draw_styled_rounded_rect(px, w, h, 0, 0, w, h, m_round, 0, 0.0, 2,
+                           bstyle, true, m_col_a, m_col_b, 0.98, true);
+
+  apply_icc_color_transform(server, px, w, h, true);
+  wlr_scene_buffer_set_buffer(server->menu_scene_buf, &buf->base);
+  wlr_scene_buffer_set_dest_size(server->menu_scene_buf, w, h);
+  wlr_buffer_drop(&buf->base);
+}
+
+static bool xp_menu_eval_pos(struct modernwm_server *server, int out_w, int out_h,
+                             double sx, double sy,
+                             enum modernwm_xp_menu_action *out_action,
+                             int *out_arg, int *out_hover_id) {
+  *out_action = MODERNWM_XP_NONE;
+  *out_arg = -1;
+  *out_hover_id = -1;
+  if (!server->sys_menu_open) return false;
+
+  int hud_my = modernwm_hud_margin_y(server);
+  int menu_gap = server->status_bar_floating ? 6 : 2;
+  int mx = server->status_bar_floating ? MODERNWM_HUD_MARGIN_X : 8;
+  /* match update_desktop_scene: builtin HUD only if status bar on AND no external mbar */
+  bool builtin_hud = server->status_bar_enabled && !server->external_mbar_mapped;
+  int my = server->status_bar_bottom
+               ? (out_h -
+                  (builtin_hud
+                       ? (hud_my + MODERNWM_HUD_HEIGHT + menu_gap)
+                       : 8) -
+                  MODERNWM_XP_MENU_H)
+               : (builtin_hud
+                      ? (hud_my + MODERNWM_HUD_HEIGHT + menu_gap)
+                      : 8);
+  if (my < 8) my = 8;
+
+  double lx = sx - mx;
+  double ly = sy - my;
+  if (lx < 0.0 || lx > MODERNWM_XP_MENU_W || ly < 0.0 || ly > MODERNWM_XP_MENU_H) {
+    return false;
+  }
+
+  if (lx >= MODERNWM_XP_MENU_W - 36 && lx <= MODERNWM_XP_MENU_W - 10 &&
+      ly >= 13.0 && ly <= 39.0) {
+    *out_action = MODERNWM_XP_CLOSE;
+    *out_hover_id = 301;
+    return true;
+  }
+
+  const int left_w = 260;
+  if (lx >= 2.0 && lx <= left_w + 1.0 && ly >= 60.0 && ly < 60.0 + 6 * 46.0) {
+    int idx = (int)floor((ly - 60.0) / 46.0);
+    if (idx >= 0 && idx < 6) {
+      *out_action = XP_LEFT_ITEMS[idx].action;
+      *out_hover_id = idx;
+      return true;
+    }
+  }
+
+  int rx = 3 + left_w;
+  int shown_ws = server->workspace_count < 5 ? server->workspace_count : 5;
+  if (lx >= rx + 2.0 && lx <= MODERNWM_XP_MENU_W - 2.0 &&
+      ly >= 76.0 && ly < 76.0 + shown_ws * 26.0) {
+    int idx = (int)floor((ly - 76.0) / 26.0);
+    if (idx >= 0 && idx < shown_ws) {
+      *out_action = MODERNWM_XP_WORKSPACE;
+      *out_arg = idx;
+      *out_hover_id = 100 + idx;
+      return true;
+    }
+  }
+
+  int footer_y = MODERNWM_XP_MENU_H - 36;
+  int act_y0 = 78 + shown_ws * 26 + 8;
+  enum modernwm_xp_menu_action r_acts[6];
+  const char *r_lbls[6];
+  enum modernwm_icon_kind r_icons[6];
+  int r_hids[6];
+  int r_cnt = xp_menu_compute_right_actions(server, r_acts, r_lbls, r_icons, r_hids);
+  if (lx >= rx + 2.0 && lx <= MODERNWM_XP_MENU_W - 2.0 &&
+      ly >= (double)(act_y0 - 2) && ly < (double)footer_y) {
+    int idx = (int)floor((ly - (double)(act_y0 - 2)) / 28.0);
+    if (idx >= 0 && idx < r_cnt) {
+      *out_action = r_acts[idx];
+      *out_hover_id = r_hids[idx];
+      return true;
+    }
+  }
+
+  int ex_x = MODERNWM_XP_MENU_W - 138;
+  if (lx >= ex_x && lx <= ex_x + 126 && ly >= footer_y + 6 && ly <= footer_y + 30) {
+    *out_action = MODERNWM_XP_EXIT;
+    *out_hover_id = 300;
+    return true;
+  }
+
+  return true;
+}
+
+int modernwm_xp_menu_hover_at(struct modernwm_server *server, int out_w, int out_h,
+                            double sx, double sy) {
+  enum modernwm_xp_menu_action act = MODERNWM_XP_NONE;
+  int arg = -1;
+  int hid = -1;
+  xp_menu_eval_pos(server, out_w, out_h, sx, sy, &act, &arg, &hid);
+  return hid;
+}
+
+bool modernwm_xp_menu_hit_test(struct modernwm_server *server, int out_w, int out_h,
+                             double sx, double sy,
+                             enum modernwm_xp_menu_action *out_action,
+                             int *out_arg) {
+  int hid = -1;
+  return xp_menu_eval_pos(server, out_w, out_h, sx, sy, out_action, out_arg, &hid);
+}
+
+/* ---------------- Built-In Application Launcher Modal ---------------- */
+
+void modernwm_render_launcher(struct modernwm_server *server,
+                            const int *filtered_indices, int filtered_count) {
+  if (!server->launcher_scene_buf || !server->launcher_open) return;
+
+  const int w = MODERNWM_LAUNCHER_W;
+  const int h = MODERNWM_LAUNCHER_H;
+  struct modernwm_canvas_buffer *buf =
+      acquire_canvas_buffer(&server->launcher_pool, w, h, true);
+  if (!buf) return;
+
+  uint32_t c_void = pal_col(server->pal_void, PAL_VOID);
+  uint32_t c_surface = pal_col(server->pal_surface, PAL_HUD_BG);
+  uint32_t c_panel = pal_col(server->pal_panel, 0xFF1A1610u);
+  uint32_t c_border = pal_col(server->pal_border, PAL_BORDER);
+  uint32_t c_accent = pal_col(server->pal_accent, PAL_ACCENT);
+  uint32_t c_sec = pal_col(server->pal_secondary, PAL_SECONDARY);
+  uint32_t c_text = pal_col(server->pal_text, PAL_TEXT);
+  uint32_t c_muted = pal_col(server->pal_muted, PAL_MUTED);
+  uint32_t c_star_core = mix_argb(c_text, PAL_STAR_CORE, 0.55);
+
+  uint32_t l_col_a = 0, l_col_b = 0, l_inact_a = 0, l_inact_b = 0;
+  modernwm_resolve_border_colors(server, c_accent, c_sec, c_border, true, &l_col_a, &l_col_b);
+  modernwm_resolve_border_colors(server, c_accent, c_sec, c_border, false, &l_inact_a, &l_inact_b);
+
+  uint32_t *px = buf->pixels;
+  memset(px, 0, (size_t)w * (size_t)h * sizeof(uint32_t));
+  int l_round = server->deco_rounding > 12 ? 12 : (server->deco_rounding < 0 ? 0 : server->deco_rounding);
+  int l_btn_r = l_round > 5 ? 5 : l_round;
+  draw_styled_rounded_rect(px, w, h, 0, 0, w, h, l_round,
+                           c_surface, 0.96, 0, server->deco_border_style,
+                           true, l_col_a, l_col_b, 0.0, true);
+
+  fill_rect(px, w, h, 2, 2, w - 4, 36, c_panel, 0.96, true);
+  fill_rect(px, w, h, 2, 38, w - 4, 1, c_border, 1.0, true);
+
+  draw_modernwm_icon(px, w, h, 19, 20, ICON_ROCKET, c_accent, c_star_core, 1.0, true);
+  draw_text(px, w, h, 32, 17, "MODERNWM BUILT-IN APP LAUNCHER", 1,
+            c_star_core, 1.0, false, false, true);
+
+  bool hov_close = (server->launcher_hover == -3);
+  draw_styled_rounded_rect(px, w, h, w - 34, 9, 22, 22, l_btn_r,
+                           hov_close ? c_accent : c_void, 1.0, 1, server->deco_border_style,
+                           hov_close,
+                           hov_close ? l_col_a : l_inact_a,
+                           hov_close ? l_col_b : l_inact_b, 1.0, true);
+  draw_modernwm_icon(px, w, h, w - 23, 20, ICON_CLOSE,
+                   hov_close ? c_void : c_muted,
+                   hov_close ? c_surface : c_accent, 1.0, true);
+
+  int search_y = 39;
+
+  fill_rect(px, w, h, 2, search_y, w - 4, 38, c_void, 0.96, true);
+  fill_rect(px, w, h, 2, search_y + 38, w - 4, 1, c_border, 1.0, true);
+  draw_modernwm_icon(px, w, h, 19, search_y + 19, ICON_SEARCH, c_accent, c_sec, 1.0, true);
+
+  char qbuf[160];
+  if (server->launcher_query[0] != '\0') {
+    snprintf(qbuf, sizeof(qbuf), "%.72s_", server->launcher_query);
+  } else {
+    snprintf(qbuf, sizeof(qbuf), "FILTER APPS, TERMINAL, MODERNWM CONFIG...");
+  }
+  draw_text(px, w, h, 32, search_y + 15, qbuf, 1,
+            server->launcher_query[0] ? c_text : c_muted, 1.0, false, false, true);
+  draw_text(px, w, h, w - 36, search_y + 15, "ESC", 1, c_muted, 0.85, false, false, true);
+
+  int list_y = search_y + 39;
+  int footer_y = h - 32;
+  int max_rows = (footer_y - list_y) / 44;
+  if (max_rows < 1) max_rows = 1;
+
+  bool has_query = (server->launcher_query[0] != '\0');
+  int total_rows = filtered_count + (has_query ? 1 : 0);
+  int sel = server->launcher_selected;
+  if (sel < 0) sel = 0;
+  if (total_rows > 0 && sel >= total_rows) sel = total_rows - 1;
+
+  int max_scroll = total_rows > max_rows ? (total_rows - max_rows) : 0;
+  int start_idx = server->launcher_scroll;
+  if (start_idx < 0) start_idx = 0;
+  if (start_idx > max_scroll) start_idx = max_scroll;
+  server->launcher_scroll = start_idx;
+
+  int row_right_pad = (total_rows > max_rows) ? 14 : 4;
+
+  if (total_rows == 0) {
+    draw_text(px, w, h, 24, list_y + 20, "NO APPLICATIONS FOUND", 1,
+              c_muted, 0.9, false, false, true);
+  } else {
+    int rows_to_draw = total_rows - start_idx;
+    if (rows_to_draw > max_rows) rows_to_draw = max_rows;
+    for (int r = 0; r < rows_to_draw; r++) {
+      int fidx = start_idx + r;
+      int ry = list_y + r * 44;
+      bool is_sel = (fidx == sel);
+      bool is_hov = (fidx == server->launcher_hover);
+      bool is_custom = (has_query && fidx == filtered_count);
+
+      if (is_sel) {
+        draw_styled_rounded_rect(px, w, h, 6, ry + 2, w - row_right_pad - 8, 39, 6,
+                                 mix_argb(c_surface, c_accent, 0.22), 1.0,
+                                 0, server->deco_border_style, true, l_col_a, l_col_b, 0.0, true);
+        fill_rect(px, w, h, 6, ry + 5, 3, 33, c_accent, 1.0, true);
+      } else if (is_hov) {
+        draw_styled_rounded_rect(px, w, h, 6, ry + 2, w - row_right_pad - 8, 39, 6,
+                                 mix_argb(c_surface, c_panel, 0.65), 1.0,
+                                 0, server->deco_border_style, false, l_inact_a, l_inact_b, 0.0, true);
+        fill_rect(px, w, h, 6, ry + 5, 2, 33, c_border, 1.0, true);
+      }
+      fill_rect(px, w, h, 8, ry + 43, w - row_right_pad - 12, 1, c_border, 0.72, true);
+
+      if (is_custom) {
+        char custom_title[96];
+        char custom_sub[96];
+        snprintf(custom_title, sizeof(custom_title), "LAUNCH CUSTOM APP: \"%.48s\"", server->launcher_query);
+        snprintf(custom_sub, sizeof(custom_sub), "RUN COMMAND DIRECTLY IN MODERNWM (MATCHABLE IN [DECORATION])");
+        draw_modernwm_icon(px, w, h, 26, ry + 22, ICON_ROCKET, c_accent, c_sec, 1.0, true);
+        draw_text(px, w, h, 46, ry + 10, custom_title, 1, c_accent, 1.0, false, false, true);
+        draw_text(px, w, h, 46, ry + 26, custom_sub, 1, c_muted, 0.95, false, false, true);
+      } else {
+        int app_idx = filtered_indices[fidx];
+        struct modernwm_app_entry *app = &server->launcher_apps[app_idx];
+
+        if (!app->icon_tried && app->icon_name[0]) {
+          app->icon_tried = true;
+          char icon_path[768] = "";
+          if (app->icon_name[0] == '/' && access(app->icon_name, R_OK) == 0) {
+            snprintf(icon_path, sizeof(icon_path), "%.767s", app->icon_name);
+          } else {
+            static const char *const k_dirs[] = {
+                "/usr/share/icons/hicolor/48x48/apps",
+                "/usr/share/icons/hicolor/64x64/apps",
+                "/usr/share/icons/hicolor/32x32/apps",
+                "/usr/share/icons/hicolor/24x24/apps",
+                "/usr/share/icons/hicolor/128x128/apps",
+                "/var/lib/flatpak/exports/share/icons/hicolor/48x48/apps",
+                "/var/lib/flatpak/exports/share/icons/hicolor/64x64/apps",
+                "/usr/share/pixmaps",
+                NULL};
+            static const char *const k_user_dirs[] = {
+                ".local/share/icons/hicolor/48x48/apps",
+                ".local/share/icons/hicolor/64x64/apps",
+                ".local/share/flatpak/exports/share/icons/hicolor/48x48/apps",
+                NULL};
+            static const char *const k_exts[] = {".png", ".jpg", ".bmp", "", NULL};
+            const char *home = getenv("HOME");
+            for (int d = 0; k_dirs[d] && !icon_path[0]; d++) {
+              for (int e = 0; e < 4; e++) {
+                char cand[768];
+                snprintf(cand, sizeof(cand), "%s/%.127s%s", k_dirs[d], app->icon_name, k_exts[e]);
+                if (access(cand, R_OK) == 0) {
+                  snprintf(icon_path, sizeof(icon_path), "%.767s", cand);
+                  break;
+                }
+              }
+            }
+            if (!icon_path[0] && home && home[0]) {
+              for (int ud = 0; k_user_dirs[ud] && !icon_path[0]; ud++) {
+                for (int e = 0; e < 4; e++) {
+                  char cand[768];
+                  snprintf(cand, sizeof(cand), "%.255s/%s/%.127s%s",
+                           home, k_user_dirs[ud], app->icon_name, k_exts[e]);
+                  if (access(cand, R_OK) == 0) {
+                    snprintf(icon_path, sizeof(icon_path), "%.767s", cand);
+                    break;
+                  }
+                }
+              }
+            }
+          }
+          if (icon_path[0]) {
+            uint32_t *ipix = NULL;
+            int pw = 0, ph = 0;
+            if (modernwm_img_load_scaled_argb(icon_path, 22, 22, true, false,
+                                              &ipix, &pw, &ph)) {
+              memset(app->icon_argb, 0, sizeof(app->icon_argb));
+              int ox = (24 - pw) / 2;
+              int oy = (24 - ph) / 2;
+              for (int iy = 0; iy < ph && oy + iy < 24; iy++) {
+                if (oy + iy < 0) continue;
+                for (int ix = 0; ix < pw && ox + ix < 24; ix++) {
+                  if (ox + ix < 0) continue;
+                  app->icon_argb[(oy + iy) * 24 + (ox + ix)] = ipix[(size_t)iy * (size_t)pw + (size_t)ix];
+                }
+              }
+              free(ipix);
+              app->has_icon = true;
+            }
+          }
+        }
+
+        int text_x = 46;
+        if (app->has_icon) {
+          int ix0 = 14;
+          int iy0 = ry + 10;
+          for (int iy = 0; iy < 24; iy++) {
+            for (int ix = 0; ix < 24; ix++) {
+              uint32_t ic = app->icon_argb[iy * 24 + ix];
+              uint8_t ia = (uint8_t)((ic >> 24) & 0xFFu);
+              if (ia > 8) {
+                blend_pixel_premul(px, w, h, ix0 + ix, iy0 + iy, ic, ia / 255.0);
+              }
+            }
+          }
+        } else {
+          enum modernwm_icon_kind ik = ICON_ROCKET;
+          if (strcmp(app->exec, "__MODERNWM_TUI__") == 0 ||
+              strstr(app->exec, "mwm-config-cli")) {
+            ik = ICON_SLIDERS;
+          } else if (strcmp(app->exec, "__MODERNWM_TERMINAL__") == 0 || app->terminal ||
+                     strstr(app->exec, "foot") || strstr(app->exec, "alacritty") ||
+                     strstr(app->exec, "kitty") || strstr(app->exec, "tmux")) {
+            ik = ICON_TERMINAL;
+          } else if (strstr(app->exec, "firefox") || strstr(app->exec, "chrom") ||
+                     strstr(app->exec, "brave") || strstr(app->name, "Browser")) {
+            ik = ICON_BROWSER;
+          } else if (strstr(app->exec, "nvim") || strstr(app->exec, "vim") ||
+                     strstr(app->exec, "code") || strstr(app->exec, "helix")) {
+            ik = ICON_EDITOR;
+          } else if (strstr(app->exec, "nautilus") || strstr(app->exec, "dolphin") ||
+                     strstr(app->exec, "thunar") || strstr(app->name, "File")) {
+            ik = ICON_FOLDER;
+          } else if (strstr(app->exec, "btop") || strstr(app->exec, "htop") ||
+                     strstr(app->name, "Telemetry")) {
+            ik = ICON_CPU;
+          } else if (strstr(app->name, "Shader")) {
+            ik = ICON_SPARKLES;
+          } else if (strstr(app->name, "Notes")) {
+            ik = ICON_NOTES;
+          }
+          draw_modernwm_icon(px, w, h, 26, ry + 22, ik, c_accent, c_sec, 1.0, true);
+        }
+
+        char name_short[64];
+        snprintf(name_short, sizeof(name_short), "%.50s", app->name);
+        draw_text(px, w, h, text_x, ry + 10, name_short, 1,
+                  (is_sel || is_hov) ? c_star_core : c_text, 1.0, false, false, true);
+
+        const char *exec_disp = app->exec;
+        if (strcmp(app->exec, "__MODERNWM_TERMINAL__") == 0) exec_disp = "foot -e tmux (default terminal)";
+        else if (strcmp(app->exec, "__MODERNWM_TUI__") == 0) exec_disp = "mwm-config-cli (modernwm config)";
+        const char *tag = app->terminal ? "TERM" : (app->generic[0] ? app->generic : "APP");
+
+        char sub_line[120];
+        snprintf(sub_line, sizeof(sub_line), "%.40s * %.20s", exec_disp, tag);
+        draw_text(px, w, h, text_x, ry + 26, sub_line, 1,
+                  c_muted, 0.92, false, false, true);
+      }
+
+      if (is_sel) {
+        draw_text(px, w, h, w - row_right_pad - 58, ry + 18, "[ENTER]", 1, c_accent, 1.0, false, false, true);
+      }
+    }
+
+    if (total_rows > max_rows) {
+      int sb_x = w - 10;
+      int sb_y = list_y + 2;
+      int sb_h = (footer_y - list_y) - 4;
+      draw_styled_rounded_rect(px, w, h, sb_x, sb_y, 6, sb_h, 3, c_void, 0.95,
+                               0, server->deco_border_style, false, l_inact_a, l_inact_b, 0.0, true);
+      int thumb_h = (sb_h * max_rows) / total_rows;
+      if (thumb_h < 20) thumb_h = 20;
+      if (thumb_h > sb_h) thumb_h = sb_h;
+      int thumb_y = sb_y + ((max_scroll > 0) ? ((sb_h - thumb_h) * start_idx) / max_scroll : 0);
+      draw_styled_rounded_rect(px, w, h, sb_x + 1, thumb_y, 4, thumb_h, 2, c_accent, 1.0,
+                               0, server->deco_border_style, true, l_col_a, l_col_b, 0.0, true);
+    }
+  }
+
+  fill_rect(px, w, h, 2, footer_y, w - 4, 1, c_border, 1.0, true);
+  fill_rect(px, w, h, 2, footer_y + 1, w - 4, h - footer_y - 3, c_panel, 0.96, true);
+  draw_text(px, w, h, 14, footer_y + 12,
+            "ENTER/CLICK: LAUNCH   WHEEL/ARROWS: SCROLL   ESC: CLOSE", 1,
+            c_muted, 0.92, false, false, true);
+  char cnt_lbl[24];
+  snprintf(cnt_lbl, sizeof(cnt_lbl), "%d APPS", filtered_count);
+  int cw = text_width_px(cnt_lbl, 1);
+  draw_text(px, w, h, w - 14 - cw, footer_y + 12, cnt_lbl, 1,
+            c_accent, 1.0, false, false, true);
+
+  mask_rounded_rect_corners(px, w, h, 1.0, 1.0, (double)(w - 2), (double)(h - 2), (double)l_round);
+  draw_styled_rounded_rect(px, w, h, 0, 0, w, h, l_round, 0, 0.0, 2,
+                           server->deco_border_style, true, l_col_a, l_col_b, 0.98, true);
+
+  apply_icc_color_transform(server, px, w, h, true);
+  wlr_scene_buffer_set_buffer(server->launcher_scene_buf, &buf->base);
+  wlr_scene_buffer_set_dest_size(server->launcher_scene_buf, w, h);
+  wlr_buffer_drop(&buf->base);
+}
+
+bool modernwm_launcher_hit_test(struct modernwm_server *server, int out_w, int out_h,
+                              double sx, double sy,
+                              const int *filtered_indices, int filtered_count,
+                              int *out_clicked_app_idx, bool *out_close_btn) {
+  *out_clicked_app_idx = -1;
+  *out_close_btn = false;
+  if (!server->launcher_open) return false;
+
+  int wx = (out_w - MODERNWM_LAUNCHER_W) / 2;
+  int wy = (out_h - MODERNWM_LAUNCHER_H) / 2;
+  if (wx < 8) wx = 8;
+  if (wy < 8) wy = 8;
+  double lx = sx - wx;
+  double ly = sy - wy;
+
+  if (lx < 0.0 || lx > MODERNWM_LAUNCHER_W || ly < 0.0 || ly > MODERNWM_LAUNCHER_H) {
+    return false;
+  }
+
+  if (lx >= MODERNWM_LAUNCHER_W - 36 && lx <= MODERNWM_LAUNCHER_W - 10 &&
+      ly >= 7.0 && ly <= 33.0) {
+    *out_close_btn = true;
+    return true;
+  }
+
+  int search_y = 39;
+  int list_y = search_y + 39;
+  int footer_y = MODERNWM_LAUNCHER_H - 32;
+  int max_rows = (footer_y - list_y) / 44;
+  if (max_rows < 1) max_rows = 1;
+
+  bool has_query = (server->launcher_query[0] != '\0');
+  int total_rows = filtered_count + (has_query ? 1 : 0);
+  int max_scroll = total_rows > max_rows ? (total_rows - max_rows) : 0;
+  int start_idx = server->launcher_scroll;
+  if (start_idx < 0) start_idx = 0;
+  if (start_idx > max_scroll) start_idx = max_scroll;
+
+  if (lx >= 2.0 && lx <= MODERNWM_LAUNCHER_W - 14 && ly >= list_y && ly < footer_y) {
+    int row = (int)((ly - list_y) / 44.0);
+    if (row >= 0 && row < max_rows) {
+      int fidx = start_idx + row;
+      if (fidx >= 0 && fidx < filtered_count) {
+        *out_clicked_app_idx = filtered_indices[fidx];
+        return true;
+      }
+      if (has_query && fidx == filtered_count) {
+        *out_clicked_app_idx = -2;
+        return true;
+      }
+    }
+  }
+
+  return true;
 }

@@ -71,7 +71,9 @@ Requires:       xdg-user-dirs
 Requires:       xdg-utils
 Requires:       desktop-file-utils
 Recommends:     mesa-vulkan-drivers
+Recommends:     modernwm-launcher = %{version}-%{release}
 Recommends:     mwm-bar = %{version}-%{release}
+Recommends:     mwm-menu = %{version}-%{release}
 Recommends:     mwm-config-cli = %{version}-%{release}
 
 %description
@@ -82,25 +84,35 @@ namespaces + Landlock LSM sandboxing (msandbox), 7 autotiling layouts, chromatic
 borders, localized backdrop blur, POSIX regex per-app window rules, built-in idle
 locking with native PAM locker (mlock), native Wayland/sd-bus notifications
 (mnotify), native screencopy screenshots (mshot), native data-control clipboard
-history (mclip), unified Polkit & Secret Service suite (waykey), and native sysfs
-backlight & D-Bus MPRIS media controls.
+history (mclip), and native sysfs backlight & D-Bus MPRIS media controls.
+
+%package -n modernwm-launcher
+Summary:        ModernWM Launcher — CLI fuzzy application launcher for ModernWM (v0.1.0)
+
+%description -n modernwm-launcher
+Zero-dependency C11 fuzzy application launcher scanning XDG .desktop entries
+and $PATH executables with interactive raw-termios UI and one-shot CLI mode.
 
 %package -n mwm-bar
-Summary:        mbar — Unified Wayland shell: status bar, system menu & app launcher (v0.1.0)
-Provides:       mwm-menu = %{version}-%{release}
-Provides:       modernwm-launcher = %{version}-%{release}
-Obsoletes:      mwm-menu < %{version}-%{release}
-Obsoletes:      modernwm-launcher < %{version}-%{release}
+Summary:        mbar — Wayland layer-shell status bar & tray for ModernWM (v0.1.0)
 Requires:       libwayland-client
 Requires:       pango
 Requires:       cairo
-Requires:       libxkbcommon
 
 %description -n mwm-bar
-Unified native Wayland layer-shell desktop shell (wlr-layer-shell-unstable-v1)
-combining the status bar, on-demand overlay system menu, and graphical/CLI fuzzy
-application launcher in a single multicall binary (mbar, with mmenu and
-modernwm-launcher compatibility symlinks).
+Lightweight Wayland layer-shell status bar (wlr-layer-shell-unstable-v1) with
+full-brightness chromatic borders, floating pill option, live workspace & sandbox
+indicators, and toggleable hardware telemetry modules.
+
+%package -n mwm-menu
+Summary:        mmenu — Wayland layer-shell system menu for ModernWM (v0.1.0)
+Requires:       libwayland-client
+Requires:       pango
+Requires:       cairo
+
+%description -n mwm-menu
+Lightweight Wayland layer-shell overlay system menu for ModernWM supporting
+workspace switching, layout cycling, ModernWM Launcher, and ModernWM Configuration.
 
 %package -n mwm-config-cli
 Summary:        ModernWM Configuration — Native Wayland GUI & CLI configurator (v0.1.0)
@@ -171,7 +183,12 @@ fi
 
 %post -n mwm-bar
 if command -v restorecon >/dev/null 2>&1; then
-  restorecon -F %{_bindir}/mbar %{_bindir}/mmenu %{_bindir}/modernwm-launcher >/dev/null 2>&1 || :
+  restorecon -F %{_bindir}/mbar >/dev/null 2>&1 || :
+fi
+
+%post -n mwm-menu
+if command -v restorecon >/dev/null 2>&1; then
+  restorecon -F %{_bindir}/mmenu >/dev/null 2>&1 || :
 fi
 
 %post -n mwm-config-cli
@@ -179,10 +196,14 @@ if command -v restorecon >/dev/null 2>&1; then
   restorecon -F %{_bindir}/mwm-config-cli >/dev/null 2>&1 || :
 fi
 
+%files -n modernwm-launcher
+%{_bindir}/modernwm-launcher
+
 %files -n mwm-bar
 %{_bindir}/mbar
+
+%files -n mwm-menu
 %{_bindir}/mmenu
-%{_bindir}/modernwm-launcher
 
 %files -n mwm-config-cli
 %{_bindir}/mwm-config-cli

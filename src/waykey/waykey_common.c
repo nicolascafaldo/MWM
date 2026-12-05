@@ -57,7 +57,7 @@ void waykey_unlock_mem(void *ptr, size_t len) {
 bool waykey_validate_collection_name(const char *name) {
   if (!name || !name[0]) return false;
   size_t len = strlen(name);
-  if (len > 64) return false;
+  if (len == 0 || len > 64) return false;
   for (size_t i = 0; i < len; i++) {
     unsigned char c = (unsigned char)name[i];
     if (!(isalnum(c) || c == '_' || c == '-')) {
@@ -72,8 +72,6 @@ bool waykey_ensure_private_dir(const char *path, uid_t expected_uid) {
   if (mkdir(path, 0700) != 0 && errno != EEXIST) {
     return false;
   }
-  struct stat lst;
-  if (lstat(path, &lst) != 0 || !S_ISDIR(lst.st_mode)) return false;
   int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return false;
 
@@ -82,16 +80,15 @@ bool waykey_ensure_private_dir(const char *path, uid_t expected_uid) {
     close(fd);
     return false;
   }
-  if (st.st_uid != expected_uid) {
-    if (geteuid() != 0) {
-      close(fd);
-      return false;
-    }
+  if (geteuid() == 0 && st.st_uid != expected_uid) {
     struct passwd *pw = getpwuid(expected_uid);
     if (!pw || fchown(fd, pw->pw_uid, pw->pw_gid) != 0) {
       close(fd);
       return false;
     }
+  } else if (st.st_uid != expected_uid && geteuid() != 0) {
+    close(fd);
+    return false;
   }
   if (fchmod(fd, 0700) != 0) {
     close(fd);
@@ -130,7 +127,7 @@ static bool mkdir_p_private(const char *path, mode_t mode) {
   if (!path || path[0] != '/') return false;
   char tmp[512];
   size_t len = strlen(path);
-  if (len >= sizeof(tmp)) return false;
+  if (len == 0 || len >= sizeof(tmp)) return false;
   memcpy(tmp, path, len + 1);
 
   for (size_t i = 1; i < len; i++) {
@@ -149,8 +146,6 @@ static bool mkdir_p_private(const char *path, mode_t mode) {
   if (mkdir(tmp, mode) != 0 && errno != EEXIST) {
     return false;
   }
-  struct stat lst;
-  if (lstat(tmp, &lst) != 0 || !S_ISDIR(lst.st_mode)) return false;
   int fd = open(tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return false;
   struct stat st;
@@ -340,7 +335,6 @@ bool waykey_is_pid_sandboxed(pid_t pid) {
 }
 
 bool waykey_write_all_fd(int fd, const void *buf, size_t len, int timeout_ms) {
-  if (fd < 0 || (len > 0 && !buf)) return false;
   const uint8_t *p = (const uint8_t *)buf;
   size_t off = 0;
   int64_t deadline = (timeout_ms >= 0) ? (wk_now_ms() + (int64_t)timeout_ms) : 0;
@@ -371,7 +365,6 @@ bool waykey_write_all_fd(int fd, const void *buf, size_t len, int timeout_ms) {
 }
 
 bool waykey_read_all_fd(int fd, void *buf, size_t len, int timeout_ms) {
-  if (fd < 0 || (len > 0 && !buf)) return false;
   uint8_t *p = (uint8_t *)buf;
   size_t off = 0;
   int64_t deadline = (timeout_ms >= 0) ? (wk_now_ms() + (int64_t)timeout_ms) : 0;
@@ -413,9 +406,7 @@ WaykeyCtrlStatus waykey_ctrl_request(uid_t target_uid,
                                      int timeout_ms) {
   if (resp_out) *resp_out = NULL;
   if (resp_len_out) *resp_len_out = 0;
-  if (payload_len > WAYKEY_MAX_CTRL_FRAME || (payload_len > 0 && !payload)) {
-    return WAYKEY_CTRL_ERR_INVALID;
-  }
+  if (payload_len > WAYKEY_MAX_CTRL_FRAME) return WAYKEY_CTRL_ERR_INVALID;
 
   char sock_path[256];
   if (!waykey_get_control_socket_path(target_uid, sock_path, sizeof(sock_path))) {
@@ -540,13 +531,6 @@ WaykeyCtrlStatus waykey_ctrl_unlock(uid_t target_uid, const char *collection,
   return st;
 }
 
-static bool wk_env_val_safe(const char *v) {
-  for (const char *p = v; *p; p++) {
-    if (*p == '\n' || *p == '\r') return false;
-  }
-  return true;
-}
-
 WaykeyCtrlStatus waykey_ctrl_sync_env(uid_t target_uid,
                                       const char *wayland_display,
                                       const char *dbus_addr,
@@ -555,22 +539,16 @@ WaykeyCtrlStatus waykey_ctrl_sync_env(uid_t target_uid,
   size_t pos = 0;
   buf[0] = '\0';
   if (wayland_display && wayland_display[0]) {
-    if (!wk_env_val_safe(wayland_display)) return WAYKEY_CTRL_ERR_INVALID;
     int n = snprintf(buf + pos, sizeof(buf) - pos, "WAYLAND_DISPLAY=%s\n", wayland_display);
-    if (n <= 0 || pos + (size_t)n >= sizeof(buf)) return WAYKEY_CTRL_ERR_INVALID;
-    pos += (size_t)n;
+    if (n > 0 && pos + (size_t)n < sizeof(buf)) pos += (size_t)n;
   }
   if (dbus_addr && dbus_addr[0]) {
-    if (!wk_env_val_safe(dbus_addr)) return WAYKEY_CTRL_ERR_INVALID;
     int n = snprintf(buf + pos, sizeof(buf) - pos, "DBUS_SESSION_BUS_ADDRESS=%s\n", dbus_addr);
-    if (n <= 0 || pos + (size_t)n >= sizeof(buf)) return WAYKEY_CTRL_ERR_INVALID;
-    pos += (size_t)n;
+    if (n > 0 && pos + (size_t)n < sizeof(buf)) pos += (size_t)n;
   }
   if (session_id && session_id[0]) {
-    if (!wk_env_val_safe(session_id)) return WAYKEY_CTRL_ERR_INVALID;
     int n = snprintf(buf + pos, sizeof(buf) - pos, "XDG_SESSION_ID=%s\n", session_id);
-    if (n <= 0 || pos + (size_t)n >= sizeof(buf)) return WAYKEY_CTRL_ERR_INVALID;
-    pos += (size_t)n;
+    if (n > 0 && pos + (size_t)n < sizeof(buf)) pos += (size_t)n;
   }
   if (pos == 0) return WAYKEY_CTRL_ERR_INVALID;
   return waykey_ctrl_request(target_uid, WAYKEY_CTRL_SYNC_ENV, buf, pos, NULL, NULL, 2000);

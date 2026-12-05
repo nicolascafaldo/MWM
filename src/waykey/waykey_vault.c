@@ -398,11 +398,10 @@ static bool wkbuf_put_u64(WkBuf *b, uint64_t v) {
 }
 
 static bool wkbuf_put_bytes(WkBuf *b, const void *src, size_t n) {
-  if (!wkbuf_grow(b, 4)) return false;
-  if (n > 0 && !wkbuf_grow(b, 4 + n)) return false;
-  put_be32(b->data + b->len, (uint32_t)n);
-  b->len += 4;
+  if (n > 0xFFFFFFFFU) return false;
+  if (!wkbuf_put_u32(b, (uint32_t)n)) return false;
   if (n == 0) return true;
+  if (!wkbuf_grow(b, n)) return false;
   memcpy(b->data + b->len, src, n);
   b->len += n;
   return true;
@@ -691,8 +690,9 @@ bool waykey_vault_save(WaykeyVault *v) {
     free(cipher);
     return false;
   }
-  bool write_ok = fchmod(fd, 0600) == 0 &&
-                  waykey_write_all_fd(fd, hdr, sizeof(hdr), -1) &&
+  (void)fchmod(fd, 0600);
+
+  bool write_ok = waykey_write_all_fd(fd, hdr, sizeof(hdr), -1) &&
                   (plain_len == 0 || waykey_write_all_fd(fd, cipher, plain_len, -1)) &&
                   waykey_write_all_fd(fd, tag, sizeof(tag), -1) &&
                   fsync(fd) == 0;
@@ -977,8 +977,7 @@ uint64_t waykey_vault_put_item(WaykeyVault *v,
                                const uint8_t *secret,
                                size_t secret_len,
                                bool replace) {
-  if (!v || !v->unlocked || secret_len > WAYKEY_MAX_SECRET_LEN ||
-      (secret_len > 0 && !secret) || n_attrs > WAYKEY_VAULT_MAX_ATTRS) {
+  if (!v || !v->unlocked || secret_len > WAYKEY_MAX_SECRET_LEN || n_attrs > WAYKEY_VAULT_MAX_ATTRS) {
     return 0;
   }
   if (!vault_str_fits(label, 512) || !vault_str_fits(type, 256) ||
@@ -1091,10 +1090,7 @@ uint64_t waykey_vault_put_item(WaykeyVault *v,
 bool waykey_vault_set_item_secret(WaykeyVault *v, uint64_t id,
                                   const uint8_t *secret, size_t secret_len,
                                   const char *content_type) {
-  if (!v || !v->unlocked || secret_len > WAYKEY_MAX_SECRET_LEN ||
-      (secret_len > 0 && !secret) || !vault_str_fits(content_type, 128)) {
-    return false;
-  }
+  if (!v || !v->unlocked || secret_len > WAYKEY_MAX_SECRET_LEN) return false;
   WaykeyItem *it = waykey_vault_find_by_id(v, id);
   if (!it) return false;
 
@@ -1168,7 +1164,7 @@ bool waykey_vault_set_label(WaykeyVault *v, const char *label) {
 }
 
 bool waykey_vault_set_item_label(WaykeyVault *v, uint64_t id, const char *label) {
-  if (!v || !v->unlocked || !label || !vault_str_fits(label, 512)) return false;
+  if (!v || !v->unlocked || !label) return false;
   WaykeyItem *it = waykey_vault_find_by_id(v, id);
   if (!it) return false;
   char *nl = wk_dupstr(label[0] ? label : "Secret");

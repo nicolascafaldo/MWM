@@ -1,7 +1,7 @@
 #ifndef MWM_IPC_PROTO_H
 #define MWM_IPC_PROTO_H
 
-#include "modernwm-common.h"
+#include "mwm_error.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -69,12 +69,6 @@ MwmErr mwm_ipc_parse_request(const char *raw, size_t raw_len, MwmIpcRequest *out
 MwmErr mwm_ipc_verify_peer_uid(int client_fd, uid_t expected_uid, pid_t *out_pid);
 MwmErr mwm_ipc_read_bounded(int fd, char *buf, size_t cap, int timeout_ms, size_t *out_len);
 MwmErr mwm_ipc_write_all(int fd, const char *buf, size_t len);
-
-/* Shared compositor IPC client helpers (replaces per-client hand-rolled socket code) */
-bool mwm_ipc_find_socket(char *out, size_t cap);
-MwmErr mwm_ipc_client_call_path(const char *sock_path, const char *cmd,
-                                char *reply_out, size_t reply_cap, int timeout_ms);
-MwmErr mwm_ipc_client_call(const char *cmd, char *reply_out, size_t reply_cap, int timeout_ms);
 
 #ifdef __cplusplus
 }

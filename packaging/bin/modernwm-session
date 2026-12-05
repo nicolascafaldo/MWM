@@ -1,7 +1,147 @@
 #!/usr/bin/env bash
-# ModernWM Wayland Display-Manager Session Entry (delegates to modernwm --session)
-SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -x "$SELF_DIR/modernwm" ]; then
-  exec "$SELF_DIR/modernwm" --session "$@"
+set -u
+
+# ModernWM Wayland Display-Manager Session Entry (SDDM / GDM / greetd / seatd)
+umask 022
+if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+  cd "$HOME" 2>/dev/null || true
 fi
-exec modernwm --session "$@"
+
+# Capture stdout/stderr to a persistent log when launched non-interactively
+# (e.g. from SDDM/GDM/greetd) so startup crashes or DRM errors are always inspectable.
+LOG_FILE=""
+if [ ! -t 1 ] && [ ! -t 2 ]; then
+  # Never fall back to a predictable path under /tmp when HOME is unset.
+  STATE_DIR=""
+  if [ -n "${XDG_STATE_HOME:-}" ]; then
+    STATE_DIR="$XDG_STATE_HOME/modernwm"
+  elif [ -n "${HOME:-}" ]; then
+    STATE_DIR="$HOME/.local/state/modernwm"
+  fi
+  if [ -n "$STATE_DIR" ] && mkdir -p "$STATE_DIR" 2>/dev/null; then
+    LOG_FILE="$STATE_DIR/session.log"
+    # Refuse to write through a symlink planted at the log path.
+    if [ -L "$LOG_FILE" ]; then
+      rm -f "$LOG_FILE" 2>/dev/null || LOG_FILE=""
+    fi
+    if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ ! -L "${LOG_FILE%.log}.prev.log" ]; then
+      mv -f "$LOG_FILE" "${LOG_FILE%.log}.prev.log" 2>/dev/null || true
+    fi
+  else
+    LOG_FILE="$(mktemp "/tmp/modernwm-session-$(id -u).XXXXXX.log" 2>/dev/null || true)"
+    [ -n "$LOG_FILE" ] && chmod 0600 "$LOG_FILE" 2>/dev/null || true
+  fi
+  if [ -n "$LOG_FILE" ]; then
+    exec >"$LOG_FILE" 2>&1 || true
+  fi
+  echo "[modernwm-session] starting at $(date -Is 2>/dev/null || date) pid=$$ uid=$(id -u) tty=$(tty 2>/dev/null || echo none)"
+fi
+
+export XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+if command -v xdg-user-dirs-update >/dev/null 2>&1; then
+  xdg-user-dirs-update >/dev/null 2>&1 || true
+fi
+
+ensure_xdg_runtime_dir() {
+  local uid_num rt_dir
+  uid_num="$(id -u)"
+  rt_dir="${XDG_RUNTIME_DIR:-}"
+  if [ -n "$rt_dir" ] && [ -d "$rt_dir" ] && [ -O "$rt_dir" ]; then
+    chmod 0700 "$rt_dir" 2>/dev/null || true
+    export XDG_RUNTIME_DIR="$rt_dir"
+    return 0
+  fi
+  if [ -d "/run/user/$uid_num" ] && [ -O "/run/user/$uid_num" ]; then
+    chmod 0700 "/run/user/$uid_num" 2>/dev/null || true
+    export XDG_RUNTIME_DIR="/run/user/$uid_num"
+    return 0
+  fi
+  if mkdir -p "/run/user/$uid_num" 2>/dev/null && chmod 0700 "/run/user/$uid_num" 2>/dev/null; then
+    export XDG_RUNTIME_DIR="/run/user/$uid_num"
+    return 0
+  fi
+  rt_dir="$(mktemp -d "/tmp/modernwm-runtime-${uid_num}.XXXXXX" 2>/dev/null || true)"
+  if [ -n "$rt_dir" ]; then
+    chmod 0700 "$rt_dir" 2>/dev/null || true
+    export XDG_RUNTIME_DIR="$rt_dir"
+    TMP_RUNTIME_DIR="$rt_dir"   # removed on exit (see end of script)
+  fi
+}
+TMP_RUNTIME_DIR=""
+
+ensure_xdg_runtime_dir
+
+case "${WLR_BACKENDS:-}" in
+  wayland|x11) ;;
+  *) unset WAYLAND_DISPLAY DISPLAY XAUTHORITY ;;
+esac
+
+export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-ModernWM:wlroots}"
+export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-ModernWM}"
+export XDG_SESSION_TYPE=wayland
+export MOZ_ENABLE_WAYLAND=1
+export GDK_BACKEND="${GDK_BACKEND:-wayland,x11,*}"
+export CLUTTER_BACKEND="${CLUTTER_BACKEND:-wayland}"
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-auto}"
+export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland,x11}"
+export _JAVA_AWT_WM_NONREPARENTING=1
+export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
+export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
+
+COMP_BIN="/usr/bin/modernwm-compositor"
+if command -v modernwm-compositor >/dev/null 2>&1; then
+  COMP_BIN="$(command -v modernwm-compositor)"
+fi
+
+if [ ! -x "$COMP_BIN" ]; then
+  echo "[modernwm-session:error] compositor binary not found or not executable: $COMP_BIN" >&2
+  exit 127
+fi
+
+if [ -z "${XDG_MENU_PREFIX:-}" ] && [ -f "/etc/xdg/menus/plasma-applications.menu" ]; then
+  export XDG_MENU_PREFIX="plasma-"
+fi
+
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
+  export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
+fi
+
+# Export control socket path for waykeyd; modernwm-compositor starts and syncs waykeyd
+# AFTER WAYLAND_DISPLAY, DISPLAY, and DBUS_SESSION_BUS_ADDRESS are active so Polkit
+# dialogs and Secret Service prompts can always connect to the live Wayland session.
+if command -v waykeyd >/dev/null 2>&1; then
+  export WAYKEY_CONTROL_SOCK="${XDG_RUNTIME_DIR}/waykey/control.sock"
+fi
+
+RUN_CMD=("$COMP_BIN" "$@")
+if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then
+  RUN_CMD=(dbus-run-session -- "${RUN_CMD[@]}")
+fi
+
+if [ -n "$LOG_FILE" ]; then
+  echo "[modernwm-session] env: XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-} XDG_SESSION_ID=${XDG_SESSION_ID:-} XDG_SEAT=${XDG_SEAT:-} XDG_VTNR=${XDG_VTNR:-} DBUS=${DBUS_SESSION_BUS_ADDRESS:+set} WLR_BACKENDS=${WLR_BACKENDS:-auto} WLR_RENDERER=${WLR_RENDERER:-auto}"
+  echo "[modernwm-session] exec: ${RUN_CMD[*]}"
+fi
+
+if [ -z "${MODERNWM_INHIBITED:-}" ] && [ "${WLR_BACKENDS:-}" != "headless" ] && \
+   command -v systemd-inhibit >/dev/null 2>&1 && systemd-inhibit --what=idle true >/dev/null 2>&1; then
+  export MODERNWM_INHIBITED=1
+  RUN_CMD=(systemd-inhibit --who=ModernWM --why="ModernWM manages idle & lock" --what=idle --mode=block "${RUN_CMD[@]}")
+fi
+
+if [ -n "$TMP_RUNTIME_DIR" ]; then
+  # exec would skip cleanup of the temporary runtime dir; run as a child instead.
+  trap 'rm -rf -- "$TMP_RUNTIME_DIR"' EXIT
+  trap 'exit 143' TERM
+  trap 'exit 130' INT HUP
+fi
+
+if [ -n "$LOG_FILE" ] || [ -n "$TMP_RUNTIME_DIR" ]; then
+  "${RUN_CMD[@]}"
+  RC=$?
+  [ -n "$LOG_FILE" ] && echo "[modernwm-session] compositor exited with status $RC at $(date -Is 2>/dev/null || date)"
+  exit "$RC"
+fi
+
+exec "${RUN_CMD[@]}"

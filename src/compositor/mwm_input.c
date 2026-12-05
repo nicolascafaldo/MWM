@@ -43,13 +43,13 @@ void cycle_tiling_layout(struct modernwm_server *server) {
     }
   }
   server->monocle_fullscreen = false;
-  arrange_tiled_planets(server);
+  arrange_tiled_windows(server);
   wake_compositor_loop(server);
 }
 
 /* Hardened force-kill. Never kill our own PID; verify process ownership;
  * never trust client-controlled _NET_WM_PID for XWayland SIGKILL. */
-static void planet_force_kill(struct modernwm_planet *target) {
+static void window_force_kill(struct modernwm_window *target) {
   if (!target) return;
 #ifdef MODERNWM_HAS_XWAYLAND
   if (target->is_xwayland) {
@@ -57,7 +57,7 @@ static void planet_force_kill(struct modernwm_planet *target) {
     if (target->xwayland_surface) {
       wlr_xwayland_surface_close(target->xwayland_surface);
     }
-    planet_send_close(target);
+    window_send_close(target);
     return;
   }
 #endif
@@ -89,7 +89,7 @@ static void planet_force_kill(struct modernwm_planet *target) {
   }
 
   if (safe && kill(pid, SIGKILL) == 0) return;
-  planet_send_close(target);
+  window_send_close(target);
 }
 
 static bool handle_compositor_keybinding(struct modernwm_server *server,
@@ -184,22 +184,26 @@ static bool handle_compositor_keybinding(struct modernwm_server *server,
     return true;
   }
   if (matches_keybind_spec(modifiers, sym, &server->kb_terminal)) {
+    close_overlays(server);
     spawn_default_terminal_ws(server);
     return true;
   }
   if (matches_keybind_spec(modifiers, sym, &server->kb_browser)) {
+    close_overlays(server);
     spawn_default_browser_ws(server);
     return true;
   }
   if (matches_keybind_spec(modifiers, sym, &server->kb_file_manager)) {
+    close_overlays(server);
     spawn_default_file_manager_ws(server);
     return true;
   }
   if (matches_keybind_spec(modifiers, sym, &server->kb_launcher)) {
-    open_launcher(server);
+    toggle_launcher(server);
     return true;
   }
   if (matches_keybind_spec(modifiers, sym, &server->kb_config_tui)) {
+    close_overlays(server);
     launch_config_tui();
     return true;
   }
@@ -230,24 +234,24 @@ static bool handle_compositor_keybinding(struct modernwm_server *server,
     return true;
   }
   if (matches_keybind_spec(modifiers, sym, &server->kb_toggle_floating)) {
-    if (server->focused_planet) {
-      server->focused_planet->is_floating = !server->focused_planet->is_floating;
-      arrange_tiled_planets(server);
+    if (server->focused_window) {
+      server->focused_window->is_floating = !server->focused_window->is_floating;
+      arrange_tiled_windows(server);
       wake_compositor_loop(server);
     }
     return true;
   }
   if (matches_keybind_spec(modifiers, sym, &server->kb_fullscreen)) {
     server->monocle_fullscreen = !server->monocle_fullscreen;
-    arrange_tiled_planets(server);
+    arrange_tiled_windows(server);
     wake_compositor_loop(server);
     return true;
   }
   if (matches_keybind_spec(modifiers, sym, &server->kb_kill_active)) {
-    struct modernwm_planet *target = server->focused_planet;
+    struct modernwm_window *target = server->focused_window;
     if (!target) {
-      struct modernwm_planet *p;
-      wl_list_for_each(p, &server->planets, link) {
+      struct modernwm_window *p;
+      wl_list_for_each(p, &server->windows, link) {
         if (p->mapped && !p->is_override_redirect &&
             p->workspace_idx == server->active_workspace_idx) {
           target = p;
@@ -256,7 +260,7 @@ static bool handle_compositor_keybinding(struct modernwm_server *server,
       }
     }
     if (target) {
-      planet_send_close(target);
+      window_send_close(target);
     }
     return true;
   }
@@ -264,6 +268,7 @@ static bool handle_compositor_keybinding(struct modernwm_server *server,
   for (int i = 0; i < server->custom_bind_count; i++) {
     if (server->custom_binds[i].command[0] != '\0' &&
         matches_keybind_spec(modifiers, sym, &server->custom_binds[i].spec)) {
+      close_overlays(server);
       spawn_in_active_workspace(server, server->custom_binds[i].command);
       return true;
     }
@@ -285,10 +290,10 @@ static bool handle_compositor_keybinding(struct modernwm_server *server,
     return true;
   }
   if (shift && (sym == XKB_KEY_k || sym == XKB_KEY_K || sym == XKB_KEY_q || sym == XKB_KEY_Q)) {
-    struct modernwm_planet *target = server->focused_planet;
+    struct modernwm_window *target = server->focused_window;
     if (!target) {
-      struct modernwm_planet *p;
-      wl_list_for_each(p, &server->planets, link) {
+      struct modernwm_window *p;
+      wl_list_for_each(p, &server->windows, link) {
         if (p->mapped && !p->is_override_redirect &&
             p->workspace_idx == server->active_workspace_idx) {
           target = p;
@@ -297,18 +302,18 @@ static bool handle_compositor_keybinding(struct modernwm_server *server,
       }
     }
     if (target) {
-      planet_force_kill(target);
+      window_force_kill(target);
     }
     return true;
   }
   if (shift && (sym == XKB_KEY_H || sym == XKB_KEY_h || sym == XKB_KEY_Left)) {
     server->master_ratio = fmax(0.25, server->master_ratio - 0.04);
-    arrange_tiled_planets(server);
+    arrange_tiled_windows(server);
     return true;
   }
   if (shift && (sym == XKB_KEY_L || sym == XKB_KEY_l || sym == XKB_KEY_Right)) {
     server->master_ratio = fmin(0.80, server->master_ratio + 0.04);
-    arrange_tiled_planets(server);
+    arrange_tiled_windows(server);
     return true;
   }
   if (sym == XKB_KEY_Left || sym == XKB_KEY_h || sym == XKB_KEY_Up || sym == XKB_KEY_k) {
@@ -340,6 +345,7 @@ static bool handle_compositor_keybinding(struct modernwm_server *server,
       }
     }
     if (move_idx >= 0 && move_idx < server->workspace_count) {
+      close_overlays(server);
       move_focused_to_workspace(server, move_idx);
       return true;
     }
@@ -348,11 +354,58 @@ static bool handle_compositor_keybinding(struct modernwm_server *server,
   if (sym >= XKB_KEY_1 && sym <= XKB_KEY_9) {
     int idx = (int)(sym - XKB_KEY_1);
     if (idx < server->workspace_count) {
+      close_overlays(server);
       switch_to_workspace(server, idx);
       return true;
     }
   }
   return false;
+}
+
+static void execute_xp_menu_action(struct modernwm_server *server,
+                                   enum modernwm_xp_menu_action act, int arg) {
+  switch (act) {
+    case MODERNWM_XP_CLOSE:
+      close_overlays(server);
+      break;
+    case MODERNWM_XP_LAUNCHER:
+      open_launcher(server);
+      break;
+    case MODERNWM_XP_TERMINAL:
+      close_overlays(server);
+      spawn_default_terminal_ws(server);
+      break;
+    case MODERNWM_XP_BROWSER:
+      close_overlays(server);
+      spawn_default_browser_ws(server);
+      break;
+    case MODERNWM_XP_FILES:
+      close_overlays(server);
+      spawn_default_file_manager_ws(server);
+      break;
+    case MODERNWM_XP_TUI:
+      close_overlays(server);
+      launch_config_tui();
+      break;
+    case MODERNWM_XP_CYCLE_LAYOUT:
+      close_overlays(server);
+      cycle_tiling_layout(server);
+      break;
+    case MODERNWM_XP_RELOAD:
+      close_overlays(server);
+      ensure_user_config_and_load(server, true);
+      break;
+    case MODERNWM_XP_WORKSPACE:
+      close_overlays(server);
+      if (arg >= 0) switch_to_workspace(server, arg);
+      break;
+    case MODERNWM_XP_EXIT:
+      wl_display_terminate(server->wl_display);
+      break;
+    case MODERNWM_XP_NONE:
+    default:
+      break;
+  }
 }
 
 static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) {
@@ -427,6 +480,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
   bool alt = (mods & WLR_MODIFIER_ALT) != 0;
   bool shift = (mods & WLR_MODIFIER_SHIFT) != 0;
   bool ctrl = (mods & WLR_MODIFIER_CTRL) != 0;
+  bool super = (mods & WLR_MODIFIER_LOGO) != 0;
 
   if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
     /* Always honor VT switching (Ctrl+Alt+F1..F12) and compositor quit shortcuts */
@@ -465,9 +519,155 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
   }
 
   if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
-    /* Always honor screen lock shortcut regardless of focused surface */
+    /* Always honor screen lock shortcut even while launcher or system menu is open */
     if (key_matches_lock_shortcut(server, mods, syms, nsyms, raw_syms, nraw)) {
       lock_session_now(server);
+      return;
+    }
+    if (server->launcher_open) {
+      int filtered[MODERNWM_MAX_APPS];
+      int fcount = filter_launcher_apps(server, filtered, MODERNWM_MAX_APPS);
+      bool has_query = (server->launcher_query[0] != '\0');
+      int total_rows = fcount + (has_query ? 1 : 0);
+      int list_y = 39 + 39;
+      int max_rows = (MODERNWM_LAUNCHER_H - 32 - list_y) / 44;
+      if (max_rows < 1) max_rows = 1;
+      int max_scroll = total_rows > max_rows ? (total_rows - max_rows) : 0;
+      xkb_keysym_t sym = nsyms > 0 ? syms[0] : XKB_KEY_NoSymbol;
+
+      if (sym == XKB_KEY_Escape || matches_keybind_spec(mods, sym, &server->kb_launcher)) {
+        close_overlays(server);
+      } else if (sym == XKB_KEY_Up) {
+        if (server->launcher_selected > 0) {
+          server->launcher_selected--;
+          if (server->launcher_selected < server->launcher_scroll) {
+            server->launcher_scroll = server->launcher_selected;
+          }
+          server->launcher_dirty = true;
+          wake_compositor_loop(server);
+        }
+      } else if (sym == XKB_KEY_Down) {
+        if (server->launcher_selected + 1 < total_rows) {
+          server->launcher_selected++;
+          if (server->launcher_selected >= server->launcher_scroll + max_rows) {
+            server->launcher_scroll = server->launcher_selected - max_rows + 1;
+          }
+          if (server->launcher_scroll > max_scroll) server->launcher_scroll = max_scroll;
+          server->launcher_dirty = true;
+          wake_compositor_loop(server);
+        }
+      } else if (sym == XKB_KEY_Page_Up) {
+        int next = server->launcher_selected - max_rows;
+        if (next < 0) next = 0;
+        if (next != server->launcher_selected) {
+          server->launcher_selected = next;
+          if (server->launcher_selected < server->launcher_scroll) {
+            server->launcher_scroll = server->launcher_selected;
+          }
+          server->launcher_dirty = true;
+          wake_compositor_loop(server);
+        }
+      } else if (sym == XKB_KEY_Page_Down && total_rows > 0) {
+        int next = server->launcher_selected + max_rows;
+        if (next >= total_rows) next = total_rows - 1;
+        if (next != server->launcher_selected) {
+          server->launcher_selected = next;
+          if (server->launcher_selected >= server->launcher_scroll + max_rows) {
+            server->launcher_scroll = server->launcher_selected - max_rows + 1;
+          }
+          if (server->launcher_scroll > max_scroll) server->launcher_scroll = max_scroll;
+          server->launcher_dirty = true;
+          wake_compositor_loop(server);
+        }
+      } else if (sym == XKB_KEY_Home && total_rows > 0) {
+        server->launcher_selected = 0;
+        server->launcher_scroll = 0;
+        server->launcher_dirty = true;
+        wake_compositor_loop(server);
+      } else if (sym == XKB_KEY_End && total_rows > 0) {
+        server->launcher_selected = total_rows - 1;
+        server->launcher_scroll = max_scroll;
+        server->launcher_dirty = true;
+        wake_compositor_loop(server);
+      } else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+        int sel = server->launcher_selected;
+        if (sel < 0) sel = 0;
+        if (sel < fcount) {
+          launch_app_entry(server, &server->launcher_apps[filtered[sel]]);
+        } else if (has_query) {
+          char custom_cmd[128];
+          snprintf(custom_cmd, sizeof(custom_cmd), "%s", server->launcher_query);
+          close_overlays(server);
+          spawn_in_active_workspace(server, custom_cmd);
+        }
+      } else if (sym == XKB_KEY_BackSpace) {
+        size_t qlen = strlen(server->launcher_query);
+        if (qlen > 0) {
+          server->launcher_query[qlen - 1] = '\0';
+          server->launcher_selected = 0;
+          server->launcher_scroll = 0;
+          server->launcher_hover = -1;
+          server->launcher_dirty = true;
+          wake_compositor_loop(server);
+        }
+      } else if (!alt && !ctrl && !super) {
+        char utf8[8] = "";
+        int n = xkb_state_key_get_utf8(kb->wlr_keyboard->xkb_state, keycode, utf8, sizeof(utf8));
+        if (n == 1 && (unsigned char)utf8[0] >= 32 && (unsigned char)utf8[0] < 127) {
+          size_t qlen = strlen(server->launcher_query);
+          if (qlen + 1 < sizeof(server->launcher_query)) {
+            server->launcher_query[qlen] = utf8[0];
+            server->launcher_query[qlen + 1] = '\0';
+            server->launcher_selected = 0;
+            server->launcher_scroll = 0;
+            server->launcher_hover = -1;
+            server->launcher_dirty = true;
+            wake_compositor_loop(server);
+          }
+        }
+      }
+      return;
+    }
+
+    if (server->sys_menu_open) {
+      xkb_keysym_t sym = nsyms > 0 ? syms[0] : XKB_KEY_NoSymbol;
+      if (sym == XKB_KEY_Escape || matches_keybind_spec(mods, sym, &server->kb_system_menu)) {
+        close_overlays(server);
+        return;
+      }
+      if (alt || super || ctrl) {
+        if (!handle_compositor_keybinding(server, mods, sym) && nraw > 0) {
+          handle_compositor_keybinding(server, mods, raw_syms[0]);
+        }
+        return;
+      }
+      if (sym == XKB_KEY_Up || sym == XKB_KEY_k) {
+        server->sys_menu_hover = -1;
+        if (server->sys_menu_selected < 0) server->sys_menu_selected = 5;
+        else server->sys_menu_selected = (server->sys_menu_selected + 5) % 6;
+        server->menu_dirty = true;
+        wake_compositor_loop(server);
+        return;
+      }
+      if (sym == XKB_KEY_Down || sym == XKB_KEY_j) {
+        server->sys_menu_hover = -1;
+        if (server->sys_menu_selected < 0) server->sys_menu_selected = 0;
+        else server->sys_menu_selected = (server->sys_menu_selected + 1) % 6;
+        server->menu_dirty = true;
+        wake_compositor_loop(server);
+        return;
+      }
+      if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+        static const enum modernwm_xp_menu_action map[6] = {
+            MODERNWM_XP_LAUNCHER, MODERNWM_XP_TERMINAL, MODERNWM_XP_BROWSER,
+            MODERNWM_XP_TUI, MODERNWM_XP_FILES, MODERNWM_XP_RELOAD};
+        int idx = (server->sys_menu_hover >= 0 && server->sys_menu_hover < 6)
+                      ? server->sys_menu_hover
+                      : server->sys_menu_selected;
+        if (idx < 0 || idx >= 6) idx = 0;
+        execute_xp_menu_action(server, map[idx], -1);
+        return;
+      }
       return;
     }
 
@@ -781,10 +981,13 @@ void process_cursor_motion(struct modernwm_server *server, uint32_t time) {
     return;
   }
 
-  if (server->drag_mode == MODERNWM_DRAG_MOVE_WINDOW && server->grabbed_planet) {
-    struct modernwm_planet *gp = server->grabbed_planet;
+  struct wlr_box out_box = {0};
+  get_primary_output_box(server, &out_box, NULL);
+
+  if (server->drag_mode == MODERNWM_DRAG_MOVE_WINDOW && server->grabbed_window) {
+    struct modernwm_window *gp = server->grabbed_window;
     struct wlr_box geo = {0};
-    planet_get_box(gp, &geo);
+    window_get_box(gp, &geo);
     int nx = (int)llround(server->cursor->x - server->grab_x);
     int ny = (int)llround(server->cursor->y - server->grab_y);
     gp->is_floating = true;
@@ -793,12 +996,12 @@ void process_cursor_motion(struct modernwm_server *server, uint32_t time) {
     gp->float_box.width = geo.width > 0 ? geo.width : gp->float_box.width;
     gp->float_box.height = geo.height > 0 ? geo.height : gp->float_box.height;
     wlr_scene_node_set_position(&gp->scene_tree->node, nx, ny);
-    arrange_tiled_planets(server);
+    arrange_tiled_windows(server);
     return;
   }
 
-  if (server->drag_mode == MODERNWM_DRAG_RESIZE_WINDOW && server->grabbed_planet) {
-    struct modernwm_planet *gp = server->grabbed_planet;
+  if (server->drag_mode == MODERNWM_DRAG_RESIZE_WINDOW && server->grabbed_window) {
+    struct modernwm_window *gp = server->grabbed_window;
     double border_x = server->cursor->x - server->grab_x;
     double border_y = server->cursor->y - server->grab_y;
     int new_left = server->grab_geobox.x;
@@ -826,9 +1029,69 @@ void process_cursor_motion(struct modernwm_server *server, uint32_t time) {
     gp->float_box.width = new_right - new_left;
     gp->float_box.height = new_bottom - new_top;
     wlr_scene_node_set_position(&gp->scene_tree->node, new_left, new_top);
-    planet_configure_box(gp, gp->float_box.x, gp->float_box.y,
+    window_configure_box(gp, gp->float_box.x, gp->float_box.y,
                          gp->float_box.width, gp->float_box.height, false);
-    arrange_tiled_planets(server);
+    arrange_tiled_windows(server);
+    return;
+  }
+
+  if (server->sys_menu_open) {
+    if (server->hud_hover_action != MODERNWM_HUD_ACT_NONE) {
+      server->hud_hover_action = MODERNWM_HUD_ACT_NONE;
+      server->hud_hover_arg = -1;
+      server->hud_dirty = true;
+      server->tooltip_dirty = true;
+    }
+    int hover = modernwm_xp_menu_hover_at(server, out_box.width, out_box.height,
+                                        server->cursor->x - out_box.x,
+                                        server->cursor->y - out_box.y);
+    if (hover != server->sys_menu_hover || server->sys_menu_selected != -1) {
+      server->sys_menu_hover = hover;
+      server->sys_menu_selected = -1;
+      server->menu_dirty = true;
+      wake_overlay_loop(server);
+    }
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+    wlr_seat_pointer_clear_focus(server->seat);
+    return;
+  }
+
+  if (server->launcher_open) {
+    if (server->hud_hover_action != MODERNWM_HUD_ACT_NONE) {
+      server->hud_hover_action = MODERNWM_HUD_ACT_NONE;
+      server->hud_hover_arg = -1;
+      server->hud_dirty = true;
+      server->tooltip_dirty = true;
+    }
+    int filtered[MODERNWM_MAX_APPS];
+    int fcount = filter_launcher_apps(server, filtered, MODERNWM_MAX_APPS);
+    int app_idx = -1;
+    bool close_btn = false;
+    int next_hover = -1;
+    if (modernwm_launcher_hit_test(server, out_box.width, out_box.height,
+                                 server->cursor->x - out_box.x,
+                                 server->cursor->y - out_box.y,
+                                 filtered, fcount, &app_idx, &close_btn)) {
+      if (close_btn) {
+        next_hover = -3;
+      } else if (app_idx == -2) {
+        next_hover = fcount;
+      } else if (app_idx >= 0) {
+        for (int i = 0; i < fcount; i++) {
+          if (filtered[i] == app_idx) {
+            next_hover = i;
+            break;
+          }
+        }
+      }
+    }
+    if (next_hover != server->launcher_hover) {
+      server->launcher_hover = next_hover;
+      server->launcher_dirty = true;
+      wake_overlay_loop(server);
+    }
+    wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+    wlr_seat_pointer_clear_focus(server->seat);
     return;
   }
 
@@ -841,28 +1104,68 @@ void process_cursor_motion(struct modernwm_server *server, uint32_t time) {
 
   double sx = 0.0, sy = 0.0;
   struct wlr_surface *surface = NULL;
-  struct modernwm_planet *planet = NULL;
+  struct modernwm_window *window = NULL;
   struct modernwm_layer_surface *layer = NULL;
   int layer_idx = -1;
   scene_surface_at(server, server->cursor->x, server->cursor->y,
-                   &surface, &planet, &layer, &layer_idx, &sx, &sy);
+                   &surface, &window, &layer, &layer_idx, &sx, &sy);
 
-  struct modernwm_planet *next_hover_planet = (planet && !planet->is_override_redirect) ? planet : NULL;
-  if (next_hover_planet != server->hovered_planet) {
-    server->hovered_planet = next_hover_planet;
-    if (!has_client_drag && next_hover_planet && next_hover_planet != server->focused_planet &&
+  bool above_hud_layer = (surface && layer &&
+                          (layer_idx == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ||
+                           layer_idx == ZWLR_LAYER_SHELL_V1_LAYER_TOP));
+  bool show_hud = server->status_bar_enabled && !server->external_mbar_mapped &&
+                  !server->monocle_fullscreen;
+
+  if (!has_client_drag && !above_hud_layer && show_hud && server->drag_mode == MODERNWM_DRAG_NONE) {
+    enum modernwm_hud_action hud_act = MODERNWM_HUD_ACT_NONE;
+    int hud_arg = -1;
+    if (modernwm_hud_hit_test(server, out_box.width, out_box.height,
+                            server->cursor->x - out_box.x,
+                            server->cursor->y - out_box.y,
+                            &hud_act, &hud_arg)) {
+      if ((int)hud_act != server->hud_hover_action || hud_arg != server->hud_hover_arg) {
+        server->hud_hover_action = (int)hud_act;
+        server->hud_hover_arg = hud_arg;
+        server->hud_dirty = true;
+        server->tooltip_dirty = true;
+        if (hud_act == MODERNWM_HUD_ACT_GPU) {
+          server->metrics.last_poll_ms = 0;
+          server->last_gpu_sysfs_ms = 0;
+        } else if (hud_act == MODERNWM_HUD_ACT_CPU_MEM) {
+          server->metrics.last_poll_ms = 0;
+        }
+        wake_compositor_loop(server);
+      }
+      wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+      wlr_seat_pointer_clear_focus(server->seat);
+      return;
+    }
+  }
+
+  if (server->hud_hover_action != MODERNWM_HUD_ACT_NONE) {
+    server->hud_hover_action = MODERNWM_HUD_ACT_NONE;
+    server->hud_hover_arg = -1;
+    server->hud_last_render_sec = 0;
+    server->tooltip_dirty = true;
+    wake_compositor_loop(server);
+  }
+
+  struct modernwm_window *next_hover_window = (window && !window->is_override_redirect) ? window : NULL;
+  if (next_hover_window != server->hovered_window) {
+    server->hovered_window = next_hover_window;
+    if (!has_client_drag && next_hover_window && next_hover_window != server->focused_window &&
         server->drag_mode == MODERNWM_DRAG_NONE) {
-      focus_planet(server, next_hover_planet);
+      focus_window(server, next_hover_window);
     } else {
       for (int i = 0; i < server->visible_tile_count; i++) {
-        server->visible_tiles[i].hovered = (server->visible_tiles[i].planet == server->hovered_planet);
+        server->visible_tiles[i].hovered = (server->visible_tiles[i].window == server->hovered_window);
       }
       server->win_fx_dirty = true;
       wake_compositor_loop(server);
     }
   }
 
-  if (!planet && !layer && !has_client_drag) {
+  if (!window && !layer && !has_client_drag) {
     wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
   }
   if (surface) {
@@ -908,7 +1211,7 @@ void server_cursor_motion_absolute(struct wl_listener *listener, void *data) {
 
 static void finish_window_drag(struct modernwm_server *server) {
   server->drag_mode = MODERNWM_DRAG_NONE;
-  server->grabbed_planet = NULL;
+  server->grabbed_window = NULL;
 }
 
 void server_cursor_button(struct wl_listener *listener, void *data) {
@@ -936,14 +1239,19 @@ void server_cursor_button(struct wl_listener *listener, void *data) {
     return;
   }
 
+  struct wlr_box out_box = {0};
+  get_primary_output_box(server, &out_box, NULL);
+  double local_cx = server->cursor->x - out_box.x;
+  double local_cy = server->cursor->y - out_box.y;
+
   /* Overlay / Top layer surfaces (e.g. mbar, slurp, notifications) handle pointer clicks first */
   double lyr_sx = 0.0, lyr_sy = 0.0;
   struct wlr_surface *lyr_surf = NULL;
-  struct modernwm_planet *hit_planet = NULL;
+  struct modernwm_window *hit_window = NULL;
   struct modernwm_layer_surface *hit_layer = NULL;
   int hit_layer_idx = -1;
   scene_surface_at(server, server->cursor->x, server->cursor->y,
-                   &lyr_surf, &hit_planet, &hit_layer, &hit_layer_idx,
+                   &lyr_surf, &hit_window, &hit_layer, &hit_layer_idx,
                    &lyr_sx, &lyr_sy);
   if (hit_layer && (hit_layer_idx == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY ||
                     hit_layer_idx == ZWLR_LAYER_SHELL_V1_LAYER_TOP)) {
@@ -960,24 +1268,159 @@ void server_cursor_button(struct wl_listener *listener, void *data) {
     return;
   }
 
+  /* Clicks on open Built-in Application Launcher */
+  if (event->button == BTN_LEFT && server->launcher_open) {
+    int filtered[MODERNWM_MAX_APPS];
+    int fcount = filter_launcher_apps(server, filtered, MODERNWM_MAX_APPS);
+    int app_idx = -1;
+    bool close_btn = false;
+    if (modernwm_launcher_hit_test(server, out_box.width, out_box.height,
+                                 local_cx, local_cy,
+                                 filtered, fcount, &app_idx, &close_btn)) {
+      if (close_btn) {
+        close_overlays(server);
+      } else if (app_idx == -2 && server->launcher_query[0] != '\0') {
+        char custom_cmd[128];
+        snprintf(custom_cmd, sizeof(custom_cmd), "%s", server->launcher_query);
+        close_overlays(server);
+        spawn_in_active_workspace(server, custom_cmd);
+      } else if (app_idx >= 0) {
+        launch_app_entry(server, &server->launcher_apps[app_idx]);
+      }
+      return;
+    }
+    close_overlays(server);
+    return;
+  }
+
+  /* Clicks on open XP System Menu Tray */
+  if (event->button == BTN_LEFT && server->sys_menu_open) {
+    enum modernwm_xp_menu_action xp_act = MODERNWM_XP_NONE;
+    int xp_arg = -1;
+    if (modernwm_xp_menu_hit_test(server, out_box.width, out_box.height,
+                                local_cx, local_cy,
+                                &xp_act, &xp_arg)) {
+      execute_xp_menu_action(server, xp_act, xp_arg);
+      return;
+    }
+    close_overlays(server);
+    return;
+  }
+
+  /* Clicks in built-in HUD (unless external mbar owns the bar) */
+  bool show_hud = server->status_bar_enabled && !server->external_mbar_mapped &&
+                  !server->monocle_fullscreen;
+  if ((event->button == BTN_LEFT || event->button == BTN_RIGHT) && show_hud) {
+    enum modernwm_hud_action hud_act = MODERNWM_HUD_ACT_NONE;
+    int hud_ws = -1;
+    if (modernwm_hud_hit_test(server, out_box.width, out_box.height,
+                            local_cx, local_cy,
+                            &hud_act, &hud_ws)) {
+      if (hud_act != MODERNWM_HUD_ACT_CLOCK && server->clock_popup_pinned) {
+        server->clock_popup_pinned = false;
+        server->tooltip_dirty = true;
+      }
+      if (event->button == BTN_RIGHT) {
+        switch (hud_act) {
+          case MODERNWM_HUD_ACT_NETWORK:
+            launch_network_applet(true);
+            break;
+          case MODERNWM_HUD_ACT_BLUETOOTH:
+            launch_bluetooth_applet();
+            break;
+          case MODERNWM_HUD_ACT_VOLUME:
+            launch_audio_mixer();
+            break;
+          case MODERNWM_HUD_ACT_CLOCK:
+            launch_calendar_applet(server);
+            break;
+          case MODERNWM_HUD_ACT_CPU_MEM:
+            launch_system_monitor();
+            break;
+          case MODERNWM_HUD_ACT_GPU:
+            launch_gpu_monitor();
+            break;
+          case MODERNWM_HUD_ACT_BATTERY:
+            launch_battery_monitor();
+            break;
+          default:
+            break;
+        }
+        return;
+      }
+      switch (hud_act) {
+        case MODERNWM_HUD_ACT_START_MENU:
+          toggle_sys_menu(server);
+          break;
+        case MODERNWM_HUD_ACT_APPS:
+          toggle_launcher(server);
+          break;
+        case MODERNWM_HUD_ACT_WORKSPACE:
+          if (hud_ws >= 0) switch_to_workspace(server, hud_ws);
+          break;
+        case MODERNWM_HUD_ACT_LAYOUT:
+          cycle_tiling_layout(server);
+          break;
+        case MODERNWM_HUD_ACT_CPU_MEM:
+          launch_system_monitor();
+          break;
+        case MODERNWM_HUD_ACT_GPU:
+          launch_gpu_monitor();
+          break;
+        case MODERNWM_HUD_ACT_NETWORK:
+          launch_network_applet(false);
+          break;
+        case MODERNWM_HUD_ACT_BLUETOOTH:
+          launch_bluetooth_applet();
+          break;
+        case MODERNWM_HUD_ACT_VOLUME:
+          toggle_volume_mute(server);
+          break;
+        case MODERNWM_HUD_ACT_BATTERY:
+          launch_battery_monitor();
+          break;
+        case MODERNWM_HUD_ACT_TUI:
+          launch_config_tui();
+          break;
+        case MODERNWM_HUD_ACT_CLOCK:
+          server->clock_popup_pinned = !server->clock_popup_pinned;
+          server->tooltip_dirty = true;
+          server->hud_last_render_sec = 0;
+          wake_compositor_loop(server);
+          break;
+        case MODERNWM_HUD_ACT_NONE:
+        default:
+          break;
+      }
+      return;
+    }
+  }
+
+  if (server->clock_popup_pinned) {
+    server->clock_popup_pinned = false;
+    server->tooltip_dirty = true;
+    server->hud_last_render_sec = 0;
+    wake_compositor_loop(server);
+  }
+
   struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
   uint32_t mods = kb ? wlr_keyboard_get_modifiers(kb) : 0;
   bool alt = (mods & WLR_MODIFIER_ALT) != 0;
 
-  if (hit_planet && alt && !hit_planet->is_override_redirect) {
+  if (hit_window && alt && !hit_window->is_override_redirect) {
     if (event->button == BTN_LEFT) {
-      begin_interactive_window_drag(hit_planet, MODERNWM_DRAG_MOVE_WINDOW, 0);
+      begin_interactive_window_drag(hit_window, MODERNWM_DRAG_MOVE_WINDOW, 0);
       return;
     }
     if (event->button == BTN_RIGHT) {
-      begin_interactive_window_drag(hit_planet, MODERNWM_DRAG_RESIZE_WINDOW,
+      begin_interactive_window_drag(hit_window, MODERNWM_DRAG_RESIZE_WINDOW,
                                     WLR_EDGE_RIGHT | WLR_EDGE_BOTTOM);
       return;
     }
   }
-  if (hit_planet) {
+  if (hit_window) {
     server->focused_layer = NULL;
-    focus_planet(server, hit_planet);
+    focus_window(server, hit_window);
   } else if (hit_layer) {
     focus_layer_surface(server, hit_layer);
   }
@@ -1004,6 +1447,53 @@ void server_cursor_axis(struct wl_listener *listener, void *data) {
     return;
   }
 
+  if (server->launcher_open) {
+    if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+      int filtered[MODERNWM_MAX_APPS];
+      int fcount = filter_launcher_apps(server, filtered, MODERNWM_MAX_APPS);
+      bool has_query = (server->launcher_query[0] != '\0');
+      int total_rows = fcount + (has_query ? 1 : 0);
+      int list_y = 39 + 39;
+      int max_rows = (MODERNWM_LAUNCHER_H - 32 - list_y) / 44;
+      if (max_rows < 1) max_rows = 1;
+      int max_scroll = total_rows > max_rows ? (total_rows - max_rows) : 0;
+
+      int step = event->delta > 0.0 ? 1 : -1;
+      int next_scroll = server->launcher_scroll + step;
+      if (next_scroll < 0) next_scroll = 0;
+      if (next_scroll > max_scroll) next_scroll = max_scroll;
+      if (next_scroll != server->launcher_scroll) {
+        server->launcher_scroll = next_scroll;
+        server->launcher_dirty = true;
+        wake_compositor_loop(server);
+      }
+    }
+    return;
+  }
+
+  if (server->sys_menu_open) {
+    return;
+  }
+
+  struct wlr_box out_box = {0};
+  get_primary_output_box(server, &out_box, NULL);
+
+  if (server->status_bar_enabled && !server->external_mbar_mapped &&
+      !server->monocle_fullscreen) {
+    enum modernwm_hud_action hud_act = MODERNWM_HUD_ACT_NONE;
+    int hud_ws = -1;
+    if (modernwm_hud_hit_test(server, out_box.width, out_box.height,
+                            server->cursor->x - out_box.x,
+                            server->cursor->y - out_box.y,
+                            &hud_act, &hud_ws)) {
+      if (hud_act == MODERNWM_HUD_ACT_VOLUME &&
+          event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        adjust_volume_step(server, event->delta < 0.0 ? 5 : -5);
+      }
+      return;
+    }
+  }
+
   wlr_seat_pointer_notify_axis(server->seat, event->time_msec, event->orientation,
                                event->delta, event->delta_discrete, event->source,
                                event->relative_direction);
@@ -1025,9 +1515,9 @@ void server_seat_request_cursor(struct wl_listener *listener, void *data) {
   }
 }
 
-static int planet_sandbox_domain(const struct modernwm_planet *planet) {
-  if (!planet || !planet->is_sandboxed) return -1;
-  return (planet->sandbox_ws_idx >= 0) ? planet->sandbox_ws_idx : planet->workspace_idx;
+static int window_sandbox_domain(const struct modernwm_window *window) {
+  if (!window || !window->is_sandboxed) return -1;
+  return (window->sandbox_ws_idx >= 0) ? window->sandbox_ws_idx : window->workspace_idx;
 }
 
 static bool clipboard_domain_transfer_allowed(struct modernwm_server *server,
@@ -1055,9 +1545,9 @@ static bool clipboard_domain_transfer_allowed(struct modernwm_server *server,
 }
 
 void mwm_clipboard_sync_for_focus(struct modernwm_server *server,
-                                  const struct modernwm_planet *planet) {
+                                  const struct modernwm_window *window) {
   if (!server || !server->seat || !server->wl_display) return;
-  int target_ws = planet_sandbox_domain(planet);
+  int target_ws = window_sandbox_domain(window);
   bool oneway_consumed = false;
 
   if (server->seat->selection_source != NULL) {
@@ -1087,11 +1577,11 @@ static int current_selection_caller_domain(const struct modernwm_server *server)
     if (mwm_client_is_sandboxed(server, server->seat->keyboard_state.focused_client->client,
                                 &ws_idx)) {
       if (ws_idx >= 0) return ws_idx;
-      if (server->focused_planet) return planet_sandbox_domain(server->focused_planet);
+      if (server->focused_window) return window_sandbox_domain(server->focused_window);
       return server->active_workspace_idx;
     }
   }
-  return planet_sandbox_domain(server->focused_planet);
+  return window_sandbox_domain(server->focused_window);
 }
 
 /* Selection ownership domain attributed to the event source, not keyboard
@@ -1127,12 +1617,12 @@ void server_seat_request_start_drag(struct wl_listener *listener, void *data) {
   if (event->origin && event->origin->resource) {
     struct wl_client *oc = wl_resource_get_client(event->origin->resource);
     if (mwm_client_is_sandboxed(server, oc, &origin_ws) && origin_ws < 0) {
-      origin_ws = planet_sandbox_domain(server->focused_planet);
+      origin_ws = window_sandbox_domain(server->focused_window);
       if (origin_ws < 0) origin_ws = server->active_workspace_idx;
     }
   }
-  if (origin_ws < 0 && server->focused_planet && server->focused_planet->is_sandboxed) {
-    origin_ws = planet_sandbox_domain(server->focused_planet);
+  if (origin_ws < 0 && server->focused_window && server->focused_window->is_sandboxed) {
+    origin_ws = window_sandbox_domain(server->focused_window);
   }
   if (origin_ws >= 0 && origin_ws < server->workspace_count &&
       server->workspaces[origin_ws].sandbox.clipboard != MWM_CLIP_SHARED) {
@@ -1177,10 +1667,10 @@ void server_xdg_request_activate(struct wl_listener *listener, void *data) {
   struct modernwm_server *server = wl_container_of(listener, server, request_activate);
   struct wlr_xdg_activation_v1_request_activate_event *event = data;
   if (!event || !event->surface || server->session_locked) return;
-  struct modernwm_planet *p;
-  wl_list_for_each(p, &server->planets, link) {
-    if (p->mapped && !p->is_override_redirect && planet_surface(p) == event->surface) {
-      focus_planet(server, p);
+  struct modernwm_window *p;
+  wl_list_for_each(p, &server->windows, link) {
+    if (p->mapped && !p->is_override_redirect && window_surface(p) == event->surface) {
+      focus_window(server, p);
       break;
     }
   }
