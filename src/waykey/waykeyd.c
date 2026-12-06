@@ -118,6 +118,9 @@ typedef struct {
   bool ses_bus_claimed;
   bool polkit_registered;
   struct timespec last_bus_retry;
+  /* Rate-limit state for name-claim failure warnings (see ensure_buses) */
+  struct timespec last_claim_warn;
+  int last_claim_warn_rc;
   char session_id[128];
 
   WaykeyPolicyEngine *policy;
@@ -2567,6 +2570,45 @@ static int on_name_owner_changed(sd_bus_message *m, void *userdata, sd_bus_error
   return 0;
 }
 
+/* Fallback find callbacks: libsystemd rejects sd_bus_add_fallback_vtable()
+ * with -EPROTOTYPE when the find callback is NULL. The fallback handlers
+ * take the daemon as userdata (vtable offset 0) and parse the object id
+ * from the message path themselves, so confirming matching paths with the
+ * daemon as ret_found is the correct semantics. Item objects live under
+ * the login collection path, which also hosts an exact collection object:
+ * libsystemd's object tree rejects a fallback vtable at a node that has an
+ * exact object, so the item fallback is registered at the parent
+ * "/org/freedesktop/secrets/collection" prefix instead (exact objects
+ * still take precedence for their own paths) and this find callback only
+ * confirms actual item paths beneath the login collection. */
+static int secret_fallback_find_common(const char *path, const char *prefix, void *userdata,
+                                       void **ret_found) {
+  size_t plen = strlen(prefix);
+  if (strncmp(path, prefix, plen) != 0) return 0;
+  if (path[plen] != '\0' && (path[plen] != '/' || path[plen + 1] == '\0')) return 0;
+  *ret_found = userdata;
+  return 1;
+}
+static int secret_item_fallback_find(sd_bus *bus, const char *path, const char *iface,
+                                     void *userdata, void **ret_found, sd_bus_error *ret_error) {
+  (void)bus; (void)iface; (void)ret_error;
+  size_t plen = strlen(WAYKEY_LOGIN_COL_PATH);
+  if (strncmp(path, WAYKEY_LOGIN_COL_PATH, plen) != 0) return 0;
+  if (path[plen] != '/' || path[plen + 1] == '\0') return 0;
+  *ret_found = userdata;
+  return 1;
+}
+static int secret_session_fallback_find(sd_bus *bus, const char *path, const char *iface,
+                                        void *userdata, void **ret_found, sd_bus_error *ret_error) {
+  (void)bus; (void)iface; (void)ret_error;
+  return secret_fallback_find_common(path, "/org/freedesktop/secrets/session", userdata, ret_found);
+}
+static int secret_prompt_fallback_find(sd_bus *bus, const char *path, const char *iface,
+                                       void *userdata, void **ret_found, sd_bus_error *ret_error) {
+  (void)bus; (void)iface; (void)ret_error;
+  return secret_fallback_find_common(path, "/org/freedesktop/secrets/prompt", userdata, ret_found);
+}
+
 static void ensure_buses(WaykeyDaemon *d, bool force) {
   struct timespec now;
   clock_gettime(CLOCK_MONOTONIC, &now);
@@ -2597,30 +2639,37 @@ static void ensure_buses(WaykeyDaemon *d, bool force) {
     if (!d->ses_bus) {
       if (sd_bus_open_user(&d->ses_bus) >= 0) {
         int reg_rc = 0;
+        const char *reg_step = "service-vtable";
         if (reg_rc >= 0) reg_rc = sd_bus_add_object_vtable(d->ses_bus, NULL, "/org/freedesktop/secrets",
                                        "org.freedesktop.Secret.Service",
                                        secret_service_vtable, d);
+        if (reg_rc >= 0) reg_step = "login-collection-vtable";
         if (reg_rc >= 0) reg_rc = sd_bus_add_object_vtable(d->ses_bus, NULL, WAYKEY_LOGIN_COL_PATH,
                                        "org.freedesktop.Secret.Collection",
                                        secret_collection_vtable, d);
+        if (reg_rc >= 0) reg_step = "alias-collection-vtable";
         if (reg_rc >= 0) reg_rc = sd_bus_add_object_vtable(d->ses_bus, NULL, WAYKEY_ALIAS_DEF_PATH,
                                        "org.freedesktop.Secret.Collection",
                                        secret_collection_vtable, d);
-        if (reg_rc >= 0) reg_rc = sd_bus_add_fallback_vtable(d->ses_bus, NULL, WAYKEY_LOGIN_COL_PATH,
+        if (reg_rc >= 0) reg_step = "item-fallback-vtable";
+        if (reg_rc >= 0) reg_rc = sd_bus_add_fallback_vtable(d->ses_bus, NULL, "/org/freedesktop/secrets/collection",
                                          "org.freedesktop.Secret.Item",
-                                         secret_item_vtable, NULL, d);
+                                         secret_item_vtable, secret_item_fallback_find, d);
+        if (reg_rc >= 0) reg_step = "session-fallback-vtable";
         if (reg_rc >= 0) reg_rc = sd_bus_add_fallback_vtable(d->ses_bus, NULL, "/org/freedesktop/secrets/session",
                                          "org.freedesktop.Secret.Session",
-                                         secret_session_vtable, NULL, d);
+                                         secret_session_vtable, secret_session_fallback_find, d);
+        if (reg_rc >= 0) reg_step = "prompt-fallback-vtable";
         if (reg_rc >= 0) reg_rc = sd_bus_add_fallback_vtable(d->ses_bus, NULL, "/org/freedesktop/secrets/prompt",
                                          "org.freedesktop.Secret.Prompt",
-                                         secret_prompt_vtable, NULL, d);
+                                         secret_prompt_vtable, secret_prompt_fallback_find, d);
+        if (reg_rc >= 0) reg_step = "name-owner-match";
         if (reg_rc >= 0) reg_rc = sd_bus_add_match(d->ses_bus, NULL,
                                "type='signal',sender='org.freedesktop.DBus',"
                                "interface='org.freedesktop.DBus',member='NameOwnerChanged'",
                                on_name_owner_changed, d);
         if (reg_rc < 0) {
-          fprintf(stderr, "[waykeyd:error] Secret Service bus object registration failed: %s\n", strerror(-reg_rc));
+          fprintf(stderr, "[waykeyd:error] Secret Service bus object registration failed (%s): %s\n", reg_step, strerror(-reg_rc));
           sd_bus_flush_close_unref(d->ses_bus);
           d->ses_bus = NULL;
           d->ses_bus_claimed = false;
@@ -2632,7 +2681,25 @@ static void ensure_buses(WaykeyDaemon *d, bool force) {
                                    SD_BUS_NAME_ALLOW_REPLACEMENT | SD_BUS_NAME_REPLACE_EXISTING);
       if (nr >= 0) {
         d->ses_bus_claimed = true;
+        d->last_claim_warn_rc = 0;
+        d->last_claim_warn = (struct timespec){0};
         fprintf(stderr, "[waykeyd] Claimed org.freedesktop.secrets on user session bus\n");
+      } else {
+        /* REPLACE_EXISTING is denied when the current owner did not set
+         * ALLOW_REPLACEMENT, so a claim can fail indefinitely while some
+         * other daemon (e.g. a leftover gnome-keyring) holds the name.
+         * Retries happen every ~2s; warn immediately on the first failure
+         * or when the error changes, then at most once a minute. */
+        long warn_elapsed_ms = (now.tv_sec - d->last_claim_warn.tv_sec) * 1000L +
+                               (now.tv_nsec - d->last_claim_warn.tv_nsec) / 1000000L;
+        if (nr != d->last_claim_warn_rc || warn_elapsed_ms >= 60000L) {
+          fprintf(stderr,
+                  "[waykeyd:warn] Could not claim org.freedesktop.secrets (rc=%d: %s); "
+                  "retrying — another owner may hold the name without ALLOW_REPLACEMENT\n",
+                  nr, strerror(-nr));
+          d->last_claim_warn = now;
+          d->last_claim_warn_rc = nr;
+        }
       }
     }
   }
