@@ -426,9 +426,32 @@ static void detect_window_sandbox_context(struct modernwm_server *server,
   /* 1. Kernel-authenticated socket / security-context attribution (unspoofable) */
   int sb_ws = -1;
   if (client && mwm_client_is_sandboxed(server, client, &sb_ws)) {
+    /* sb_ws is only set for clients in a ModernWM msandbox domain (our own
+     * sandbox socket, or a security-context instance_id of "ws-N"). */
+    bool modernwm_domain = (sb_ws >= 0 && sb_ws < server->workspace_count);
+#ifdef MODERNWM_HAS_SECURITY_CONTEXT
+    const struct wlr_security_context_v1_state *sec = NULL;
+    if (server->security_context_mgr) {
+      sec = wlr_security_context_manager_v1_lookup_client(server->security_context_mgr, client);
+    }
+    /* Clients confined by an external sandbox manager (Flatpak) also present
+     * a security context (sandbox_engine "org.flatpak"), but they are not in
+     * a ModernWM domain: don't pin/classify their windows as sandboxed, and
+     * return early so the user-ns fallback below doesn't re-flag Flatpak's
+     * namespace. They remain untrusted for global filtering, which keys off
+     * mwm_client_is_sandboxed(), not window->is_sandboxed. */
+    if (sec && !modernwm_domain && sec->sandbox_engine &&
+        strcmp(sec->sandbox_engine, "org.flatpak") == 0) {
+      snprintf(window->sandbox_engine, sizeof(window->sandbox_engine), "%s", sec->sandbox_engine);
+      if (sec->instance_id && sec->instance_id[0]) {
+        snprintf(window->sandbox_instance, sizeof(window->sandbox_instance), "%s", sec->instance_id);
+      }
+      return;
+    }
+#endif
     window->is_sandboxed = true;
     snprintf(window->sandbox_engine, sizeof(window->sandbox_engine), "modernwm-msandbox");
-    if (sb_ws >= 0 && sb_ws < server->workspace_count) {
+    if (modernwm_domain) {
       window->workspace_idx = sb_ws;
       window->sandbox_ws_idx = sb_ws;
       snprintf(window->sandbox_instance, sizeof(window->sandbox_instance), "ws-%d", sb_ws + 1);
@@ -436,16 +459,12 @@ static void detect_window_sandbox_context(struct modernwm_server *server,
       window->sandbox_ws_idx = window->workspace_idx;
     }
 #ifdef MODERNWM_HAS_SECURITY_CONTEXT
-    if (server->security_context_mgr) {
-      const struct wlr_security_context_v1_state *sec =
-          wlr_security_context_manager_v1_lookup_client(server->security_context_mgr, client);
-      if (sec) {
-        if (sec->sandbox_engine && sec->sandbox_engine[0]) {
-          snprintf(window->sandbox_engine, sizeof(window->sandbox_engine), "%s", sec->sandbox_engine);
-        }
-        if (sec->instance_id && sec->instance_id[0]) {
-          snprintf(window->sandbox_instance, sizeof(window->sandbox_instance), "%s", sec->instance_id);
-        }
+    if (sec) {
+      if (sec->sandbox_engine && sec->sandbox_engine[0]) {
+        snprintf(window->sandbox_engine, sizeof(window->sandbox_engine), "%s", sec->sandbox_engine);
+      }
+      if (sec->instance_id && sec->instance_id[0]) {
+        snprintf(window->sandbox_instance, sizeof(window->sandbox_instance), "%s", sec->instance_id);
       }
     }
 #endif
