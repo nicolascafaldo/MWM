@@ -121,6 +121,9 @@ typedef struct {
   /* Rate-limit state for name-claim failure warnings (see ensure_buses) */
   struct timespec last_claim_warn;
   int last_claim_warn_rc;
+  /* Rate-limit state for sd_bus_open_user failure warnings (see ensure_buses) */
+  struct timespec last_open_warn;
+  int last_open_warn_rc;
   char session_id[128];
 
   WaykeyPolicyEngine *policy;
@@ -2637,7 +2640,10 @@ static void ensure_buses(WaykeyDaemon *d, bool force) {
 
   if (d->enable_secrets && !d->bus_released) {
     if (!d->ses_bus) {
-      if (sd_bus_open_user(&d->ses_bus) >= 0) {
+      int orc = sd_bus_open_user(&d->ses_bus);
+      if (orc >= 0) {
+        d->last_open_warn_rc = 0;
+        d->last_open_warn = (struct timespec){0};
         int reg_rc = 0;
         const char *reg_step = "service-vtable";
         if (reg_rc >= 0) reg_rc = sd_bus_add_object_vtable(d->ses_bus, NULL, "/org/freedesktop/secrets",
@@ -2673,6 +2679,28 @@ static void ensure_buses(WaykeyDaemon *d, bool force) {
           sd_bus_flush_close_unref(d->ses_bus);
           d->ses_bus = NULL;
           d->ses_bus_claimed = false;
+        }
+      } else {
+        /* A silently failing sd_bus_open_user left a PAM-spawned daemon in
+         * standby for a whole session (stderr went to /dev/null). Log the
+         * first failure or error change, then at most once a minute. */
+        long warn_elapsed_ms = (now.tv_sec - d->last_open_warn.tv_sec) * 1000L +
+                               (now.tv_nsec - d->last_open_warn.tv_nsec) / 1000000L;
+        if (orc != d->last_open_warn_rc || warn_elapsed_ms >= 60000L) {
+          const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS");
+          const char *rtd = getenv("XDG_RUNTIME_DIR");
+          fprintf(stderr,
+                  "[waykeyd:warn] sd_bus_open_user failed (rc=%d: %s); "
+                  "DBUS_SESSION_BUS_ADDRESS=%s XDG_RUNTIME_DIR=%s; retrying\n",
+                  orc, strerror(-orc), addr ? addr : "(unset)", rtd ? rtd : "(unset)");
+          d->last_open_warn = now;
+          d->last_open_warn_rc = orc;
+        }
+        /* Self-heal a poisoned DBUS_SESSION_BUS_ADDRESS (e.g. a greeter bus
+         * address captured by PAM at login): drop it so libsystemd falls
+         * back to $XDG_RUNTIME_DIR/bus on the next retry. */
+        if (getenv("DBUS_SESSION_BUS_ADDRESS")) {
+          unsetenv("DBUS_SESSION_BUS_ADDRESS");
         }
       }
     }

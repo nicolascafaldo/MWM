@@ -96,7 +96,6 @@ static bool spawn_waykeyd_for_user(pam_handle_t *pamh, const struct passwd *pw) 
   const char *pam_vtnr = pam_getenv(pamh, "XDG_VTNR");
   const char *pam_lang = pam_getenv(pamh, "LANG");
   const char *pam_wl = pam_getenv(pamh, "WAYLAND_DISPLAY");
-  const char *pam_dbus = pam_getenv(pamh, "DBUS_SESSION_BUS_ADDRESS");
 
   pid_t pid = fork();
   if (pid < 0) return false;
@@ -113,12 +112,30 @@ static bool spawn_waykeyd_for_user(pam_handle_t *pamh, const struct passwd *pw) 
       if (setuid(pw->pw_uid) != 0) _exit(1);
     }
 
+    /* Send daemon diagnostics to $XDG_RUNTIME_DIR/waykey/waykeyd.log instead
+     * of /dev/null: a PAM-spawned daemon that cannot reach the session bus
+     * otherwise fails invisibly for the whole session. */
+    char log_dir[160];
+    char log_path[256];
+    snprintf(log_dir, sizeof(log_dir), "%s/waykey", run_dir);
+    int logfd = -1;
+    if (waykey_ensure_private_dir(log_dir, pw->pw_uid)) {
+      snprintf(log_path, sizeof(log_path), "%s/waykeyd.log", log_dir);
+      logfd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0600);
+    }
     int devnull = open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       (void)dup2(devnull, STDIN_FILENO);
-      (void)dup2(devnull, STDOUT_FILENO);
-      (void)dup2(devnull, STDERR_FILENO);
+      if (logfd < 0) {
+        (void)dup2(devnull, STDOUT_FILENO);
+        (void)dup2(devnull, STDERR_FILENO);
+      }
       if (devnull > 2) close(devnull);
+    }
+    if (logfd >= 0) {
+      (void)dup2(logfd, STDOUT_FILENO);
+      (void)dup2(logfd, STDERR_FILENO);
+      if (logfd > 2) close(logfd);
     }
 
     char env_home[512];
@@ -136,11 +153,10 @@ static bool spawn_waykeyd_for_user(pam_handle_t *pamh, const struct passwd *pw) 
     snprintf(env_user, sizeof(env_user), "USER=%s", pw->pw_name);
     snprintf(env_logname, sizeof(env_logname), "LOGNAME=%s", pw->pw_name);
     snprintf(env_xdg, sizeof(env_xdg), "XDG_RUNTIME_DIR=%s", run_dir);
-    if (pam_dbus && pam_dbus[0]) {
-      snprintf(env_dbus, sizeof(env_dbus), "DBUS_SESSION_BUS_ADDRESS=%s", pam_dbus);
-    } else {
-      snprintf(env_dbus, sizeof(env_dbus), "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus", run_dir);
-    }
+    /* Always use the deterministic per-user bus path. A DM-captured
+     * DBUS_SESSION_BUS_ADDRESS at login can point at the greeter's bus,
+     * leaving the daemon stuck in standby once the greeter exits. */
+    snprintf(env_dbus, sizeof(env_dbus), "DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus", run_dir);
 
     char *envp[16];
     int ei = 0;
@@ -220,11 +236,13 @@ static void attempt_waykey_unlock(pam_handle_t *pamh) {
   if (sock_ready) {
     (void)waykey_ctrl_unlock(pw.pw_uid, "login", tok->buf, tok->len);
     const char *pam_sid = pam_getenv(pamh, "XDG_SESSION_ID");
-    const char *pam_dbus = pam_getenv(pamh, "DBUS_SESSION_BUS_ADDRESS");
     const char *pam_wl = pam_getenv(pamh, "WAYLAND_DISPLAY");
-    if ((pam_sid && pam_sid[0]) || (pam_dbus && pam_dbus[0]) || (pam_wl && pam_wl[0])) {
-      (void)waykey_ctrl_sync_env(pw.pw_uid, pam_wl, pam_dbus, pam_sid);
-    }
+    /* Same deterministic bus path as the spawn env: never sync a
+     * DM-captured DBUS_SESSION_BUS_ADDRESS (may be the greeter's bus). */
+    char dbus_addr[176];
+    snprintf(dbus_addr, sizeof(dbus_addr), "unix:path=/run/user/%u/bus",
+             (unsigned)pw.pw_uid);
+    (void)waykey_ctrl_sync_env(pw.pw_uid, pam_wl, dbus_addr, pam_sid);
   }
 
   /* Immediately destroy cached password material in PAM data */
