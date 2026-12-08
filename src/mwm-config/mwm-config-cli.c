@@ -589,6 +589,7 @@ static void init_default_state(ModernwmConfigState *s) {
   s->show_network = false;
   s->show_bluetooth = false;
   s->show_volume = false;
+  s->show_media = false;
 
   safe_copy(s->menu_command, sizeof(s->menu_command), "mmenu");
 
@@ -950,6 +951,7 @@ static bool load_config(ModernwmConfigState *s) {
       else if (strcmp(key, "show_network") == 0) s->show_network = parse_bool(val, false);
       else if (strcmp(key, "show_bluetooth") == 0) s->show_bluetooth = parse_bool(val, false);
       else if (strcmp(key, "show_volume") == 0) s->show_volume = parse_bool(val, false);
+      else if (strcmp(key, "show_media") == 0) s->show_media = parse_bool(val, false);
       else preserve_key(s, "status_bar", trim_inplace(raw));   /* no known match -> preserve verbatim */
     } else if (strcmp(sec, "menu") == 0 || strcmp(sec, "stable_black_hole") == 0) {
       if (strcmp(key, "command") == 0 || strcmp(key, "menu_command") == 0 ||
@@ -1206,6 +1208,7 @@ static void write_full_config(FILE *fp, const ModernwmConfigState *s) {
   fprintf(fp, "show_network = %s\n", s->show_network ? "true" : "false");
   fprintf(fp, "show_bluetooth = %s\n", s->show_bluetooth ? "true" : "false");
   fprintf(fp, "show_volume = %s\n", s->show_volume ? "true" : "false");
+  fprintf(fp, "show_media = %s\n", s->show_media ? "true" : "false");
   preserve_key_section(s, "status_bar", fp);   /* known first, then unknown inside section */
   fprintf(fp, "\n");
 
@@ -2415,6 +2418,8 @@ static int build_tab_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 3;
     add_toggle_card(arr, &cnt, pad, y, col2_w, "show_bluetooth", &s->show_bluetooth, pal->panel_bg);
     add_toggle_card(arr, &cnt, col2_x1, y, col2_w2, "show_volume", &s->show_volume, pal->panel_bg);
+    y += 3;
+    add_toggle_card(arr, &cnt, pad, y, col2_w, "show_media", &s->show_media, pal->panel_bg);
     y += 4;
 
     Widget *mlbl = add_widget(arr, &cnt, WK_LABEL, false, pad, y, cw, 1);
@@ -2525,6 +2530,7 @@ static int build_tab_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
         y += kh + 1;
       }
     }
+  } else if (strcmp(tab, "session") == 0) {
     /* ---- [session] ---- */
     add_title(arr, &cnt, &y, pad, cw, "[session]",
               "Polkit agent, secret service, keyring lock.");
@@ -4283,6 +4289,7 @@ const char *TABS[] = {
   "colors",
   "status_bar",
   "keybinds",
+  "session",
   "renderer",
   "lock_idle",};
 const char *TAB_LABELS[] = {
@@ -4292,6 +4299,7 @@ const char *TAB_LABELS[] = {
   "Colors",
   "Status Bar",
   "Keybinds",
+  "Session & Sandbox",
   "Display",
   "Lock & Idle",};
 const int TAB_COUNT = (int)(sizeof(TABS) / sizeof(TABS[0]));

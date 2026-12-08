@@ -597,6 +597,7 @@ show_battery = false
 show_network = false
 show_bluetooth = false
 show_volume = false
+show_media = false
 
 [menu]
 command = "mmenu"

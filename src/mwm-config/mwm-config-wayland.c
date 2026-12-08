@@ -1509,6 +1509,8 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 36 + gap;
     gw_toggle(arr, &cnt, pad, y, col2_w, "Audio Volume", &s->show_volume, pal->panel_bg, true);
     gw_toggle(arr, &cnt, col2_x1, y, col2_w2, "Battery & Power", &s->show_battery, pal->panel_bg, true);
+    y += 36 + gap;
+    gw_toggle(arr, &cnt, pad, y, col2_w, "Media Player", &s->show_media, pal->panel_bg, true);
     y += 36 + 12;
 
     GuiWidget *mlbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
@@ -1623,6 +1625,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
         y += kh + 10;
       }
     }
+  } else if (strcmp(tab, "session") == 0) {
     /* ---- [session] ---- */
     gw_title(arr, &cnt, &y, pad, cw, "[session]",
              "Polkit agent, secret service, keyring lock.");

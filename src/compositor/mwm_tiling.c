@@ -53,6 +53,7 @@ bool build_scene_backdrop(struct modernwm_server *server) {
       wlr_scene_tree_create(&server->scene->tree);
   server->windows_tree = wlr_scene_tree_create(&server->scene->tree);
   server->win_border_tree = wlr_scene_tree_create(&server->scene->tree);
+  server->popup_tree = wlr_scene_tree_create(&server->scene->tree);
   server->hud_tree = wlr_scene_tree_create(&server->scene->tree);
   server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_TOP] =
       wlr_scene_tree_create(&server->scene->tree);
@@ -62,7 +63,8 @@ bool build_scene_backdrop(struct modernwm_server *server) {
   server->lock_tree = wlr_scene_tree_create(&server->scene->tree);
 
   if (!server->bg_tree || !server->windows_tree || !server->win_border_tree ||
-      !server->hud_tree || !server->drag_icon_tree || !server->lock_tree ||
+      !server->popup_tree || !server->hud_tree || !server->drag_icon_tree ||
+      !server->lock_tree ||
       !server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND] ||
       !server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM] ||
       !server->layer_trees[ZWLR_LAYER_SHELL_V1_LAYER_TOP] ||
@@ -1594,6 +1596,23 @@ void update_desktop_scene(struct modernwm_server *server) {
   int out_w = out_box.width > 0 ? out_box.width : 1600;
   int out_h = out_box.height > 0 ? out_box.height : 960;
   long long now_ms = get_monotonic_ms();
+
+  /* Popup anchors mirror their windows so popups follow moves/hides while
+   * staying in the dedicated layer above all toplevels. */
+  struct modernwm_window *pw;
+  wl_list_for_each(pw, &server->windows, link) {
+    if (!pw->popup_anchor || !pw->scene_tree) continue;
+    if (pw->popup_anchor->node.enabled != pw->scene_tree->node.enabled) {
+      wlr_scene_node_set_enabled(&pw->popup_anchor->node,
+                                 pw->scene_tree->node.enabled);
+    }
+    if (pw->popup_anchor->node.x != pw->scene_tree->node.x ||
+        pw->popup_anchor->node.y != pw->scene_tree->node.y) {
+      wlr_scene_node_set_position(&pw->popup_anchor->node,
+                                  pw->scene_tree->node.x,
+                                  pw->scene_tree->node.y);
+    }
+  }
 
   poll_system_metrics(server);
   if (server->backdrop_rect) {

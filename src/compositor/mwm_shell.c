@@ -73,6 +73,17 @@ bool scene_surface_at(struct modernwm_server *server, double lx, double ly,
   {
     void *d = NULL;
     struct wlr_surface *s =
+        scene_surface_from_tree_at(server->popup_tree, lx, ly, &d, sx, sy);
+    if (s) {
+      *surface_out = s;
+      if (window_out) *window_out = (struct modernwm_window *)d;
+      return true;
+    }
+  }
+
+  {
+    void *d = NULL;
+    struct wlr_surface *s =
         scene_surface_from_tree_at(server->windows_tree, lx, ly, &d, sx, sy);
     if (s) {
       *surface_out = s;
@@ -356,6 +367,10 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
     arrange_tiled_windows(window->server);
   }
   window->xdg_scene_tree = NULL;
+  if (window->popup_anchor) {
+    wlr_scene_node_destroy(&window->popup_anchor->node);
+    window->popup_anchor = NULL;
+  }
   if (window->scene_tree) {
     wlr_scene_node_destroy(&window->scene_tree->node);
     window->scene_tree = NULL;
@@ -602,6 +617,32 @@ static void xdg_popup_destroy(struct wl_listener *listener, void *data) {
   free(popup);
 }
 
+/* Toplevel popups go into popup_tree (above all windows) via a per-window anchor
+ * tree that mirrors the window position; nested popups stay under their parent
+ * popup tree so surface-relative offsets keep working. Layer-shell popups keep
+ * their existing parent tree. */
+static struct wlr_scene_tree *popup_parent_tree(struct modernwm_server *server,
+                                               struct wlr_xdg_surface *parent) {
+  if (!parent || !parent->data) return NULL;
+  struct wlr_scene_tree *parent_tree = parent->data;
+  if (parent->role != WLR_XDG_SURFACE_ROLE_TOPLEVEL) return parent_tree;
+  struct modernwm_window *window;
+  wl_list_for_each(window, &server->windows, link) {
+    if (window->scene_tree != parent_tree) continue;
+    if (!window->popup_anchor) {
+      window->popup_anchor = wlr_scene_tree_create(server->popup_tree);
+      if (!window->popup_anchor) return parent_tree;
+      window->popup_anchor->node.data = window;
+      wlr_scene_node_set_position(&window->popup_anchor->node,
+                                  window->scene_tree->node.x, window->scene_tree->node.y);
+      wlr_scene_node_set_enabled(&window->popup_anchor->node,
+                                 window->scene_tree->node.enabled);
+    }
+    return window->popup_anchor;
+  }
+  return parent_tree;
+}
+
 void server_new_xdg_popup(struct wl_listener *listener, void *data) {
   struct modernwm_server *server = wl_container_of(listener, server, new_xdg_popup);
   struct wlr_xdg_popup *xdg_popup = data;
@@ -612,8 +653,8 @@ void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 
   struct wlr_xdg_surface *parent =
       xdg_popup->parent ? wlr_xdg_surface_try_from_wlr_surface(xdg_popup->parent) : NULL;
-  if (parent && parent->data) {
-    struct wlr_scene_tree *parent_tree = parent->data;
+  struct wlr_scene_tree *parent_tree = popup_parent_tree(server, parent);
+  if (parent_tree) {
     xdg_popup->base->data = wlr_scene_xdg_surface_create(parent_tree, xdg_popup->base);
   }
 
@@ -1097,6 +1138,10 @@ static void xwayland_surface_destroy(struct wl_listener *listener, void *data) {
     window_focus_fallback(window->server, window);
   } else {
     arrange_tiled_windows(window->server);
+  }
+  if (window->popup_anchor) {
+    wlr_scene_node_destroy(&window->popup_anchor->node);
+    window->popup_anchor = NULL;
   }
   if (window->scene_tree) {
     wlr_scene_node_destroy(&window->scene_tree->node);

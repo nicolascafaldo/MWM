@@ -285,6 +285,8 @@ struct modernwm_window {
   bool deco_mode_sent;
   struct wlr_scene_tree *scene_tree;
   struct wlr_scene_tree *xdg_scene_tree;
+  /* Mirrors scene_tree inside popup_tree so xdg popups stack above all windows */
+  struct wlr_scene_tree *popup_anchor;
 
   bool is_xwayland;
   bool is_override_redirect;
@@ -472,6 +474,7 @@ struct modernwm_server {
   struct wlr_scene_tree *layer_trees[4];
   struct wlr_scene_tree *windows_tree;
   struct wlr_scene_tree *win_border_tree;
+  struct wlr_scene_tree *popup_tree;
   struct wlr_scene_tree *hud_tree;
   struct wlr_scene_tree *drag_icon_tree;
   struct wlr_scene_tree *lock_tree;

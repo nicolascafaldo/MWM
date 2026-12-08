@@ -35,6 +35,16 @@ clipboard = "isolated"
 - **Ephemeral** (amber-gold border & `S:` bar badge): isolated user/mount/IPC/UTS (+ optional network) namespaces, Landlock filesystem allowlist, private vault `$HOME` & `/tmp` wiped automatically when the last window closes.
 - **Persistent** (jade-emerald border & `S:` bar badge): same kernel isolation backed by a per-workspace persistent vault under `~/.local/state/modernwm/sandboxes/vaults/ws-N/`.
 
+## Status Bar (`mbar`)
+
+Toggle bar widgets in `~/.config/modernwm/modernwm.config` under `[status_bar]` (`show_workspaces`, `show_clock`, `show_volume`, `show_media`, ...), then reload with `Alt+R` (or `SIGUSR2`).
+
+The media pill (`show_media = true`) follows the active MPRIS player and shows the current track:
+
+- **Click** the pill — play / pause
+- **Scroll up / down** over it — next / previous track
+- **Middle-click** it — stop playback
+
 ## CLI Utilities
 
 - `modernwm --outputs` / `modernwm --output-set DP-1 2560x1440@144 1.0`

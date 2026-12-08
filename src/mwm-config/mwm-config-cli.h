@@ -139,6 +139,7 @@ typedef struct {
   bool show_network;
   bool show_bluetooth;
   bool show_volume;
+  bool show_media;
 
   /* [menu] (legacy alias: [stable_black_hole]) */
   char menu_command[64];

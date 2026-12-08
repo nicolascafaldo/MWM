@@ -645,6 +645,11 @@ static void parse_ipc_workspaces(MbarApp *app, const char *json) {
   int cnt = 0;
   const char *p = json;
   const char *end = json + strlen(json);
+  /* server wraps the list in {"workspaces":[...]}; scan inside the array */
+  if (*p == '{') {
+    const char *wv = json_find_key(p, (size_t)(end - p), "workspaces", NULL);
+    if (wv && *wv == '[') p = wv + 1;
+  }
   while (cnt < MBAR_MAX_WORKSPACES && p < end) {
     /* find next object start that contains "index" */
     const char *obj_start = NULL;
@@ -1327,6 +1332,93 @@ static void draw_shield_icon(cairo_t *cr, double cx, double cy, double sz, MbarR
   cairo_restore(cr);
 }
 
+/* pixel-block glyph icons drawn inside pill icon slot (like shield) */
+typedef enum {
+  GLYPH_NONE = 0,
+  GLYPH_MENU,
+  GLYPH_APPS,
+  GLYPH_CPU,
+  GLYPH_GPU,
+  GLYPH_WIFI,
+  GLYPH_CLOCK,
+  GLYPH_VOLUME,
+} GlyphKind;
+
+static void glyph_px(cairo_t *cr, double x, double y, double w, double h) {
+  cairo_rectangle(cr, x, y, w, h);
+  cairo_fill(cr);
+}
+
+static void draw_glyph_icon(cairo_t *cr, double cx, double cy, GlyphKind kind, MbarRgb col) {
+  cairo_save(cr);
+  cairo_set_source_rgba(cr, col.r, col.g, col.b, 0.95);
+  cairo_set_line_width(cr, 1.4);
+  switch (kind) {
+    case GLYPH_MENU: /* 2x2 logo squares */
+      glyph_px(cr, cx - 5, cy - 5, 4, 4); glyph_px(cr, cx + 1, cy - 5, 4, 4);
+      glyph_px(cr, cx - 5, cy + 1, 4, 4); glyph_px(cr, cx + 1, cy + 1, 4, 4);
+      break;
+    case GLYPH_APPS: /* 3x2 launcher grid */
+      for (int r = 0; r < 2; r++)
+        for (int i = 0; i < 3; i++)
+          glyph_px(cr, cx - 5.5 + i * 4, cy - 3.5 + r * 4, 3, 3);
+      break;
+    case GLYPH_CPU: { /* chip: outline, core, pins */
+      cairo_rectangle(cr, cx - 3.5, cy - 3.5, 7, 7);
+      cairo_stroke(cr);
+      glyph_px(cr, cx - 1.5, cy - 1.5, 3, 3);
+      for (int i = -1; i <= 1; i++) {
+        glyph_px(cr, cx + i * 3 - 0.5, cy - 5.5, 1, 2);
+        glyph_px(cr, cx + i * 3 - 0.5, cy + 3.5, 1, 2);
+        glyph_px(cr, cx - 5.5, cy + i * 3 - 0.5, 2, 1);
+        glyph_px(cr, cx + 3.5, cy + i * 3 - 0.5, 2, 1);
+      }
+      break; }
+    case GLYPH_GPU: { /* card + fan */
+      cairo_rectangle(cr, cx - 5.5, cy - 3, 11, 6);
+      cairo_stroke(cr);
+      glyph_px(cr, cx - 4.5, cy - 1, 3, 2);
+      cairo_arc(cr, cx + 2.5, cy, 2.2, 0, 2 * M_PI);
+      cairo_stroke(cr);
+      break; }
+    case GLYPH_WIFI: { /* dot + fan arcs */
+      cairo_arc(cr, cx, cy + 3.5, 1.3, 0, 2 * M_PI);
+      cairo_fill(cr);
+      cairo_arc(cr, cx, cy + 3.5, 3.2, -2.35, -0.79);
+      cairo_stroke(cr);
+      cairo_arc(cr, cx, cy + 3.5, 5.2, -2.35, -0.79);
+      cairo_stroke(cr);
+      break; }
+    case GLYPH_CLOCK: { /* face + hands */
+      cairo_arc(cr, cx, cy, 5, 0, 2 * M_PI);
+      cairo_stroke(cr);
+      cairo_move_to(cr, cx, cy);
+      cairo_line_to(cr, cx, cy - 3.2);
+      cairo_move_to(cr, cx, cy);
+      cairo_line_to(cr, cx + 2.4, cy + 1.2);
+      cairo_stroke(cr);
+      break; }
+    case GLYPH_VOLUME: { /* speaker + waves */
+      cairo_new_path(cr);
+      cairo_move_to(cr, cx - 5, cy - 1.5);
+      cairo_line_to(cr, cx - 2, cy - 1.5);
+      cairo_line_to(cr, cx + 1, cy - 4);
+      cairo_line_to(cr, cx + 1, cy + 4);
+      cairo_line_to(cr, cx - 2, cy + 1.5);
+      cairo_line_to(cr, cx - 5, cy + 1.5);
+      cairo_close_path(cr);
+      cairo_fill(cr);
+      cairo_arc(cr, cx + 1, cy, 3, -0.9, 0.9);
+      cairo_stroke(cr);
+      cairo_arc(cr, cx + 1, cy, 5, -0.9, 0.9);
+      cairo_stroke(cr);
+      break; }
+    default:
+      break;
+  }
+  cairo_restore(cr);
+}
+
 static int draw_pill_icon(cairo_t *cr, PangoLayout *layout, const MbarConfig *cfg,
                           int x, int y, int h, double r, const char *txt,
                           bool with_shield, MbarRgb shield_col,
@@ -1355,6 +1447,30 @@ static int draw_pill(cairo_t *cr, PangoLayout *layout, const MbarConfig *cfg,
                      MbarRgb txt_col, MbarRgb ca, MbarRgb cb, double border_alpha, bool bold) {
   return draw_pill_icon(cr, layout, cfg, x, y, h, r, txt, false, txt_col,
                         fill, fill_alpha, txt_col, ca, cb, border_alpha, bold);
+}
+
+#define GLYPH_SLOT_W 14
+
+static int measure_pill_glyph_w(PangoLayout *layout, const char *txt, bool bold) {
+  return measure_pill_w(layout, txt, bold) + GLYPH_SLOT_W;
+}
+
+static int draw_pill_glyph(cairo_t *cr, PangoLayout *layout, const MbarConfig *cfg,
+                           int x, int y, int h, double r, const char *txt, GlyphKind glyph,
+                           MbarRgb fill, double fill_alpha,
+                           MbarRgb txt_col, MbarRgb ca, MbarRgb cb, double border_alpha, bool bold) {
+  pango_layout_set_font_description(layout, font_desc(bold));
+  pango_layout_set_text(layout, txt, -1);
+  int tw = 0, th = 0;
+  pango_layout_get_pixel_size(layout, &tw, &th);
+  int w = tw + 16 + GLYPH_SLOT_W;
+  draw_styled_box(cr, cfg, x + 0.5, y + 0.5, w - 1, h - 1, r,
+                  fill, fill_alpha, ca, cb, border_alpha, 1.0);
+  draw_glyph_icon(cr, x + 12.0, y + h * 0.5, glyph, txt_col);
+  cairo_set_source_rgba(cr, txt_col.r, txt_col.g, txt_col.b, 0.98);
+  cairo_move_to(cr, x + 8 + GLYPH_SLOT_W, y + (h - th) * 0.5);
+  pango_cairo_show_layout(cr, layout);
+  return w;
 }
 
 static void add_zone(MbarApp *app, int x, int y, int w, int h, MbarActionKind kind, int arg) {
@@ -1448,15 +1564,15 @@ static void render_mbar(MbarApp *app) {
 
   /* Start menu button */
   {
-    int pw = draw_pill(cr, layout, c, lx, py, ph, pill_r, "Start",
-                       c->accent, 0.96, c->void_bg, c->border_a, c->border_b, 0.90, true);
+    int pw = draw_pill_glyph(cr, layout, c, lx, py, ph, pill_r, "Start", GLYPH_MENU,
+                             c->accent, 0.96, c->void_bg, c->border_a, c->border_b, 0.90, true);
     add_zone(app, lx, py, pw, ph, MBAR_ACT_START_MENU, 0);
     lx += pw + 6;
   }
   /* Apps (modernwm-launcher) */
   {
-    int pw = draw_pill(cr, layout, c, lx, py, ph, pill_r, "Apps",
-                       c->panel_bg, 0.64, c->text, c->border_a, c->border_b, 0.44, true);
+    int pw = draw_pill_glyph(cr, layout, c, lx, py, ph, pill_r, "Apps", GLYPH_APPS,
+                             c->panel_bg, 0.64, c->text, c->border_a, c->border_b, 0.44, true);
     add_zone(app, lx, py, pw, ph, MBAR_ACT_APPS, 0);
     lx += pw + 6;
   }
@@ -1502,12 +1618,12 @@ static void render_mbar(MbarApp *app) {
   /* Right-side telemetry */
   int rx = w - 8;
   if (c->show_clock) {
-    int pw = measure_pill_w(layout, app->metrics.clock_str, true);
+    int pw = measure_pill_glyph_w(layout, app->metrics.clock_str, true);
     rx -= pw;
     bool hov = (app->hover_zone == app->zone_count);
-    draw_pill(cr, layout, c, rx, py, ph, pill_r, app->metrics.clock_str,
-              c->panel_bg, hov ? 0.88 : 0.66, c->text, c->border_a, c->border_b,
-              hov ? 0.90 : 0.46, true);
+    draw_pill_glyph(cr, layout, c, rx, py, ph, pill_r, app->metrics.clock_str, GLYPH_CLOCK,
+                    c->panel_bg, hov ? 0.88 : 0.66, c->text, c->border_a, c->border_b,
+                    hov ? 0.90 : 0.46, true);
     add_zone(app, rx, py, pw, ph, MBAR_ACT_CLOCK, 0);
     rx -= 6;
   }
@@ -1560,30 +1676,35 @@ static void render_mbar(MbarApp *app) {
     if (app->metrics.vol_muted) snprintf(vstr, sizeof(vstr), "VOL MUTE");
     else if (app->metrics.has_vol) snprintf(vstr, sizeof(vstr), "VOL %d%%", app->metrics.vol_pct);
     else snprintf(vstr, sizeof(vstr), "VOL --");
-    int pw = measure_pill_w(layout, vstr, false);
+    int pw = measure_pill_glyph_w(layout, vstr, false);
     if (rx - pw > lx + 12) {
       rx -= pw;
       bool hov = (app->hover_zone == app->zone_count);
-      draw_pill(cr, layout, c, rx, py, ph, pill_r, vstr,
-                c->panel_bg, hov ? 0.84 : 0.58,
-                app->metrics.vol_muted ? c->muted : c->sec,
-                c->border_col, c->border_a, hov ? 0.84 : 0.36, false);
+      draw_pill_glyph(cr, layout, c, rx, py, ph, pill_r, vstr, GLYPH_VOLUME,
+                      c->panel_bg, hov ? 0.84 : 0.58,
+                      app->metrics.vol_muted ? c->muted : c->sec,
+                      c->border_col, c->border_a, hov ? 0.84 : 0.36, false);
       add_zone(app, rx, py, pw, ph, MBAR_ACT_VOL_TOGGLE, 0);
       rx -= 6;
     }
   }
 
-  if (c->show_media && app->metrics.has_media && app->metrics.media_title[0]) {
+  if (c->show_media) {
     char mstr[48];
-    snprintf(mstr, sizeof(mstr), "%s %.26s",
-             app->metrics.media_playing ? "▶" : "❚❚", app->metrics.media_title);
+    bool has_track = app->metrics.has_media && app->metrics.media_title[0];
+    if (has_track) {
+      snprintf(mstr, sizeof(mstr), "%s %.26s",
+               app->metrics.media_playing ? "▶" : "❚❚", app->metrics.media_title);
+    } else {
+      snprintf(mstr, sizeof(mstr), "No media playing");
+    }
     int pw = measure_pill_w(layout, mstr, false);
     if (rx - pw > lx + 12) {
       rx -= pw;
       bool hov = (app->hover_zone == app->zone_count);
       draw_pill(cr, layout, c, rx, py, ph, pill_r, mstr,
                 c->panel_bg, hov ? 0.84 : 0.58,
-                app->metrics.media_playing ? c->accent : c->muted,
+                (has_track && app->metrics.media_playing) ? c->accent : c->muted,
                 c->border_col, c->border_b, hov ? 0.84 : 0.36, false);
       add_zone(app, rx, py, pw, ph, MBAR_ACT_MEDIA, 0);
       rx -= 6;
@@ -1617,13 +1738,13 @@ static void render_mbar(MbarApp *app) {
     snprintf(nstr, sizeof(nstr), "%s %s",
              app->metrics.net_up ? (app->metrics.net_is_wifi ? "WIFI" : "ETH") : "NET",
              net_short);
-    int pw = measure_pill_w(layout, nstr, false);
+    int pw = measure_pill_glyph_w(layout, nstr, false);
     if (rx - pw > lx + 12) {
       rx -= pw;
       bool hov = (app->hover_zone == app->zone_count);
-      draw_pill(cr, layout, c, rx, py, ph, pill_r, nstr,
-                c->panel_bg, hov ? 0.84 : 0.58, app->metrics.net_up ? c->sec : c->muted,
-                c->border_col, c->border_b, hov ? 0.84 : 0.36, false);
+      draw_pill_glyph(cr, layout, c, rx, py, ph, pill_r, nstr, GLYPH_WIFI,
+                      c->panel_bg, hov ? 0.84 : 0.58, app->metrics.net_up ? c->sec : c->muted,
+                      c->border_col, c->border_b, hov ? 0.84 : 0.36, false);
       add_zone(app, rx, py, pw, ph, MBAR_ACT_NET, 0);
       rx -= 6;
     }
@@ -1632,13 +1753,13 @@ static void render_mbar(MbarApp *app) {
   if (c->show_gpu && app->metrics.has_gpu) {
     char gstr[32];
     snprintf(gstr, sizeof(gstr), "GPU %d%%", app->metrics.gpu_pct);
-    int pw = measure_pill_w(layout, gstr, false);
+    int pw = measure_pill_glyph_w(layout, gstr, false);
     if (rx - pw > lx + 12) {
       rx -= pw;
       bool hov = (app->hover_zone == app->zone_count);
-      draw_pill(cr, layout, c, rx, py, ph, pill_r, gstr,
-                c->panel_bg, hov ? 0.84 : 0.58, c->sec, c->border_col, c->border_a,
-                hov ? 0.84 : 0.36, false);
+      draw_pill_glyph(cr, layout, c, rx, py, ph, pill_r, gstr, GLYPH_GPU,
+                      c->panel_bg, hov ? 0.84 : 0.58, c->sec, c->border_col, c->border_a,
+                      hov ? 0.84 : 0.36, false);
       add_zone(app, rx, py, pw, ph, MBAR_ACT_GPU, 0);
       rx -= 6;
     }
@@ -1648,13 +1769,13 @@ static void render_mbar(MbarApp *app) {
     char cstr[64];
     snprintf(cstr, sizeof(cstr), "CPU %d%% · RAM %.1fG",
              app->metrics.cpu_pct, app->metrics.mem_used_gb);
-    int pw = measure_pill_w(layout, cstr, false);
+    int pw = measure_pill_glyph_w(layout, cstr, false);
     if (rx - pw > lx + 12) {
       rx -= pw;
       bool hov = (app->hover_zone == app->zone_count);
-      draw_pill(cr, layout, c, rx, py, ph, pill_r, cstr,
-                c->panel_bg, hov ? 0.84 : 0.58, c->text, c->border_col, c->border_a,
-                hov ? 0.84 : 0.36, false);
+      draw_pill_glyph(cr, layout, c, rx, py, ph, pill_r, cstr, GLYPH_CPU,
+                      c->panel_bg, hov ? 0.84 : 0.58, c->text, c->border_col, c->border_a,
+                      hov ? 0.84 : 0.36, false);
       add_zone(app, rx, py, pw, ph, MBAR_ACT_CPU_MEM, 0);
     }
   }
@@ -1736,7 +1857,23 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial,
                            uint32_t t, uint32_t button, uint32_t state) {
   (void)p; (void)serial; (void)t;
   MbarApp *app = data;
-  if (button != BTN_LEFT || state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+  if (state != WL_POINTER_BUTTON_STATE_PRESSED) return;
+  /* middle click: only the media pill reacts (stop playback) */
+  if (button == BTN_MIDDLE) {
+    for (int i = 0; i < app->zone_count; i++) {
+      const MbarHitZone *z = &app->zones[i];
+      if (app->ptr_x >= z->x && app->ptr_x <= z->x + z->w &&
+          app->ptr_y >= z->y && app->ptr_y <= z->y + z->h) {
+        if (z->kind == MBAR_ACT_MEDIA) {
+          mwm_mpris_send(MWM_MPRIS_STOP, NULL, 0);
+          app->last_metric_sec = 0;
+        }
+        break;
+      }
+    }
+    return;
+  }
+  if (button != BTN_LEFT) return;
   for (int i = 0; i < app->zone_count; i++) {
     const MbarHitZone *z = &app->zones[i];
     if (app->ptr_x >= z->x && app->ptr_x <= z->x + z->w &&
@@ -1817,6 +1954,15 @@ static void pointer_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t a, 
       } else if (z->kind == MBAR_ACT_BRIGHTNESS) {
         int delta = (dv < 0.0) ? 5 : -5;
         mwm_backlight_adjust(NULL, delta, NULL);
+        app->last_metric_sec = 0;
+        break;
+      } else if (z->kind == MBAR_ACT_MEDIA) {
+        /* wheel up advances to the next track, wheel down goes back */
+        if (dv < 0.0) {
+          mwm_mpris_send(MWM_MPRIS_NEXT, NULL, 0);
+        } else if (dv > 0.0) {
+          mwm_mpris_send(MWM_MPRIS_PREVIOUS, NULL, 0);
+        }
         app->last_metric_sec = 0;
         break;
       }
