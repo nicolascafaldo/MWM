@@ -4,8 +4,12 @@
  *
  * Lightweight zero-dependency C11 fuzzy launcher scanning XDG .desktop entries
  * and $PATH executables. Routes launches through ModernWM IPC when running
- * inside ModernWM so active workspace sandboxing is always respected, and
- * uses direct argv execvp() (never /bin/sh -c) for standalone fallback.
+ * inside ModernWM so active workspace sandboxing is always respected. Direct
+ * argv execvp() (never /bin/sh -c) is used ONLY in explicit standalone mode:
+ * no MODERNWM_IPC_SOCK in the environment (no ModernWM session, so no sandbox
+ * policy could apply), or the user set MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1.
+ * If an IPC socket is configured but the IPC exec fails, the launch is
+ * refused rather than silently exec'ing outside the workspace sandbox.
  */
 
 #ifndef _GNU_SOURCE
@@ -439,6 +443,19 @@ static void find_terminal_command(char *out, size_t cap) {
   safe_copy(out, cap, "foot");
 }
 
+/* Direct (unsandboxed) exec is allowed only explicitly: the user opted in via
+ * MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1, or there is no ModernWM session at all
+ * (MODERNWM_IPC_SOCK unset -- standalone use outside ModernWM, where no
+ * workspace sandbox policy could apply). When an IPC socket IS configured the
+ * compositor was expected to apply sandbox policy, so an IPC failure must
+ * refuse the launch instead of falling back to a host-side execvp. */
+static bool unsandboxed_launch_allowed(void) {
+  const char *ov = getenv("MODERNWM_ALLOW_UNSANDBOXED_LAUNCH");
+  if (ov && strcmp(ov, "1") == 0) return true;
+  const char *sock = getenv("MODERNWM_IPC_SOCK");
+  return !sock || !sock[0];
+}
+
 /* Route command execution through ModernWM compositor IPC so active workspace
  * msandbox isolation is always honored. Returns true if compositor accepted. */
 static bool try_modernwm_ipc_exec(const char *cmd) {
@@ -597,6 +614,12 @@ static int launch_run_argv(const char *const *argv, int argc) {
   if (quoted_ok && off < sizeof(quoted)) {
     if (try_modernwm_ipc_exec(quoted)) return 0;
   }
+  if (!unsandboxed_launch_allowed()) {
+    fprintf(stderr,
+            "[modernwm-launcher] refusing unsandboxed launch: compositor IPC exec failed "
+            "(set MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1 to allow direct exec)\n");
+    return -1;
+  }
   /* standalone: argv+2 directly, no re-tokenization */
   return spawn_argv_detached(argv);
 }
@@ -625,6 +648,13 @@ static int launch_detached(const char *command, bool in_terminal) {
     return 0;
   }
 
+  if (!unsandboxed_launch_allowed()) {
+    fprintf(stderr,
+            "[modernwm-launcher] refusing unsandboxed launch of '%s': compositor IPC exec "
+            "failed (set MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1 to allow direct exec)\n",
+            full_cmd);
+    return -1;
+  }
   /* Standalone fallback: direct argv tokenization + execvp() (never /bin/sh -c) */
   char arg_storage[1024];
   char *exec_argv[64];
@@ -772,7 +802,11 @@ static void print_usage(void) {
          "  modernwm-launcher --run <cmd>      Launch command detached directly\n"
          "  modernwm-launcher --list [query]   Print matching apps/commands\n"
          "  modernwm-launcher <query>          Launch best fuzzy match (or print matches if --list)\n"
-         "  modernwm-launcher --help           Show help\n",
+         "  modernwm-launcher --help           Show help\n"
+         "Environment: MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1 permits direct exec when\n"
+         "compositor IPC is unavailable (otherwise launches are refused, not run\n"
+         "outside the active workspace sandbox). With no MODERNWM_IPC_SOCK set,\n"
+         "the launcher runs standalone and execs directly.\n",
          LAUNCHER_VERSION);
 }
 

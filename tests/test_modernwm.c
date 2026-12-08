@@ -1993,7 +1993,8 @@ static void test_sandbox_policy_and_wipe(const char *tmp_root) {
   bool saw_resolv = false, saw_wl = false;
   for (int i = 0; i < n_nonet; i++) {
     if (strcmp(rules[i].path, pol.vault_dir) == 0 && rules[i].read_write) saw_vault_rw = true;
-    if (strcmp(rules[i].path, "/dev/dri") == 0 && rules[i].read_write) saw_dri_rw = true;
+    /* GPU rule is the single selected render node, never all of /dev/dri */
+    if (strncmp(rules[i].path, "/dev/dri/renderD", 15) == 0 && rules[i].read_write) saw_dri_rw = true;
     if (strcmp(rules[i].path, "/dev/snd") == 0 && rules[i].read_write) saw_snd_rw = true;
     if (strcmp(rules[i].path, "/dev/zero") == 0 && rules[i].read_write) saw_zero_rw = true;
     if (strcmp(rules[i].path, "/etc/resolv.conf") == 0) saw_resolv = true;

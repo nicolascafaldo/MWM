@@ -2,7 +2,9 @@
 set -u
 
 # ModernWM Wayland Display-Manager Session Entry (SDDM / GDM / greetd / seatd)
-umask 022
+# 077 so the session log (session IDs, runtime paths, compositor argv) and
+# any state dirs created below are owner-only, never world-readable.
+umask 077
 if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
   cd "$HOME" 2>/dev/null || true
 fi
@@ -26,12 +28,16 @@ if [ ! -t 1 ] && [ ! -t 2 ]; then
     fi
     if [ -n "$LOG_FILE" ] && [ -f "$LOG_FILE" ] && [ ! -L "${LOG_FILE%.log}.prev.log" ]; then
       mv -f "$LOG_FILE" "${LOG_FILE%.log}.prev.log" 2>/dev/null || true
+      # Rotated log keeps its creation mode; tighten a pre-existing 0644 one.
+      [ -f "${LOG_FILE%.log}.prev.log" ] && chmod 0600 "${LOG_FILE%.log}.prev.log" 2>/dev/null || true
     fi
   else
     LOG_FILE="$(mktemp "/tmp/modernwm-session-$(id -u).XXXXXX.log" 2>/dev/null || true)"
     [ -n "$LOG_FILE" ] && chmod 0600 "$LOG_FILE" 2>/dev/null || true
   fi
   if [ -n "$LOG_FILE" ]; then
+    # Tighten a pre-existing log file (exec > truncates but keeps its mode).
+    chmod 0600 "$LOG_FILE" 2>/dev/null || true
     exec >"$LOG_FILE" 2>&1 || true
   fi
   echo "[modernwm-session] starting at $(date -Is 2>/dev/null || date) pid=$$ uid=$(id -u) tty=$(tty 2>/dev/null || echo none)"

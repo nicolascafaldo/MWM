@@ -1546,8 +1546,15 @@ static int window_sandbox_domain(const struct modernwm_window *window) {
   return (window->sandbox_ws_idx >= 0) ? window->sandbox_ws_idx : window->workspace_idx;
 }
 
+/* Selection owner could not be attributed to any domain. Distinct from -1
+ * (host): transfer checks treat UNKNOWN as isolated (fail closed) instead of
+ * host-owned, so an unattributed offer is cleared on any focus change. */
+#define MWM_CLIP_OWNER_UNKNOWN (-2)
+
 static bool clipboard_domain_transfer_allowed(struct modernwm_server *server,
                                               int owner_ws, int target_ws) {
+  if (owner_ws == MWM_CLIP_OWNER_UNKNOWN || target_ws == MWM_CLIP_OWNER_UNKNOWN)
+    return false;
   if (owner_ws == target_ws) return true;
   if (!server) return false;
   if (owner_ws == -1 && target_ws >= 0 && target_ws < server->workspace_count) {
@@ -1595,29 +1602,55 @@ void mwm_clipboard_sync_for_focus(struct modernwm_server *server,
   }
 }
 
+/* Domain of the client expected to be setting the selection right now:
+ * the keyboard-focused client classified with mwm_client_is_sandboxed()
+ * (Wave 1: dedicated sandbox socket, security-context, and foreign-userns
+ * main-socket clients), corroborated by the focused window's sandbox domain
+ * (covers proxies such as XWayland, whose focused client is the host-side
+ * XWayland process). Returns -1 only for a corroborated host caller (a
+ * focused, non-sandboxed client and a non-sandboxed focused window);
+ * returns MWM_CLIP_OWNER_UNKNOWN when no caller can be corroborated or a
+ * sandboxed caller cannot be tied to a workspace, so the transfer check
+ * fails closed instead of recording the offer as host-owned. */
 static int current_selection_caller_domain(const struct modernwm_server *server) {
-  if (!server) return -1;
-  if (server->seat && server->seat->keyboard_state.focused_client &&
-      server->seat->keyboard_state.focused_client->client) {
-    int ws_idx = -1;
-    if (mwm_client_is_sandboxed(server, server->seat->keyboard_state.focused_client->client,
-                                &ws_idx)) {
-      if (ws_idx >= 0) return ws_idx;
-      if (server->focused_window) return window_sandbox_domain(server->focused_window);
+  if (!server) return MWM_CLIP_OWNER_UNKNOWN;
+  struct wl_client *focused_client = NULL;
+  if (server->seat && server->seat->keyboard_state.focused_client)
+    focused_client = server->seat->keyboard_state.focused_client->client;
+  int win_domain = window_sandbox_domain(server->focused_window);
+  int ws_idx = -1;
+  if (focused_client && mwm_client_is_sandboxed(server, focused_client, &ws_idx)) {
+    if (ws_idx >= 0 && ws_idx < server->workspace_count) return ws_idx;
+    if (win_domain >= 0) return win_domain;
+    if (server->active_workspace_idx >= 0 &&
+        server->active_workspace_idx < server->workspace_count &&
+        server->workspaces[server->active_workspace_idx].sandbox.mode !=
+            MWM_SANDBOX_OFF)
       return server->active_workspace_idx;
-    }
+    return MWM_CLIP_OWNER_UNKNOWN; /* sandboxed, but workspace unknown */
   }
-  return window_sandbox_domain(server->focused_window);
+  if (win_domain >= 0) return win_domain;
+  if (!focused_client) return MWM_CLIP_OWNER_UNKNOWN;
+  return -1; /* corroborated host caller */
 }
 
-/* Selection ownership domain attributed to the event source, not keyboard
- * focus. wlroots 0.20 does not expose the owning wl_client for
- * wlr_data_source; when the source cannot be attributed to a sandbox
- * workspace, report -1 rather than guessing from keyboard focus. */
+/* Selection ownership attributed at set-selection time. wlroots 0.20 does
+ * not expose the owning wl_client for wlr_data_source (the struct carries
+ * only impl/mime/actions, and wlr_seat_request_set_selection_event carries
+ * only source+serial), so the source object itself cannot be classified
+ * with mwm_client_is_sandboxed(). Attribution therefore uses the same
+ * focus-corroborated classification as primary selection above.
+ * Residual: an unfocused client that sets the selection while a window of
+ * another domain holds keyboard focus is misattributed to the focused
+ * domain. Closing that needs wlroots to expose the source's client (or
+ * intercepting data-source creation per wl_client); private wlroots
+ * data-source layouts were rejected as too brittle. Unattributable sets
+ * fail closed as MWM_CLIP_OWNER_UNKNOWN rather than host. */
 static int selection_source_caller_domain(const struct modernwm_server *server,
                                           const struct wlr_data_source *source) {
-  if (!server || !source) return -1;
-  return -1;
+  (void)source;
+  if (!server) return MWM_CLIP_OWNER_UNKNOWN;
+  return current_selection_caller_domain(server);
 }
 
 void server_seat_request_set_selection(struct wl_listener *listener, void *data) {

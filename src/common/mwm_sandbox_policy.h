@@ -65,6 +65,14 @@ bool mwm_sandbox_is_forbidden_host_path(const char *path);
  * Returns number of rules written, or -1 on invalid input/overflow. */
 int mwm_sandbox_build_fs_rules(const MwmSandboxPolicy *pol, MwmLandlockRule *rules, int max_rules);
 
+/* Pick the GPU render node to expose to a sandbox: the numerically first
+ * /dev/dri/renderD<N> character device (never card* nodes, never the whole
+ * /dev/dri directory). Writes the chosen path to out on success.
+ * Returns 1 if a real render node was found; 0 if none exists (out then
+ * holds the conventional fallback "/dev/dri/renderD128", which bind/rule
+ * creation treats as a no-op while absent); -1 on invalid arguments. */
+int mwm_sandbox_pick_render_node(char *out, size_t cap);
+
 /* Resolve vault root directory for a workspace under base_state_dir (or default state dir if NULL) */
 MwmErr mwm_sandbox_resolve_vault_dir(const char *base_state_dir, int workspace_idx,
                                      MwmSandboxMode mode, char *out, size_t cap);

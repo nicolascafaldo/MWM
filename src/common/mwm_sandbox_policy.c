@@ -478,6 +478,44 @@ static bool push_rule(MwmLandlockRule *rules, int *count, int max_rules,
   return true;
 }
 
+int mwm_sandbox_pick_render_node(char *out, size_t cap) {
+  if (!out || cap < strlen("/dev/dri/renderD128") + 1) return -1;
+  out[0] = '\0';
+  int best = -1;
+  DIR *d = opendir("/dev/dri");
+  if (d) {
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+      const char *p = de->d_name;
+      if (strncmp(p, "renderD", 7) != 0) continue;
+      p += 7;
+      if (!*p) continue;
+      long num = 0;
+      bool ok = true;
+      for (const char *q = p; *q; q++) {
+        if (*q < '0' || *q > '9') { ok = false; break; }
+        num = num * 10 + (*q - '0');
+        if (num > 1000000) { ok = false; break; }
+      }
+      if (!ok) continue;
+      char full[64];
+      int nw = snprintf(full, sizeof(full), "/dev/dri/%s", de->d_name);
+      if (nw <= 0 || (size_t)nw >= sizeof(full)) continue;
+      struct stat st;
+      if (stat(full, &st) != 0 || !S_ISCHR(st.st_mode)) continue;
+      if (best < 0 || num < best) best = (int)num;
+    }
+    closedir(d);
+  }
+  if (best >= 0) {
+    int nw = snprintf(out, cap, "/dev/dri/renderD%d", best);
+    if (nw <= 0 || (size_t)nw >= cap) return -1;
+    return 1;
+  }
+  modernwm_safe_copy(out, cap, "/dev/dri/renderD128");
+  return 0;
+}
+
 int mwm_sandbox_build_fs_rules(const MwmSandboxPolicy *pol, MwmLandlockRule *rules, int max_rules) {
   if (!pol || !rules || max_rules < 12) return -1;
   if (mwm_sandbox_policy_validate(pol) != MWM_OK) return -1;
@@ -502,7 +540,11 @@ int mwm_sandbox_build_fs_rules(const MwmSandboxPolicy *pol, MwmLandlockRule *rul
     if (!push_rule(rules, &n, max_rules, "/etc/hosts", false)) return -1;
   }
   if (pol->gpu_enabled) {
-    if (!push_rule(rules, &n, max_rules, "/dev/dri", true)) return -1;
+    /* Only the selected render node, RW — never the whole /dev/dri tree
+     * (which would also expose card* modesetting nodes and other GPUs). */
+    char gpu_node[64];
+    if (mwm_sandbox_pick_render_node(gpu_node, sizeof(gpu_node)) < 0) return -1;
+    if (!push_rule(rules, &n, max_rules, gpu_node, true)) return -1;
   }
   if (pol->audio_enabled) {
     if (!push_rule(rules, &n, max_rules, "/dev/snd", true)) return -1;

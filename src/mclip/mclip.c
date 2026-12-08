@@ -58,6 +58,8 @@ static void install_sig(int sig, void (*handler)(int)) {
   sigaction(sig, &sa, NULL);
 }
 
+static int64_t monotonic_ms(void); /* defined below; used by ipc_query */
+
 typedef struct {
   char **items;
   size_t count;
@@ -119,8 +121,17 @@ static bool ipc_query(const char *cmd, char *out, size_t cap) {
     return false;
   }
 
+  /* Overall 300 ms read deadline (not per-recv): a peer dripping one byte
+   * every <300 ms must not stall us indefinitely. Re-arm SO_RCVTIMEO with
+   * the remaining budget before each recv. */
   size_t total = 0;
+  int64_t deadline = monotonic_ms() + 300;
   while (total + 1 < cap) {
+    int64_t rem = deadline - monotonic_ms();
+    if (rem <= 0) break;
+    struct timeval rtv = {.tv_sec = (time_t)(rem / 1000),
+                          .tv_usec = (suseconds_t)((rem % 1000) * 1000)};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     ssize_t n = recv(fd, out + total, cap - 1 - total, 0);
     if (n > 0) total += (size_t)n;
     else if (n < 0 && errno == EINTR) continue;
@@ -152,38 +163,66 @@ static const char *json_obj_end(const char *s) {
   return NULL;
 }
 
-/* Returns true if the currently active workspace is sandboxed with non-shared clipboard */
+/* Returns true if the currently active workspace is sandboxed with non-shared
+ * clipboard. FAILS CLOSED: any IPC/parse/malloc failure, or no positively
+ * identified active workspace, returns true (treat as isolated) so the caller
+ * skips persisting the offer to the host history DB. Only a positively
+ * identified active workspace with sandbox mode "off", or a sandboxed one with
+ * clipboard "shared", returns false. */
 static bool active_workspace_clipboard_is_isolated(void) {
   char buf[16384];
-  if (!ipc_query("get_workspaces", buf, sizeof(buf))) return false;
+  if (!ipc_query("get_workspaces", buf, sizeof(buf))) return true;
   const char *p = buf;
   const char *end_all = buf + strlen(buf);
+  /* Server wraps the list in {"workspaces":[...]}; seek the array inside the
+   * outer object (mirror mbar's parse_ipc_workspaces). Scanning from the
+   * first '{' would match the whole outer object and conflate every
+   * workspace's active/sandbox flags into one blob. */
+  if (*p == '{') {
+    const char *wv = strstr(p, "\"workspaces\"");
+    if (!wv) return true;
+    const char *q = wv + strlen("\"workspaces\"");
+    while (q < end_all && (*q == ' ' || *q == '\t' || *q == ':')) q++;
+    if (q >= end_all || *q != '[') return true;
+    p = q + 1;
+  } else if (*p == '[') {
+    p++;
+  } else {
+    return true;
+  }
   while (p < end_all) {
     const char *obj_start = NULL;
     for (const char *q = p; q < end_all; q++) {
       if (*q == '"') { q = json_str_end(q); if (q >= end_all) break; q--; continue; }
+      if (*q == ']') break; /* end of workspaces array: no active ws found */
       if (*q == '{') { obj_start = q; break; }
     }
     if (!obj_start) break;
     const char *end = json_obj_end(obj_start);
-    if (!end) break;
+    if (!end) return true;
     size_t olen = (size_t)(end - obj_start);
     /* copy chunk (no fixed 1024 cutoff) */
     char *obj = (char *)malloc(olen + 1);
-    if (!obj) return false;
+    if (!obj) return true;
     memcpy(obj, obj_start, olen); obj[olen] = '\0';
     bool is_active = (strstr(obj, "\"active\":true") != NULL || strstr(obj, "\"active\": true") != NULL);
+    if (!is_active) { free(obj); p = end; continue; }
+    bool mode_off = (strstr(obj, "\"sandbox_mode\":\"off\"") != NULL ||
+                     strstr(obj, "\"sandbox_mode\": \"off\"") != NULL);
     bool sandboxed = (strstr(obj, "\"sandbox_mode\":\"ephemeral\"") != NULL ||
                       strstr(obj, "\"sandbox_mode\":\"persistent\"") != NULL ||
+                      strstr(obj, "\"sandbox_mode\":\"unknown\"") != NULL ||
                       strstr(obj, "\"sandbox_mode\": \"ephemeral\"") != NULL ||
-                      strstr(obj, "\"sandbox_mode\": \"persistent\"") != NULL);
+                      strstr(obj, "\"sandbox_mode\": \"persistent\"") != NULL ||
+                      strstr(obj, "\"sandbox_mode\": \"unknown\"") != NULL);
     bool shared = (strstr(obj, "\"sandbox_clipboard\":\"shared\"") != NULL ||
                    strstr(obj, "\"sandbox_clipboard\": \"shared\"") != NULL);
     free(obj);
-    if (is_active) return sandboxed && !shared;
-    p = end;
+    if (mode_off) return false;
+    if (!sandboxed) return true; /* active ws, mode missing/unrecognised: fail closed */
+    return !shared;
   }
-  return false;
+  return true; /* no active workspace positively identified: fail closed */
 }
 
 static bool resolve_db_path(char *out, size_t cap) {
@@ -448,6 +487,16 @@ static void dev_selection(void *data, struct zwlr_data_control_device_v1 *dev,
     else if (info->has_plain && info->plain_mime[0]) mime = info->plain_mime;
   }
   if (mime) {
+    /* Persistence (daemon) is gated by the fail-closed active-workspace check
+     * above. --paste intentionally bypasses that check: cross-domain refusal
+     * for paste is enforced compositor-side, where mwm_clipboard_sync_for_focus
+     * clears a selection whose tagged owner domain may not transfer to the
+     * newly focused window before a host client can read it. Data-control
+     * offers carry no owner metadata and there is no IPC query for the
+     * compositor's clip_owner_ws, so mclip cannot re-check owner domain here.
+     * Residual: a selection set by an unfocused client while a host window is
+     * already focused is tagged with the focused domain compositor-side (see
+     * selection_source_caller_domain) and is not caught by either gate. */
     if (app->paste_mode || !active_workspace_clipboard_is_isolated()) {
       char *txt = read_offer_text(app, offer, mime);
       if (txt) {

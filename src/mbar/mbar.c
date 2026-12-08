@@ -517,7 +517,10 @@ static bool ipc_request(const char *cmd, char *reply, size_t cap) {
   ssize_t wn = send(fd, req, (size_t)rlen, MSG_NOSIGNAL);
   if (wn < 0 && errno != EAGAIN) { close(fd); return false; }
 
-  /* dynamic accumulation */
+  /* dynamic accumulation, capped at the caller's reply buffer (or a small
+   * bounded drain for fire-and-forget commands): a flooding peer must not
+   * grow this without bound inside the deadline window. */
+  const size_t acc_limit = (reply && cap > 0) ? cap : 8192;
   char *acc = NULL;
   size_t off = 0, acc_cap = 0;
   bool done = false;
@@ -535,15 +538,24 @@ static bool ipc_request(const char *cmd, char *reply, size_t cap) {
     do { rn = recv(fd, chunk, sizeof(chunk), 0); } while (rn < 0 && errno == EINTR);
     if (rn == 0) break; /* EOF */
     if (rn < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK) continue; break; }
-    if (off + (size_t)rn + 1 > acc_cap) {
+    size_t room = (off + 1 < acc_limit) ? (acc_limit - 1 - off) : 0;
+    if (room == 0) break; /* reply buffer full: truncate as the copy-out below did */
+    size_t take = (size_t)rn < room ? (size_t)rn : room;
+    if (off + take + 1 > acc_cap) {
       size_t ncap = (acc_cap ? acc_cap * 2 : 8192);
-      while (ncap < off + (size_t)rn + 1) ncap *= 2;
+      if (ncap > acc_limit) ncap = acc_limit;
+      while (ncap < off + take + 1) {
+        size_t grown = ncap * 2;
+        if (grown < ncap || grown > acc_limit) { ncap = acc_limit; break; }
+        ncap = grown;
+      }
       char *na = realloc(acc, ncap);
       if (!na) { free(acc); acc = NULL; off = 0; break; }
       acc = na; acc_cap = ncap;
     }
-    memcpy(acc + off, chunk, (size_t)rn);
-    off += (size_t)rn;
+    memcpy(acc + off, chunk, take);
+    off += take;
+    if (take < (size_t)rn) break; /* truncated at acc_limit */
     if (pf.revents & (POLLHUP | POLLERR)) { /* drain then EOF */ }
     if (rem_ms <= 0) break;
   }

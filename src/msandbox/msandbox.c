@@ -123,6 +123,93 @@ static int ll_restrict_self(int ruleset_fd, uint32_t flags) {
 #endif
 }
 
+/* --- kernel keyring scrub (F3) ------------------------------------------
+ * The env allowlist does not cover kernel keyrings: the session keyring
+ * inherited across fork() can hold PAM/systemd/Kerberos credential keys
+ * reachable by the sandboxed app under the same kuid. Replace the session
+ * keyring with a fresh empty one and clear the thread keyring before exec.
+ * Raw keyctl syscall — no libkeyutils link dependency.
+ * Failure policy: warn-and-continue. keyctl is ancient (2.6.10+) and
+ * unblocked inside the sandbox, but failing closed here would break
+ * otherwise-working sandboxes on kernels/LSMs that refuse keyring joins;
+ * the warning is loud and the remaining isolation (namespaces + Landlock)
+ * is unaffected. The user credential keyring (@us, e.g. GNOME Keyring's
+ * derived keys) is deliberately NOT touched — it is shared with the host
+ * session under the same kuid and clearing it would corrupt the login. */
+#ifndef SYS_keyctl
+#  if defined(__x86_64__)
+#    define SYS_keyctl 250
+#  elif defined(__aarch64__)
+#    define SYS_keyctl 251
+#  endif
+#endif
+
+#define MS_KEYCTL_GET_KEYRING_ID        0
+#define MS_KEYCTL_JOIN_SESSION_KEYRING  1
+#define MS_KEYCTL_CLEAR                 7
+#define MS_KEY_SPEC_THREAD_KEYRING      (-1L)
+#define MS_KEY_SPEC_SESSION_KEYRING     (-3L)
+
+static long mwm_keyctl(int op, unsigned long arg2, unsigned long arg3,
+                       unsigned long arg4, unsigned long arg5) {
+#ifdef SYS_keyctl
+  return syscall(SYS_keyctl, op, arg2, arg3, arg4, arg5);
+#else
+  (void)op; (void)arg2; (void)arg3; (void)arg4; (void)arg5;
+  errno = ENOSYS;
+  return -1;
+#endif
+}
+
+static void scrub_kernel_keyrings(void) {
+  int saved_errno = 0;
+  /* (1) Replace the session keyring. JOIN creates (or joins) a named,
+   * empty session keyring and points only this process at it — unlike
+   * CLEAR on the inherited ID, this leaves the parent supervisor's /
+   * host session keyring object untouched. A per-launch unique name
+   * (realtime ns timestamp) guarantees the joined keyring starts empty
+   * even across concurrent sandboxes, not just sequentially. */
+  char sr_name[80];
+  struct timespec ts;
+  if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+    ts.tv_sec = 0;
+    ts.tv_nsec = 0;
+  }
+  snprintf(sr_name, sizeof(sr_name), "msandbox-%ld-%ld.%09ld",
+           (long)getpid(), (long)ts.tv_sec, (long)ts.tv_nsec);
+  if (mwm_keyctl(MS_KEYCTL_JOIN_SESSION_KEYRING,
+                 (unsigned long)(uintptr_t)sr_name, 0, 0, 0) < 0) {
+    if (!saved_errno) saved_errno = errno;
+  } else {
+    /* Defence in depth: clear whatever we just joined (empty unless the
+     * astronomically unlikely name collision found a populated keyring). */
+    long sid = mwm_keyctl(MS_KEYCTL_GET_KEYRING_ID,
+                          (unsigned long)MS_KEY_SPEC_SESSION_KEYRING, 0, 0, 0);
+    if (sid < 0) {
+      if (!saved_errno) saved_errno = errno;
+    } else if (mwm_keyctl(MS_KEYCTL_CLEAR, (unsigned long)sid, 0, 0, 0) < 0) {
+      if (!saved_errno) saved_errno = errno;
+    }
+  }
+  /* (2) Clear the thread keyring's contents if one exists. It is this
+   * thread's own keyring (created lazily; fork does not share the
+   * parent's), so clearing cannot affect the host session. ESRCH simply
+   * means no thread keyring exists — nothing to scrub, not a failure. */
+  long tid = mwm_keyctl(MS_KEYCTL_GET_KEYRING_ID,
+                        (unsigned long)MS_KEY_SPEC_THREAD_KEYRING, 0, 0, 0);
+  if (tid < 0) {
+    if (errno != ESRCH && !saved_errno) saved_errno = errno;
+  } else if (mwm_keyctl(MS_KEYCTL_CLEAR, (unsigned long)tid, 0, 0, 0) < 0) {
+    if (!saved_errno) saved_errno = errno;
+  }
+  if (saved_errno) {
+    fprintf(stderr,
+            "[msandbox] WARNING: kernel keyring scrub incomplete "
+            "(%s); continuing — inherited session/thread keys may remain "
+            "reachable in this sandbox.\n", strerror(saved_errno));
+  }
+}
+
 static void close_inherited_fds(void) {
 #ifdef SYS_close_range
   if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
@@ -407,17 +494,22 @@ static int add_ll_path_rule(int ruleset_fd, int abi, const char *path,
   return 1;
 }
 
-/* Returns 1 if Landlock was enforced, 0 if kernel lacks Landlock, -1 on error. */
+/* Returns 1 if Landlock was enforced, -1 on any failure (including
+ * abi < 1). Fail closed (F1): the caller aborts the launch unless the
+ * user explicitly opted in with --allow-no-landlock. gpu_node is the
+ * pre-selected /dev/dri/renderD<N> path (or NULL when GPU is off), chosen
+ * before pivot_root via mwm_sandbox_pick_render_node() so the Landlock
+ * rule covers exactly the one device node that was bind-mounted. */
 static int apply_landlock(const MwmSandboxPolicy *pol, const char *sandbox_home,
                           const char *sandbox_runtime_dir, bool has_wayland_sock,
-                          bool has_audio_sock) {
+                          bool has_audio_sock, const char *gpu_node) {
   int abi = probe_landlock_abi();
   if (abi < 1) {
-    /* explicit warning: not silently running without Landlock filesystem restrictions */
     fprintf(stderr,
-            "[msandbox] WARNING: Landlock is not available on this kernel "
-            "(abi=%d); running WITHOUT Landlock filesystem restrictions.\n", abi);
-    return 0;
+            "[msandbox] ERROR: Landlock is not available on this kernel "
+            "(abi=%d); refusing to launch without Landlock filesystem "
+            "restrictions (pass --allow-no-landlock to opt in).\n", abi);
+    return -1;
   }
 
   uint64_t fs_ro = MWM_LL_FS_EXECUTE |
@@ -481,10 +573,16 @@ static int apply_landlock(const MwmSandboxPolicy *pol, const char *sandbox_home,
       fprintf(stderr, "[msandbox] landlock add_rule(/etc/hosts) failed: %s\n", strerror(errno));
   }
 
-  /* Minimal devices: ioctl_dev strictly restricted to GPU (/dev/dri) and Audio (/dev/snd) */
+  /* Minimal devices: ioctl_dev strictly restricted to the selected GPU
+   * render node and Audio (/dev/snd). The ioctl rule targets the single
+   * /dev/dri/renderD<N> node bind-mounted into the sandbox — never the
+   * whole /dev/dri directory (which would cover card* nodes and every
+   * GPU on the host). */
   uint64_t dev_ioctl_rw = fs_rw | (abi >= 5 ? MWM_LL_FS_IOCTL_DEV : 0);
-  if (pol->gpu_enabled) {
-    if (add_ll_path_rule(ruleset_fd, abi, "/dev/dri", dev_ioctl_rw, false) < 0) {
+  if (pol->gpu_enabled && gpu_node && gpu_node[0]) {
+    if (add_ll_path_rule(ruleset_fd, abi, gpu_node, dev_ioctl_rw, false) < 0) {
+      fprintf(stderr, "[msandbox] landlock add_rule(%s) failed: %s\n",
+              gpu_node, strerror(errno));
       close(ruleset_fd);
       return -1;
     }
@@ -636,7 +734,8 @@ static void apply_allowlisted_env(const MwmSandboxPolicy *pol, const HostEnvSnap
 
 /* Assemble minimal tmpfs root hiding real $HOME and host /run/user, then pivot_root */
 static bool setup_pivot_root_fs(const MwmSandboxPolicy *pol, const HostEnvSnapshot *snap,
-                                uid_t orig_uid, bool *out_has_wl, bool *out_has_audio) {
+                                uid_t orig_uid, bool *out_has_wl, bool *out_has_audio,
+                                const char *gpu_node) {
   *out_has_wl = false;
   *out_has_audio = false;
 
@@ -720,10 +819,22 @@ static bool setup_pivot_root_fs(const MwmSandboxPolicy *pol, const HostEnvSnapsh
     fprintf(stderr, "[msandbox] mount /dev/shm tmpfs failed: %s\n", strerror(errno));
     return false;
   }
-  if (pol->gpu_enabled) {
+  if (pol->gpu_enabled && gpu_node && gpu_node[0]) {
+    /* Bind ONLY the selected render node (e.g. /dev/dri/renderD128), not
+     * the whole /dev/dri directory: sandboxed rendering needs a render
+     * node, while card* modesetting nodes and other GPUs stay host-only.
+     * Absence/failure degrades to no GPU device rather than aborting —
+     * it grants strictly less access, so the safe direction. */
     char dri_dst[700];
-    if (snprintf_checked(dri_dst, sizeof(dri_dst), "%s/dev/dri", newroot) != 0) return false;
-    (void)bind_mount_path("/dev/dri", dri_dst, false, false);
+    if (snprintf_checked(dri_dst, sizeof(dri_dst), "%s%s", newroot, gpu_node) != 0) return false;
+    int br = bind_mount_path(gpu_node, dri_dst, false, false);
+    if (br == 0) {
+      fprintf(stderr, "[msandbox] WARNING: GPU render node '%s' not present; "
+                      "sandbox launched without a GPU device.\n", gpu_node);
+    } else if (br < 0) {
+      fprintf(stderr, "[msandbox] WARNING: bind of GPU render node '%s' failed: %s; "
+                      "sandbox launched without a GPU device.\n", gpu_node, strerror(errno));
+    }
   }
   if (pol->audio_enabled) {
     char snd_dst[700];
@@ -736,7 +847,7 @@ static bool setup_pivot_root_fs(const MwmSandboxPolicy *pol, const HostEnvSnapsh
   if (snprintf_checked(tmp_dst, sizeof(tmp_dst), "%s/tmp", newroot) != 0) return false;
   if (ensure_dir_p_nofollow(tmp_dst, 01777) < 0) return false;
   if (pol->mode == MWM_SANDBOX_EPHEMERAL) {
-    if (mount("tmpfs", tmp_dst, "tmpfs", MS_NOSUID | MS_NODEV, "size=512M,mode=1777") != 0) {
+    if (mount("tmpfs", tmp_dst, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=512M,mode=1777") != 0) {
       fprintf(stderr, "[msandbox] mount ephemeral /tmp tmpfs failed: %s\n", strerror(errno));
       return false;
     }
@@ -755,7 +866,7 @@ static bool setup_pivot_root_fs(const MwmSandboxPolicy *pol, const HostEnvSnapsh
   if (snprintf_checked(home_dst, sizeof(home_dst), "%s/home/sandbox", newroot) != 0) return false;
   if (ensure_dir_p_nofollow(home_dst, 0700) < 0) return false;
   if (pol->mode == MWM_SANDBOX_EPHEMERAL) {
-    if (mount("tmpfs", home_dst, "tmpfs", MS_NOSUID | MS_NODEV, "size=512M,mode=0700") != 0) {
+    if (mount("tmpfs", home_dst, "tmpfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "size=512M,mode=0700") != 0) {
       fprintf(stderr, "[msandbox] mount ephemeral HOME tmpfs failed: %s\n", strerror(errno));
       return false;
     }
@@ -872,8 +983,11 @@ static void print_usage(void) {
          "  --vault DIR          Explicit vault directory path\n"
          "  --wayland-sock PATH  Dedicated Wayland security-context socket path\n"
          "  --net / --no-net     Allow or isolate network namespace (default: --no-net)\n"
-         "  --gpu / --no-gpu     Allow or deny /dev/dri GPU access (default: --no-gpu)\n"
+         "  --gpu / --no-gpu     Allow or deny GPU render-node access (default: --no-gpu;\n"
+         "                       --gpu exposes only the first /dev/dri/renderD<N> node)\n"
          "  --audio / --no-audio Allow or deny PipeWire/Pulse audio (default: --no-audio)\n"
+         "  --allow-no-landlock  Opt in to launching WITHOUT Landlock if it is unavailable\n"
+         "                       or fails to apply (default: fail closed and abort)\n"
          "  --check              Print kernel sandbox capabilities and exit\n"
          "  --dry-run            Validate policy & print Landlock allowlist without exec\n"
          "  --wipe DIR           Symlink-safe wipe of an ephemeral vault directory\n"
@@ -889,6 +1003,7 @@ int main(int argc, char **argv) {
   bool audio_set = false, audio_val = false;
   bool check_only = false;
   bool dry_run = false;
+  bool allow_no_landlock = false;
   const char *vault_arg = NULL;
   const char *wl_sock = NULL;
   const char *wipe_dir = NULL;
@@ -909,6 +1024,8 @@ int main(int argc, char **argv) {
       check_only = true;
     } else if (strcmp(a, "--dry-run") == 0) {
       dry_run = true;
+    } else if (strcmp(a, "--allow-no-landlock") == 0) {
+      allow_no_landlock = true;
     } else if (strcmp(a, "--workspace") == 0 && i + 1 < argc) {
       /* strtol with endptr + range validation; reject invalid CLI args */
       const char *wstr = argv[++i];
@@ -957,13 +1074,29 @@ int main(int argc, char **argv) {
   }
 
   if (check_only) {
+    /* Probe for real; never claim support unconditionally (F12). Only
+     * Landlock ABI and no_new_privs are probed here — namespaces and
+     * pivot_root can only be proven inside a forked child, so they are
+     * reported as not-probed prerequisites instead of asserted facts. */
+    errno = 0;
     int abi = probe_landlock_abi();
+    int saved_errno = errno;
+    int nnp = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
     printf("msandbox capabilities:\n");
-    printf("  landlock_abi=%d (%s)\n", abi > 0 ? abi : 0, abi > 0 ? "supported" : "unavailable");
-    printf("  no_new_privs=supported\n");
-    printf("  pivot_root=supported\n");
-    printf("  namespaces=user,mnt,pid,ipc,uts,net\n");
-    return 0;
+    if (abi >= 1) {
+      printf("  landlock_abi=%d (supported)\n", abi);
+    } else {
+      printf("  landlock_abi=0 (unavailable: %s)\n",
+             saved_errno ? strerror(saved_errno) : "probe failed");
+    }
+    printf("  no_new_privs=%s\n",
+           nnp == 1 ? "supported (already set)" :
+           nnp == 0 ? "unset (msandbox sets it at launch)" : strerror(errno));
+    printf("  namespaces=user,mnt,pid,ipc,uts,net (requires unprivileged userns; not probed)\n");
+    printf("  pivot_root=required at launch (not probed; needs mount namespace)\n");
+    printf("  landlock_required=yes (--allow-no-landlock opts out explicitly)\n");
+    /* Exit status mirrors Landlock availability so scripts can gate on it. */
+    return abi >= 1 ? 0 : 1;
   }
 
   if (wipe_dir) {
@@ -1014,12 +1147,50 @@ int main(int argc, char **argv) {
   if (dry_run) {
     MwmLandlockRule rules[64];
     int n = mwm_sandbox_build_fs_rules(&pol, rules, 64);
-    printf("msandbox dry-run: ws=%d mode=%s net=%d gpu=%d audio=%d vault=%s rules=%d\n",
+    int abi = probe_landlock_abi();
+    printf("msandbox dry-run: ws=%d mode=%s net=%d gpu=%d audio=%d vault=%s rules=%d "
+           "landlock_abi=%d allow_no_landlock=%d\n",
            pol.workspace_idx + 1, mwm_sandbox_mode_str(pol.mode),
            pol.net_enabled ? 1 : 0, pol.gpu_enabled ? 1 : 0,
-           pol.audio_enabled ? 1 : 0, pol.vault_dir, n);
+           pol.audio_enabled ? 1 : 0, pol.vault_dir, n,
+           abi > 0 ? abi : 0, allow_no_landlock ? 1 : 0);
+    if (abi < 1 && !allow_no_landlock) {
+      printf("  NOTE: Landlock unavailable on this kernel — a real launch "
+             "would fail closed (see --allow-no-landlock).\n");
+    }
+    /* Enforcement happens inside the pivoted sandbox, so report the
+     * sandbox-side paths actually granted there (F12) — the host vault
+     * and socket paths below are mount sources, not paths the sandboxed
+     * app can reach. */
+    printf("  enforcement paths inside sandbox:\n");
+    printf("    [ro] /usr /lib /lib64 /bin /sbin /etc/ld.so.cache /etc/fonts /etc/ssl /etc/pki\n");
+    if (pol.net_enabled) {
+      printf("    [ro] /etc/resolv.conf /etc/hosts\n");
+    }
+    printf("    [ro] /proc\n");
+    printf("    [rw] /dev/null /dev/zero /dev/shm\n");
+    printf("    [ro] /dev/urandom /dev/random\n");
+    if (pol.gpu_enabled) {
+      char gpu_node[64];
+      gpu_node[0] = '\0';
+      (void)mwm_sandbox_pick_render_node(gpu_node, sizeof(gpu_node));
+      printf("    [rw] %s (selected render node only)\n", gpu_node[0] ? gpu_node : "/dev/dri/renderD128");
+    }
+    if (pol.audio_enabled) {
+      printf("    [rw] /dev/snd\n");
+    }
+    printf("    [rw] /tmp /home/sandbox /run/user/%u\n", (unsigned)getuid());
+    if (pol.wayland_socket[0]) {
+      printf("    [rw] /run/user/%u/wayland-0 (bind of %s)\n",
+             (unsigned)getuid(), pol.wayland_socket);
+    }
+    if (pol.audio_enabled) {
+      printf("    [rw] /run/user/%u/pipewire-0 (only if the host socket exists)\n",
+             (unsigned)getuid());
+    }
+    printf("  host-side policy sources (mounted into sandbox, not directly reachable):\n");
     for (int i = 0; i < n; i++) {
-      printf("  [%s] %s\n", rules[i].read_write ? "rw" : "ro", rules[i].path);
+      printf("    [%s] %s\n", rules[i].read_write ? "rw" : "ro", rules[i].path);
     }
     return 0;
   }
@@ -1134,6 +1305,18 @@ int main(int argc, char **argv) {
     { int st = 0; pid_t r = waitpid(init_pid, &st, WNOHANG);
       if (r == init_pid) { status = st; got_status = true; } }
 
+    /* poll/wait/signalfd error paths must never leave the PID-1 init
+     * running orphaned (F5): SIGKILL it and reap it before returning.
+     * (PR_SET_PDEATHSIG in init covers the supervisor dying outright;
+     * this covers the supervisor surviving but its wait loop failing.) */
+    if (!got_status) {
+      int st = 0;
+      pid_t rr;
+      (void)kill(init_pid, SIGKILL);
+      while ((rr = waitpid(init_pid, &st, 0)) < 0 && errno == EINTR) { }
+      if (rr == init_pid) { status = st; got_status = true; }
+    }
+
     (void)sigprocmask(SIG_SETMASK, &porig, NULL);
     if (psfd >= 0) close(psfd);
 
@@ -1153,8 +1336,35 @@ int main(int argc, char **argv) {
   }
 
   /* --- Inside new PID namespace as PID 1 --- */
+  /* Parent-death handling (F5): if the host supervisor dies — even via
+   * SIGKILL, which no signal handler could forward — the kernel kills
+   * this PID-1 init instead of orphaning the whole sandbox namespace.
+   * Residual race: parent dying between fork() and this prctl() is not
+   * detectable here (in the new PID namespace the out-of-namespace
+   * parent legitimately reads as ppid 0, so the usual getppid() check
+   * cannot distinguish "already dead" from "alive"). The window is the
+   * fork→prctl gap only. */
+  if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0) {
+    fprintf(stderr, "[msandbox] PR_SET_PDEATHSIG failed: %s\n", strerror(errno));
+  }
+
+  /* Select the GPU render node now, while host /dev/dri is still visible
+   * (pre-pivot); the same path string is reused for the bind mount and
+   * the post-pivot Landlock rule. */
+  char gpu_node[256];
+  gpu_node[0] = '\0';
+  const char *gpu_node_arg = NULL;
+  if (pol.gpu_enabled) {
+    if (mwm_sandbox_pick_render_node(gpu_node, sizeof(gpu_node)) == 0) {
+      fprintf(stderr, "[msandbox] WARNING: no /dev/dri/renderD* node found; "
+                      "using conventional fallback '%s' (bind/rule are no-ops "
+                      "while it is absent).\n", gpu_node);
+    }
+    if (gpu_node[0]) gpu_node_arg = gpu_node;
+  }
+
   bool has_wl = false, has_audio = false;
-  if (!setup_pivot_root_fs(&pol, &env_snap, orig_uid, &has_wl, &has_audio)) {
+  if (!setup_pivot_root_fs(&pol, &env_snap, orig_uid, &has_wl, &has_audio, gpu_node_arg)) {
     fprintf(stderr, "[msandbox] Isolated filesystem setup failed; aborting launch.\n");
     _exit(1);
   }
@@ -1172,10 +1382,20 @@ int main(int argc, char **argv) {
     _exit(1);
   }
 
-  int ll_rc = apply_landlock(&pol, sandbox_home, sandbox_runtime_dir, has_wl, has_audio);
+  int ll_rc = apply_landlock(&pol, sandbox_home, sandbox_runtime_dir, has_wl,
+                             has_audio, gpu_node_arg);
   if (ll_rc < 0) {
-    fprintf(stderr, "[msandbox] Landlock enforcement failed; aborting launch.\n");
-    _exit(1);
+    if (allow_no_landlock) {
+      /* Explicit opt-in (F1): namespaces/pivot_root still confine the
+       * app, but Landlock filesystem/device restrictions are absent.
+       * Ruleset application is atomic at restrict_self, so no partial
+       * Landlock policy can be half-active here. */
+      fprintf(stderr, "[msandbox] WARNING: continuing WITHOUT Landlock "
+                      "enforcement (--allow-no-landlock opt-in).\n");
+    } else {
+      fprintf(stderr, "[msandbox] Landlock enforcement failed; aborting launch.\n");
+      _exit(1);
+    }
   }
 
   if (chdir(sandbox_home) != 0) {
@@ -1201,6 +1421,9 @@ int main(int argc, char **argv) {
     (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
     if (sfd >= 0) close(sfd);
     (void)setpgid(0, 0);
+    /* F3: scrub kernel keyrings last, in the exact child that execs —
+     * after env scrub and Landlock, immediately before execvp. */
+    scrub_kernel_keyrings();
     execvp(argv[cmd_idx], &argv[cmd_idx]);
     fprintf(stderr, "[msandbox] execvp('%s') failed: %s\n", argv[cmd_idx], strerror(errno));
     _exit(127);

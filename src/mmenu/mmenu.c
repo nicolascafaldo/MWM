@@ -363,6 +363,12 @@ static bool find_ipc_socket(char *out, size_t cap) {
   return ok;
 }
 
+static int64_t mmenu_monotonic_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
 static bool ipc_cmd(const char *cmd, char *reply, size_t cap) {
   if (reply && cap > 0) reply[0] = '\0';
   char sock[512];
@@ -393,8 +399,17 @@ static bool ipc_cmd(const char *cmd, char *reply, size_t cap) {
     return false;
   }
   if (reply && cap > 1) {
+    /* Overall 300 ms read deadline (not per-recv): a peer dripping one byte
+     * every <300 ms must not stall us indefinitely. Re-arm SO_RCVTIMEO with
+     * the remaining budget before each recv. */
     size_t off = 0;
+    int64_t deadline = mmenu_monotonic_ms() + 300;
     while (off + 1 < cap) {
+      int64_t rem = deadline - mmenu_monotonic_ms();
+      if (rem <= 0) break;
+      struct timeval rtv = {.tv_sec = (time_t)(rem / 1000),
+                            .tv_usec = (suseconds_t)((rem % 1000) * 1000)};
+      (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
       ssize_t rn = recv(fd, reply + off, cap - 1 - off, 0);
       if (rn <= 0) break;
       off += (size_t)rn;
@@ -687,18 +702,39 @@ static void spawn_in_terminal(char *const inner_argv[]) {
   spawn_argv(argv);
 }
 
+/* mmenu only runs attached to this compositor (layer-shell), so there is no
+ * standalone mode: a failed IPC exec must not silently exec outside the
+ * active workspace sandbox. Direct exec is allowed only on explicit opt-in
+ * via MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1 (same override as the launcher). */
+static bool unsandboxed_launch_allowed(void) {
+  const char *ov = getenv("MODERNWM_ALLOW_UNSANDBOXED_LAUNCH");
+  return ov && strcmp(ov, "1") == 0;
+}
+
 static bool ipc_exec_or_fallback(const char *exec_str, char *const fallback_argv[]) {
   char cmd[240];
   char reply[128] = "";
   int n = snprintf(cmd, sizeof(cmd), "exec %s", exec_str);
   if (n > 0 && (size_t)n < sizeof(cmd) && ipc_cmd(cmd, reply, sizeof(reply))) {
-    if (strstr(reply, "\"ok\":true") != NULL) return true;
+    if (strstr(reply, "\"ok\":true") != NULL || strstr(reply, "\"ok\": true") != NULL)
+      return true;
   }
-  spawn_argv(fallback_argv);
-  return true;
+  if (unsandboxed_launch_allowed()) {
+    spawn_argv(fallback_argv);
+    return true;
+  }
+  fprintf(stderr,
+          "[mmenu] refusing unsandboxed launch of '%s': compositor IPC exec failed "
+          "(set MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1 to allow direct exec)\n",
+          exec_str);
+  return false;
 }
 
 static void execute_zone(MmenuApp *app, const MmenuZone *z) {
+  /* Keep the menu open when a launch was refused (IPC exec failed and no
+   * unsandboxed override), so the click is not silently swallowed as a
+   * successful launch; the refusal is reported on stderr by the helper. */
+  bool keep_open = false;
   switch (z->kind) {
   case MMENU_ACT_CLOSE:
     break;
@@ -710,7 +746,7 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
   case MMENU_ACT_TERMINAL: {
     const char *term = detect_terminal();
     char *const fb[] = {(char *)term, NULL};
-    ipc_exec_or_fallback(term, fb);
+    if (!ipc_exec_or_fallback(term, fb)) keep_open = true;
     break;
   }
   case MMENU_ACT_BROWSER: {
@@ -719,10 +755,10 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
                    : (has_executable("brave") ? "brave" : NULL));
     if (br) {
       char *const fb[] = {(char *)br, NULL};
-      ipc_exec_or_fallback(br, fb);
+      if (!ipc_exec_or_fallback(br, fb)) keep_open = true;
     } else {
       char *const fb[] = {"xdg-open", "https://", NULL};
-      ipc_exec_or_fallback("xdg-open https://", fb);
+      if (!ipc_exec_or_fallback("xdg-open https://", fb)) keep_open = true;
     }
     break;
   }
@@ -749,7 +785,7 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
     }
     if (gui_fm) {
       char *const fb[] = {(char *)gui_fm, NULL};
-      ipc_exec_or_fallback(gui_fm, fb);
+      if (!ipc_exec_or_fallback(gui_fm, fb)) keep_open = true;
     } else if (tui_fm) {
       const char *term = detect_terminal();
       char cmd[320];
@@ -759,9 +795,19 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
       char reply[128] = "";
       char req[384];
       snprintf(req, sizeof(req), "exec %s", cmd);
-      if (!(ipc_cmd(req, reply, sizeof(reply)) && strstr(reply, "\"ok\":true"))) {
-        char *const inner[] = {(char *)tui_fm, NULL};
-        spawn_in_terminal(inner);
+      if (!(ipc_cmd(req, reply, sizeof(reply)) &&
+            (strstr(reply, "\"ok\":true") != NULL ||
+             strstr(reply, "\"ok\": true") != NULL))) {
+        if (unsandboxed_launch_allowed()) {
+          char *const inner[] = {(char *)tui_fm, NULL};
+          spawn_in_terminal(inner);
+        } else {
+          fprintf(stderr,
+                  "[mmenu] refusing unsandboxed launch of '%s': compositor IPC exec failed "
+                  "(set MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1 to allow direct exec)\n",
+                  cmd);
+          keep_open = true;
+        }
       }
     } else {
       const char *home = getenv("HOME");
@@ -769,7 +815,7 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
       char *const fb[] = {"xdg-open", (char *)home, NULL};
       char req[1024];
       snprintf(req, sizeof(req), "xdg-open \"%s\"", home); /* same path as fallback */
-      ipc_exec_or_fallback(req, fb);
+      if (!ipc_exec_or_fallback(req, fb)) keep_open = true;
     }
     break;
   }
@@ -801,7 +847,7 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
   default:
     break;
   }
-  app->running = false;
+  if (!keep_open) app->running = false;
 }
 
 static void draw_styled_rect(cairo_t *cr, const MmenuApp *app,

@@ -286,6 +286,8 @@ static bool json_extract_bool_bounded(const char *start, const char *end,
   return false;
 }
 
+static long long now_ms(void); /* defined at end of file */
+
 static void query_ipc_windows(MshotApp *app) {
   app->window_count = 0;
   app->hover_win = -1;
@@ -316,7 +318,16 @@ static void query_ipc_windows(MshotApp *app) {
   }
   char buf[16384];
   size_t total = 0;
+  /* Overall 300 ms read deadline (not per-recv): a peer dripping one byte
+   * every <300 ms must not stall us indefinitely. Re-arm SO_RCVTIMEO with
+   * the remaining budget before each recv. */
+  long long deadline = now_ms() + 300;
   while (total + 1 < sizeof(buf)) {
+    long long rem = deadline - now_ms();
+    if (rem <= 0) break;
+    struct timeval rtv = {.tv_sec = (time_t)(rem / 1000),
+                          .tv_usec = (suseconds_t)((rem % 1000) * 1000)};
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
     ssize_t n = recv(fd, buf + total, sizeof(buf) - 1 - total, 0);
     if (n > 0) total += (size_t)n;
     else if (n < 0 && errno == EINTR) continue;
