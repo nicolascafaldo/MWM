@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Privileged-context PATH hygiene (F10): when run under sudo/root, drop any
+# caller-supplied PATH (which may name a user-writable directory first) and
+# use only system directories for every helper resolved below. Non-root
+# runs keep the caller's PATH (their own build tools may legitimately live
+# there; sudo's secure_path governs the sudo subprocesses themselves).
+if [ -x /usr/bin/id ] && [ "$(/usr/bin/id -u)" -eq 0 ]; then
+  PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+  export PATH
+fi
+
 # ModernWM Wayland Desktop Environment Installer
 # Supported distribution: Fedora 44 - 45 (dnf / dnf5)
 # Minimum Linux kernel: 7.1.0 (validated on Fedora 45 kernel 7.3.4)
@@ -73,9 +83,19 @@ info()  { printf '[modernwm] %s\n' "$*"; }
 warn()  { printf '[modernwm:warn] %s\n' "$*" >&2; }
 die()   { printf '[modernwm:error] %s\n' "$*" >&2; exit 1; }
 
+# Guard for rm -rf targets derived from the environment (F10): refuse the
+# empty string and the filesystem root before any recursive removal.
+require_safe_rm_target() {
+  case "${1:-}" in
+    ''|/) die "Refusing recursive removal on empty/root path for $2." ;;
+  esac
+}
+
 as_root() {
   if [ "$(id -u)" -eq 0 ]; then
     "$@"
+  elif [ -x /usr/bin/sudo ]; then
+    /usr/bin/sudo "$@"
   elif command -v sudo >/dev/null 2>&1; then
     sudo "$@"
   else
@@ -113,6 +133,20 @@ check_kernel() {
   fi
 }
 
+# Print the unquoted value of key $1 from /etc/os-release WITHOUT sourcing
+# the file as shell code (F10): os-release is data controlled by the base
+# system image, and executing it would run any $(...) payloads it contained
+# in this privileged script. Callers validate the charset before use.
+os_release_value() {
+  local key="$1" val=""
+  val="$(sed -n "s/^${key}=//p" /etc/os-release 2>/dev/null | head -n 1)"
+  case "$val" in
+    \"*\") val="${val:1:${#val}-2}" ;;
+    \'*\') val="${val:1:${#val}-2}" ;;
+  esac
+  printf '%s' "$val"
+}
+
 detect_distro() {
   DISTRO="unknown"
   if [ ! -r /etc/os-release ]; then
@@ -121,33 +155,44 @@ detect_distro() {
     fi
     die "Cannot read /etc/os-release to detect distribution."
   fi
-  # shellcheck disable=SC1091
-  . /etc/os-release
 
-  case "${ID:-}" in
+  local os_id os_id_like os_ver
+  os_id="$(os_release_value ID)"
+  os_id_like="$(os_release_value ID_LIKE)"
+  os_ver="$(os_release_value VERSION_ID)"
+  # Strict validation before these values touch messages, paths or tests:
+  # anything outside the os-release token charset is discarded, never used.
+  [[ "$os_id" =~ ^[A-Za-z0-9._-]+$ ]] || os_id=""
+  [[ -z "$os_id_like" || "$os_id_like" =~ ^[A-Za-z0-9._-]+( [A-Za-z0-9._-]+)*$ ]] || os_id_like=""
+  [[ "$os_ver" =~ ^[A-Za-z0-9._-]+$ ]] || os_ver=""
+
+  case "$os_id" in
     fedora)
-      local fver="${VERSION_ID%%.*}"
+      local fver="${os_ver%%.*}"
       if [ "$fver" != "44" ] && [ "$fver" != "45" ]; then
-        warn "Fedora ${VERSION_ID:-unknown} detected; validated target is Fedora 44 - 45."
+        warn "Fedora ${os_ver:-unknown} detected; validated target is Fedora 44 - 45."
       else
-        info "Detected Fedora ${VERSION_ID} (supported)"
+        info "Detected Fedora ${os_ver} (supported)"
       fi
       DISTRO="fedora"
       ;;
     *)
-      if printf '%s' "${ID_LIKE:-}" | grep -qiE 'fedora'; then
-        info "Detected Fedora-compatible distribution (${ID})"
+      if printf '%s' "$os_id_like" | grep -qiE 'fedora'; then
+        info "Detected Fedora-compatible distribution (${os_id:-unknown})"
         DISTRO="fedora"
       elif [ "$CLEAN_ONLY" -eq 1 ] || [ "$SKIP_DEPS" -eq 1 ]; then
         DISTRO="unknown"
       else
-        die "Unsupported distribution '${ID:-unknown}'. ModernWM targets Fedora 44 - 45."
+        die "Unsupported distribution '${os_id:-unknown}'. ModernWM targets Fedora 44 - 45."
       fi
       ;;
   esac
 }
 
 clean_previous_install() {
+  # Env-derived roots used by rm -rf below must never be empty or "/" (F10).
+  require_safe_rm_target "${REPO_ROOT:-}" "repo root"
+  require_safe_rm_target "${TARGET_HOME:-}" "target home"
   info "Cleaning previous ModernWM installations..."
 
   if command -v pkill >/dev/null 2>&1; then
@@ -186,6 +231,15 @@ clean_previous_install() {
 
   local prefixes=(/usr /usr/local)
   if [ -n "${PREFIX:-}" ] && [ "${PREFIX}" != "/usr" ] && [ "${PREFIX}" != "/usr/local" ]; then
+    # PREFIX becomes the root of rm -rf targets below: require an absolute,
+    # non-root path with no parent-traversal components (F10).
+    case "$PREFIX" in
+      /*) ;;
+      *) die "Refusing non-absolute PREFIX '$PREFIX' for cleanup paths." ;;
+    esac
+    case "$PREFIX" in
+      /|*/../*|*/..) die "Refusing unsafe PREFIX '$PREFIX' for cleanup paths." ;;
+    esac
     prefixes+=("${PREFIX}")
   fi
 
@@ -239,7 +293,7 @@ clean_previous_install() {
   done
   if [ "${#sys_paths[@]}" -gt 0 ]; then
     info "Removing leftover system install files..."
-    as_root rm -rf "${sys_paths[@]}"
+    as_root rm -rf -- "${sys_paths[@]}"
   fi
 
   local user_paths=()
@@ -268,7 +322,7 @@ clean_previous_install() {
   done
   if [ "${#user_paths[@]}" -gt 0 ]; then
     info "Removing leftover per-user install files..."
-    rm -rf "${user_paths[@]}"
+    rm -rf -- "${user_paths[@]}"
   fi
 
   local resolved
@@ -282,9 +336,9 @@ clean_previous_install() {
         *) continue ;;
       esac
       if [ -w "$(dirname "$resolved")" ]; then
-        rm -f "$resolved" || true
+        rm -f -- "$resolved" || true
       else
-        as_root rm -f "$resolved" || true
+        as_root rm -f -- "$resolved" || true
       fi
     done < <(type -ap "$name" 2>/dev/null || true)
   done
@@ -306,7 +360,7 @@ clean_previous_install() {
     /etc/fonts/conf.d/99-modernwm-fonts.conf \
     /etc/systemd/user/modernwm.service; do
     if [ -L "$p" ] || [ -e "$p" ]; then
-      as_root rm -f "$p" || true
+      as_root rm -f -- "$p" || true
     fi
   done
 
@@ -318,7 +372,7 @@ clean_previous_install() {
     info "Cleaning stale build artifacts in $REPO_ROOT ..."
     make -C "$REPO_ROOT" clean >/dev/null 2>&1 || true
   fi
-  rm -rf \
+  rm -rf -- \
     "$REPO_ROOT/build" \
     "$REPO_ROOT"/src/compositor/xdg-shell-protocol.h \
     "$REPO_ROOT"/src/compositor/xdg-shell-client-protocol.h \
@@ -337,8 +391,9 @@ clean_previous_install() {
   refresh_system_caches
 
   if [ "$PURGE_CONFIG" -eq 1 ] && [ -d "$MODERNWM_CONFIG_DIR" ]; then
+    require_safe_rm_target "$MODERNWM_CONFIG_DIR" "ModernWM config dir"
     info "Removing user config directory $MODERNWM_CONFIG_DIR (--purge-config)..."
-    rm -rf "$MODERNWM_CONFIG_DIR"
+    rm -rf -- "$MODERNWM_CONFIG_DIR"
   fi
 }
 

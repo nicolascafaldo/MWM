@@ -41,3 +41,33 @@ clients' fail-open issues are mitigations, not root causes).
 ## Suggested fix order
 
 A → B → C → D → E → F, `make test` green after each task.
+
+## Resolution status
+
+All findings above were addressed in Waves 1–3 plus a final sweep
+(commits `aa47f70`, `5428b15`, `d8e0732`, and the final-sweep commit),
+with `make test` green (1772 assertions) after each wave. Accepted
+residuals, by design or documented in code:
+
+- Same-UID, same-userns clients remain trusted (required for `mlock`
+  & friends); the boundary enforced everywhere is sandbox/foreign-userns
+  vs. host, plus (for IPC) possession of the per-session token.
+- Clipboard attribution is focus-corroborated: wlroots 0.20 does not
+  expose the owning client of a `wlr_data_source`, so an unfocused
+  client setting the selection while another domain holds focus can
+  be misattributed. Unattributable offers fail closed (UNKNOWN domain).
+- Screencopy has no compositor hook or consent portal; it is gated by
+  the privileged-global filter only.
+- Secret Service keeps spec `dh-ietf1024` (clients negotiate only that
+  name); `plain` sessions are now rejected. ~80-bit-class DH residual
+  is documented in `src/waykey/waykey_vault.h`.
+- No seccomp profile in msandbox (an allowlist for arbitrary apps is
+  too breakage-prone); resource limits are NOFILE-soft only. FSIZE/
+  NPROC/AS limits were deliberately not set (see `msandbox.c` comments).
+- Packaging F9 detection keys on installed-under-`/usr` scripts; a
+  custom `PREFIX` outside `/usr` keeps dev-tree resolution.
+- A pre-existing ordering window remains between the compositor's
+  vault wipe/recreate (`mwm_tiling.c`) and a supervisor's release-wipe;
+  the lock-file inode race itself is fixed.
+- mmenu's own host tools (Launcher/Config/Wallpaper actions) still spawn
+  directly; only app launches are sandbox-routed/fail-closed.

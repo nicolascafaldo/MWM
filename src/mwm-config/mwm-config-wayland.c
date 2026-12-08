@@ -3025,16 +3025,26 @@ static void picker_handle_drag(WaylandGui *app, double px, double py) {
 
 static void apply_wallpaper_live(WaylandGui *app) {
   char cmd[700];
+  bool path_ipc_ok = true;
   if (app->state->wallpaper_path[0]) {
-    /* match compositor order: set_wallpaper "<path>" <mode> */
-    snprintf(cmd, sizeof(cmd), "set_wallpaper \"%s\" %s",
-             app->state->wallpaper_path,
-             app->state->wallpaper_mode[0] ? app->state->wallpaper_mode : "fill");
+    /* Paths with controls (incl. CR/LF) or '"' cannot be represented in
+     * the quoted IPC form: skip the live send (Save & Reload still
+     * applies the saved config) instead of corrupting the request. */
+    path_ipc_ok = tui_wallpaper_path_ipc_safe(app->state->wallpaper_path);
+    if (path_ipc_ok) {
+      /* match compositor order: set_wallpaper "<path>" <mode> */
+      snprintf(cmd, sizeof(cmd), "set_wallpaper \"%s\" %s",
+               app->state->wallpaper_path,
+               modernwm_wallpaper_mode_str(
+                   modernwm_parse_wallpaper_mode(app->state->wallpaper_mode)));
+    } else {
+      cmd[0] = '\0';
+    }
   } else {
     /* clearing: set_wallpaper none solid */
     snprintf(cmd, sizeof(cmd), "set_wallpaper none solid");
   }
-  bool live = tui_send_ipc_command(cmd);
+  bool live = path_ipc_ok && tui_send_ipc_command(cmd);
   if (app->state->wallpaper_color[0]) {
     char ccmd[64];
     snprintf(ccmd, sizeof(ccmd), "set_wallpaper_color %s", app->state->wallpaper_color);
@@ -3042,6 +3052,9 @@ static void apply_wallpaper_live(WaylandGui *app) {
   }
   if (live) {
     snprintf(app->status_msg, sizeof(app->status_msg), "Applied wallpaper live via IPC");
+  } else if (!path_ipc_ok) {
+    snprintf(app->status_msg, sizeof(app->status_msg),
+             "Wallpaper path cannot be sent over IPC — press Save & Reload [S]");
   } else {
     snprintf(app->status_msg, sizeof(app->status_msg), "Wallpaper selected — press Save & Reload [S]");
   }

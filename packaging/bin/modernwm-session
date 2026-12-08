@@ -5,6 +5,19 @@ set -u
 # 077 so the session log (session IDs, runtime paths, compositor argv) and
 # any state dirs created below are owner-only, never world-readable.
 umask 077
+
+# Installed-system detection (F9): resolve before any cd, from this
+# script's own directory. When running from a system path (/usr/*, e.g.
+# the packaged /usr/bin/modernwm-session), the compositor is taken from
+# the sibling install / /usr/bin only — never via ambient $PATH, which
+# could shadow the system binary with a writable dev-tree build.
+# Repo-tree runs keep the previous $PATH-aware dev behaviour.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALLED_BIN=0
+case "$SCRIPT_DIR" in
+  /usr/*) INSTALLED_BIN=1 ;;
+esac
+
 if [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
   cd "$HOME" 2>/dev/null || true
 fi
@@ -96,7 +109,11 @@ export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
 export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
 
 COMP_BIN="/usr/bin/modernwm-compositor"
-if command -v modernwm-compositor >/dev/null 2>&1; then
+if [ "$INSTALLED_BIN" -eq 1 ]; then
+  if [ -x "$SCRIPT_DIR/modernwm-compositor" ]; then
+    COMP_BIN="$SCRIPT_DIR/modernwm-compositor"
+  fi
+elif command -v modernwm-compositor >/dev/null 2>&1; then
   COMP_BIN="$(command -v modernwm-compositor)"
 fi
 

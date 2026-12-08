@@ -60,10 +60,23 @@ int mwm_layout_solve(const MwmLayoutSpec *spec, int count, MwmRect *out_rects) {
   if (!spec || count < 0 || (count > 0 && !out_rects)) return -1;
   if (count == 0) return 0;
 
+  /* Entry hardening (latent-dead-code duty): reject absurd sizes/coords
+   * before any int arithmetic (area_x + g_out, area_w - 48, g_in * n, ...)
+   * can overflow, instead of relying on every caller to clamp. Bounds are
+   * output-class generous (65536 px covers multi-8K desktops), far above
+   * anything the compositor's own clamps produce. */
+  if (count > 1024) return -1;
+  if (spec->area_w < 0 || spec->area_h < 0 ||
+      spec->area_w > 65536 || spec->area_h > 65536) return -1;
+  if (spec->area_x < -65536 || spec->area_x > 65536 ||
+      spec->area_y < -65536 || spec->area_y > 65536) return -1;
+
   int g_out = spec->monocle_fullscreen ? 0 : spec->gaps_out;
   if (g_out < 0) g_out = 0;
+  if (g_out > 4096) g_out = 4096;
   int g_in = spec->gaps_in;
   if (g_in < 0) g_in = 0;
+  if (g_in > 4096) g_in = 4096;
 
   int ux = spec->area_x + g_out;
   int uy = spec->area_y + g_out;
@@ -80,9 +93,11 @@ int mwm_layout_solve(const MwmLayoutSpec *spec, int count, MwmRect *out_rects) {
   if (uh < 180) uh = 180;
 
   double master_ratio = spec->master_ratio;
-  if (master_ratio < 0.25 || master_ratio > 0.85) master_ratio = 0.56;
+  /* isfinite first: NaN comparisons are all false, so a NaN ratio would
+   * otherwise slip past the range check into an llround() cast (UB). */
+  if (!isfinite(master_ratio) || master_ratio < 0.25 || master_ratio > 0.85) master_ratio = 0.56;
   double spiral_ratio = spec->spiral_ratio;
-  if (spiral_ratio < 0.35 || spiral_ratio > 0.75) spiral_ratio = 0.618;
+  if (!isfinite(spiral_ratio) || spiral_ratio < 0.35 || spiral_ratio > 0.75) spiral_ratio = 0.618;
 
   if (spec->monocle_fullscreen || spec->layout == MWM_LAYOUT_MONOCLE) {
     int foc = (spec->focused_idx >= 0 && spec->focused_idx < count) ? spec->focused_idx : 0;

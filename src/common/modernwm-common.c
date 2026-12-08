@@ -343,7 +343,17 @@ bool modernwm_json_extract_str(const char *json, const char *key,
         unsigned int cp = ((unsigned int)d0 << 12) | ((unsigned int)d1 << 8) |
                           ((unsigned int)d2 << 4) | (unsigned int)d3;
         q += 4;
-        if (cp < 0x80u) {
+        if (cp == 0) {
+          /* \u0000 must not embed a NUL byte into the C string value
+           * (it would silently truncate every later C-string consumer
+           * while len-based bookkeeping still counts the tail). Emit
+           * U+FFFD instead; well-formed inputs are unaffected. */
+          if (len + 3 < cap) {
+            out[len++] = (char)0xEFu;
+            out[len++] = (char)0xBFu;
+            out[len++] = (char)0xBDu;
+          }
+        } else if (cp < 0x80u) {
           if (len + 1 < cap) out[len++] = (char)cp;
         } else if (cp < 0x800u) {
           if (len + 2 < cap) {

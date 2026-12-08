@@ -250,6 +250,18 @@ static bool parse_bool(const char *v) {
           strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0);
 }
 
+/* Bounded config integer: strtol + ERANGE/endptr/range checks instead of
+ * atoi (overflow on a long digit run is UB). False keeps the default. */
+static bool parse_config_int(const char *v, int lo, int hi, int *out) {
+  if (!v || !out) return false;
+  errno = 0;
+  char *end = NULL;
+  long n = strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || !end || *end != '\0' || n < lo || n > hi) return false;
+  *out = (int)n;
+  return true;
+}
+
 static void cfg_set_defaults(MbarConfig *c) {
   memset(c, 0, sizeof(*c));
   c->enabled = true;
@@ -391,9 +403,9 @@ static void load_modernwm_config(MbarConfig *c) {
       else if (strcmp(k, "show_brightness") == 0) c->show_brightness = parse_bool(v);
       else if (strcmp(k, "show_media") == 0) c->show_media = parse_bool(v);
     } else if (strcmp(sec, "decoration") == 0) {
-      if (strcmp(k, "rounding") == 0) c->rounding = atoi(v);
-      else if (strcmp(k, "border_size") == 0) c->border_size = atoi(v);
-      else if (strcmp(k, "border_angle") == 0) c->border_angle = atoi(v);
+      if (strcmp(k, "rounding") == 0) { int n; if (parse_config_int(v, 0, 64, &n)) c->rounding = n; }
+      else if (strcmp(k, "border_size") == 0) { int n; if (parse_config_int(v, 0, 64, &n)) c->border_size = n; }
+      else if (strcmp(k, "border_angle") == 0) { int n; if (parse_config_int(v, -360, 360, &n)) c->border_angle = n; }
       else if (strcmp(k, "border_style") == 0) safe_copy(c->border_style, sizeof(c->border_style), v);
       else if (strcmp(k, "border_color_a") == 0 && parse_hex_rgb(v, &c->border_a)) c->has_border_a = true;
       else if (strcmp(k, "border_color_b") == 0 && parse_hex_rgb(v, &c->border_b)) c->has_border_b = true;
@@ -727,7 +739,13 @@ static void parse_ipc_workspaces(MbarApp *app, const char *json) {
     const char *nkey = json_find_key(obj_start, olen, "name", NULL);
     if (!v || !nkey) { p = obj_end; continue; }
 
-    int idx = (int)strtol(v, NULL, 10);
+    /* Bounded IPC index parse: reject ERANGE/out-of-range instead of an
+     * unchecked long->int cast; fall back to the positional index. */
+    errno = 0;
+    char *eptr = NULL;
+    long idx_long = strtol(v, &eptr, 10);
+    int idx = (eptr != v && errno != ERANGE &&
+               idx_long >= 0 && idx_long < MBAR_MAX_WORKSPACES) ? (int)idx_long : cnt;
     memset(&parsed[cnt], 0, sizeof(parsed[cnt]));
     parsed[cnt].index = idx;
     /* name must be a string */

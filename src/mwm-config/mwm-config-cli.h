@@ -236,6 +236,9 @@ int tui_scanned_wallpaper_count(void);
 const char *tui_scanned_wallpaper_path(int idx);
 void tui_rescan_wallpapers(void);
 bool tui_send_ipc_command(const char *cmd);
+/* false if the path contains controls (incl CR/LF) or '"' and so cannot be
+ * represented in the quoted set_wallpaper IPC form */
+bool tui_wallpaper_path_ipc_safe(const char *path);
 int tui_find_tab_index(const char *name);
 bool tui_tab_name_valid(const char *name);
 size_t tui_utf8_decode_cp(const char *s, uint32_t *out_cp);

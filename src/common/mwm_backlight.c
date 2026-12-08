@@ -84,9 +84,26 @@ static bool read_long_file(const char *path, long *out) {
   return true;
 }
 
+/* A caller-supplied sysfs root is only trusted when absolute and free of
+ * ".." components; relative/traversal roots are refused outright instead
+ * of being resolved against whatever the process CWD happens to be. */
+static bool backlight_root_valid(const char *root) {
+  if (!root || root[0] != '/') return false;
+  const char *p = root;
+  while (*p) {
+    const char *slash = strchr(p, '/');
+    size_t clen = slash ? (size_t)(slash - p) : strlen(p);
+    if (clen == 2 && p[0] == '.' && p[1] == '.') return false;
+    if (!slash) break;
+    p = slash + 1;
+  }
+  return true;
+}
+
 static int device_type_priority(const char *sysfs_dir) {
   char p[320];
-  snprintf(p, sizeof(p), "%s/type", sysfs_dir);
+  int nw = snprintf(p, sizeof(p), "%s/type", sysfs_dir);
+  if (nw < 0 || (size_t)nw >= sizeof(p)) return 1; /* unreadable: same as missing */
   int fd = open(p, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return 1;
   char buf[32];
@@ -107,6 +124,7 @@ MwmErr mwm_backlight_probe(const char *sysfs_root, MwmBacklightInfo *out) {
   if (!out) return MWM_ERR_INVALID_ARG;
   memset(out, 0, sizeof(*out));
   const char *root = (sysfs_root && sysfs_root[0]) ? sysfs_root : "/sys/class/backlight";
+  if (!backlight_root_valid(root)) return MWM_ERR_INVALID_ARG;
   DIR *dir = opendir(root);
   if (!dir) return MWM_ERR_NOT_FOUND;
 
@@ -115,13 +133,19 @@ MwmErr mwm_backlight_probe(const char *sysfs_root, MwmBacklightInfo *out) {
   struct dirent *de;
   while ((de = readdir(dir)) != NULL) {
     if (de->d_name[0] == '.') continue;
+    /* device[128] is narrower than sysfs_dir[256]: skip (never truncate)
+     * a device whose name does not fit, so info->device and
+     * info->sysfs_dir always describe the same device. */
+    if (strlen(de->d_name) >= sizeof(out->device)) continue;
     char dev_dir[256];
     int nw = snprintf(dev_dir, sizeof(dev_dir), "%s/%s", root, de->d_name);
     if (nw <= 0 || (size_t)nw >= sizeof(dev_dir)) continue;
 
     char max_p[320], cur_p[320];
-    snprintf(max_p, sizeof(max_p), "%s/max_brightness", dev_dir);
-    snprintf(cur_p, sizeof(cur_p), "%s/brightness", dev_dir);
+    int nm = snprintf(max_p, sizeof(max_p), "%s/max_brightness", dev_dir);
+    int nc = snprintf(cur_p, sizeof(cur_p), "%s/brightness", dev_dir);
+    if (nm < 0 || (size_t)nm >= sizeof(max_p) ||
+        nc < 0 || (size_t)nc >= sizeof(cur_p)) continue;
     long mx = 0, cur = 0;
     if (!read_long_file(max_p, &mx) || mx <= 0) continue;
     if (!read_long_file(cur_p, &cur) || cur < 0) continue;
@@ -144,7 +168,8 @@ MwmErr mwm_backlight_probe(const char *sysfs_root, MwmBacklightInfo *out) {
 static MwmErr write_brightness_value(const MwmBacklightInfo *info, long value) {
   if (value < 0) return MWM_ERR_BOUNDS;
   char cur_p[320];
-  snprintf(cur_p, sizeof(cur_p), "%s/brightness", info->sysfs_dir);
+  int nw = snprintf(cur_p, sizeof(cur_p), "%s/brightness", info->sysfs_dir);
+  if (nw < 0 || (size_t)nw >= sizeof(cur_p)) return MWM_ERR_BOUNDS;
   int fd = open(cur_p, O_WRONLY | O_CLOEXEC);
   if (fd >= 0) {
     char buf[32];

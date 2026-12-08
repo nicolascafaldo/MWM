@@ -32,6 +32,7 @@
 #include <sys/file.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/signalfd.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -210,6 +211,45 @@ static void scrub_kernel_keyrings(void) {
   }
 }
 
+/* Resource limits for the exec-bound child (F4). Only RLIMIT_NOFILE is
+ * capped: the soft limit is set to min(hard, 65536), which needs no
+ * privilege, keeps the hard limit untouched, and cannot break ordinary
+ * applications (they rarely approach 64k open files, and a process that
+ * needs more can still raise its own soft limit up to the hard limit).
+ * Deliberately NOT set, judged unsafe or misleading for arbitrary apps:
+ *  - RLIMIT_FSIZE: a byte cap (even 1 GiB) breaks downloads, caches and
+ *    media writes with SIGXFSZ; the tmpfs vault//tmp sizes already bound
+ *    sandbox-local storage, and host files are Landlock-gated.
+ *  - RLIMIT_NPROC: counted per real uid across the whole host, so it can
+ *    spuriously refuse forks when the user is busy elsewhere and gives a
+ *    false sense of per-sandbox isolation.
+ *  - RLIMIT_AS/CPU/DATA: browsers and JITs reserve huge virtual address
+ *    space and bursty CPU; caps tuned without per-app profiles break them.
+ * Seccomp likewise installs no filter here: an allowlist calibrated for
+ * one app breaks the next (new syscalls, io_uring, arch variants), and no
+ * minimal blocklist is reliable enough to be worth the false confidence.
+ * Failure is warn-and-continue: namespaces + Landlock remain enforced. */
+static void apply_resource_limits(void) {
+  struct rlimit rl;
+  if (getrlimit(RLIMIT_NOFILE, &rl) != 0) {
+    fprintf(stderr, "[msandbox] WARNING: getrlimit(NOFILE) failed: %s; "
+                    "continuing without an fd cap.\n", strerror(errno));
+    return;
+  }
+  rlim_t target = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 65536)
+                      ? (rlim_t)65536
+                      : rl.rlim_max;
+  if (target == 0 || rl.rlim_cur == target) return;
+  struct rlimit wanted = rl;
+  wanted.rlim_cur = target;
+  if (setrlimit(RLIMIT_NOFILE, &wanted) != 0) {
+    fprintf(stderr, "[msandbox] WARNING: setrlimit(NOFILE soft=%llu) failed: "
+                    "%s; continuing with soft=%llu.\n",
+            (unsigned long long)target, strerror(errno),
+            (unsigned long long)rl.rlim_cur);
+  }
+}
+
 static void close_inherited_fds(void) {
 #ifdef SYS_close_range
   if (syscall(SYS_close_range, 3U, ~0U, 0U) == 0) {
@@ -285,8 +325,9 @@ static void vault_ref_write(int fd, long v) {
 }
 
 /* increment refcount under exclusive flock; returns lock fd or -1 */
-static int vault_ref_acquire(const char *vault_dir, char *lockpath_out, size_t cap) {
-  int fd = vault_lock_open(vault_dir, lockpath_out, cap);
+static int vault_ref_acquire(const char *vault_dir) {
+  char lockpath[PATH_MAX];
+  int fd = vault_lock_open(vault_dir, lockpath, sizeof(lockpath));
   if (fd < 0) return -1;
   if (flock(fd, LOCK_EX) != 0) { close(fd); return -1; }
   long count = vault_ref_read(fd);
@@ -296,9 +337,68 @@ static int vault_ref_acquire(const char *vault_dir, char *lockpath_out, size_t c
   return fd;
 }
 
+/* Wipe vault contents while PRESERVING the ref-lock file name/inode (F8b).
+ * The shared policy wipe (mwm_sandbox_wipe_vault_dir) deletes every entry
+ * incl. .msandbox.lock and then rmdir's the vault leaf; doing that while
+ * the releaser holds LOCK_EX on the lock inode lets a concurrent acquirer
+ * O_CREAT a NEW lock inode, flock it successfully (different inode), and
+ * race the wipe / lose its refcount when the releaser unlinks the name.
+ * This local traversal mirrors the policy wipe's symlink discipline
+ * (fstatat AT_SYMLINK_NOFOLLOW + openat O_NOFOLLOW recursion via a dup'ed
+ * DIR fd) but skips the lock name at the top level and leaves the vault
+ * directory itself in place, so the lock name always denotes the inode
+ * flocked by every participant. External wipes via the policy lib
+ * (compositor / --wipe) still remove the whole vault incl. lock, which
+ * resets the refcount exactly as before. */
+static int wipe_contents_except_lock_fd(int dirfd, int depth) {
+  if (depth > 32) return -1;
+  int dup_fd = dup(dirfd);
+  if (dup_fd < 0) return -1;
+  DIR *d = fdopendir(dup_fd);
+  if (!d) {
+    close(dup_fd);
+    return -1;
+  }
+  int rc = 0;
+  struct dirent *de;
+  while ((de = readdir(d)) != NULL) {
+    if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+    if (depth == 0 && strcmp(de->d_name, MSANDBOX_VAULT_LOCK_NAME) == 0) continue;
+    struct stat st;
+    if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+      if (errno != ENOENT) rc = -1;
+      continue;
+    }
+    if (S_ISDIR(st.st_mode)) {
+      int sub = openat(dirfd, de->d_name,
+                       O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (sub >= 0) {
+        if (wipe_contents_except_lock_fd(sub, depth + 1) != 0) rc = -1;
+        close(sub);
+      } else if (errno != ENOENT) {
+        rc = -1;
+      }
+      if (unlinkat(dirfd, de->d_name, AT_REMOVEDIR) != 0 && errno != ENOENT) rc = -1;
+    } else {
+      if (unlinkat(dirfd, de->d_name, 0) != 0 && errno != ENOENT) rc = -1;
+    }
+  }
+  closedir(d);
+  return rc;
+}
+
+static int wipe_vault_except_lock(const char *vault_dir) {
+  int fd = open(vault_dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -1;
+  int rc = wipe_contents_except_lock_fd(fd, 0);
+  close(fd);
+  return rc;
+}
+
 /* decrement refcount under exclusive flock; if now last (count<=0), wipe vault
-   and unlink the ref lock file while still holding LOCK_EX to close the race window. */
-static void vault_ref_release_and_wipe(int fd, const char *vault_dir, const char *lock_path) {
+   contents while still holding LOCK_EX — but never unlink the lock file
+   itself, so its name/inode stay stable for concurrent acquirers (F8b). */
+static void vault_ref_release_and_wipe(int fd, const char *vault_dir) {
   if (fd < 0) return;
   if (flock(fd, LOCK_EX) != 0) return;
   long count = vault_ref_read(fd);
@@ -306,8 +406,7 @@ static void vault_ref_release_and_wipe(int fd, const char *vault_dir, const char
   if (count < 0) count = 0;
   vault_ref_write(fd, count);
   if (count <= 0) {
-    if (vault_dir && vault_dir[0]) (void)mwm_sandbox_wipe_vault_dir(vault_dir);
-    if (lock_path && lock_path[0]) (void)unlink(lock_path);
+    if (vault_dir && vault_dir[0]) (void)wipe_vault_except_lock(vault_dir);
   }
   (void)flock(fd, LOCK_UN);
 }
@@ -361,6 +460,47 @@ static int ensure_dir_p_nofollow(const char *path, mode_t mode) {
   }
 
   close(cur);
+  return 0;
+}
+
+/* Pre-existing vault verification (F8a): ownership/mode must be rechecked
+ * on the opened dirfd, not trusted from creation time. A vault owned by
+ * another uid is refused outright (fail closed — it could be a planted
+ * directory whose contents the sandbox would read/write as euid); a vault
+ * with any group/other permission bits is tightened in place to 0700 via
+ * fchmod on the same O_NOFOLLOW dirfd and re-fstat'ed before acceptance.
+ * Only the vault leaf itself is judged: intermediate state dirs (e.g.
+ * ~/.local/state) are legitimately traversable by others and untouched. */
+static int verify_vault_dir_owner_mode(const char *path) {
+  int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+  if (fd < 0) return -1;
+  struct stat st;
+  if (fstat(fd, &st) != 0) {
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return -1;
+  }
+  if (!S_ISDIR(st.st_mode) || st.st_uid != geteuid()) {
+    close(fd);
+    errno = EPERM;
+    return -1;
+  }
+  if ((st.st_mode & 0077) != 0) {
+    if (fchmod(fd, 0700) != 0) {
+      int saved = errno;
+      close(fd);
+      errno = saved;
+      return -1;
+    }
+    if (fstat(fd, &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid() || (st.st_mode & 0077) != 0) {
+      close(fd);
+      errno = EPERM;
+      return -1;
+    }
+  }
+  close(fd);
   return 0;
 }
 
@@ -1216,6 +1356,16 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  /* F8a: a pre-existing vault must belong to us and be owner-only; refuse
+   * (or tighten mode to 0700 on the dirfd) before any namespace setup. */
+  if (verify_vault_dir_owner_mode(pol.vault_dir) != 0) {
+    fprintf(stderr, "[msandbox] Vault directory '%s' failed owner/mode "
+                    "verification (%s); refusing to launch (expected owner "
+                    "uid %u and mode 0700; tighten with: chmod 0700 '%s').\n",
+            pol.vault_dir, strerror(errno), (unsigned)geteuid(), pol.vault_dir);
+    return 1;
+  }
+
   if (pol.wayland_socket[0]) {
     /* reject wayland_socket when realpath() fails or overflows; no silent uncanonicalized fallback */
     char canon_wl[PATH_MAX];
@@ -1267,10 +1417,8 @@ int main(int argc, char **argv) {
 
     /* ephemeral vault reference counting (flock): wipe only when last exits */
     int vault_lock_fd = -1;
-    char vault_lock_path[PATH_MAX];
-    vault_lock_path[0] = '\0';
     if (pol.mode == MWM_SANDBOX_EPHEMERAL) {
-      vault_lock_fd = vault_ref_acquire(pol.vault_dir, vault_lock_path, sizeof(vault_lock_path));
+      vault_lock_fd = vault_ref_acquire(pol.vault_dir);
     }
 
     int status = 0;
@@ -1322,7 +1470,7 @@ int main(int argc, char **argv) {
 
     /* ephemeral vault: wipe under LOCK_EX only when the LAST sandboxed process exits */
     if (vault_lock_fd >= 0) {
-      vault_ref_release_and_wipe(vault_lock_fd, pol.vault_dir, vault_lock_path);
+      vault_ref_release_and_wipe(vault_lock_fd, pol.vault_dir);
       close(vault_lock_fd);
     }
 
@@ -1421,8 +1569,10 @@ int main(int argc, char **argv) {
     (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
     if (sfd >= 0) close(sfd);
     (void)setpgid(0, 0);
-    /* F3: scrub kernel keyrings last, in the exact child that execs —
-     * after env scrub and Landlock, immediately before execvp. */
+    /* F4: cap RLIMIT_NOFILE (soft) in the exec-bound child, and F3: scrub
+     * kernel keyrings last — after env scrub and Landlock, immediately
+     * before execvp. */
+    apply_resource_limits();
     scrub_kernel_keyrings();
     execvp(argv[cmd_idx], &argv[cmd_idx]);
     fprintf(stderr, "[msandbox] execvp('%s') failed: %s\n", argv[cmd_idx], strerror(errno));

@@ -598,6 +598,7 @@ install-native: native
 install: install-native
 
 uninstall:
+	@if [ -z "$(PREFIX)" ] || [ "$(PREFIX)" = "/" ]; then echo "[modernwm:error] Refusing uninstall with empty or root PREFIX." >&2; exit 1; fi
 	rm -f "$(DESTDIR)$(PREFIX)/bin/modernwm-compositor"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/modernwm"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/modernwm-session"
@@ -621,8 +622,8 @@ uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/lib/systemd/user/modernwm.service"
 	rm -f "$(DESTDIR)/etc/fonts/conf.d/99-modernwm-fonts.conf"
 	rm -f "$(DESTDIR)$(PREFIX)/share/fontconfig/conf.avail/99-modernwm-fonts.conf"
-	rm -rf "$(DESTDIR)$(PREFIX)/share/fonts/modernwm"
-	rm -rf "$(DESTDIR)$(PREFIX)/share/modernwm"
+	rm -rf -- "$(DESTDIR)$(PREFIX)/share/fonts/modernwm"
+	rm -rf -- "$(DESTDIR)$(PREFIX)/share/modernwm"
 	@if [ -z "$(DESTDIR)" ] && command -v update-desktop-database >/dev/null 2>&1; then \
 		update-desktop-database -q "$(PREFIX)/share/applications" >/dev/null 2>&1 || true; \
 	fi
@@ -691,7 +692,7 @@ tarball:
 	      "$$stage/src/compositor/wlr-screencopy-unstable-v1-client-protocol.h" "$$stage/src/compositor/wlr-screencopy-unstable-v1-protocol.c" \
 	      "$$stage/src/compositor/wlr-data-control-unstable-v1-client-protocol.h" "$$stage/src/compositor/wlr-data-control-unstable-v1-protocol.c"; \
 	tar -C "$$tmpdir" -czf "$(CURDIR)/$(TARBALL)" "$(PKG_NAME)-$(PKG_VER)"; \
-	rm -rf "$$tmpdir"; \
+	rm -rf -- "$$tmpdir"; \
 	echo "[modernwm] Created $(TARBALL)"
 
 rpm: tarball
@@ -703,7 +704,7 @@ rpm: tarball
 	@echo "[modernwm] Native RPM packages written under $(HOME)/rpmbuild/RPMS/"
 
 clean:
-	rm -rf build \
+	rm -rf -- build \
 		"$(PROTO_H)" "$(CLIENT_PROTO_H)" "$(PROTO_C)" \
 		"$(LAYER_PROTO_H)" "$(LAYER_CLIENT_PROTO_H)" "$(LAYER_PROTO_C)" \
 		"$(EXT_LOCK_CLIENT_PROTO_H)" "$(EXT_LOCK_PROTO_C)" \

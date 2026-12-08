@@ -7,7 +7,25 @@ umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [ -x "$SCRIPT_DIR/../../build/modernwm-compositor" ]; then
+# Installed-system detection (F9): when this launcher runs from a system
+# path (/usr/*, e.g. the packaged /usr/bin/modernwm), it must never prefer
+# a writable dev-tree/build binary or an ambient $PATH hit over the system
+# install. Dev-tree runs (repo packaging/bin/, build/ tree) are unaffected.
+# A custom PREFIX outside /usr is not detected here (documented residual);
+# the sibling binary in the script's own directory is always preferred in
+# installed mode, which is the same root-owned trust domain.
+INSTALLED_BIN=0
+case "$SCRIPT_DIR" in
+  /usr/*) INSTALLED_BIN=1 ;;
+esac
+
+if [ "$INSTALLED_BIN" -eq 1 ]; then
+  if [ -x "$SCRIPT_DIR/modernwm-compositor" ]; then
+    DEFAULT_COMPOSITOR="$SCRIPT_DIR/modernwm-compositor"
+  else
+    DEFAULT_COMPOSITOR="/usr/bin/modernwm-compositor"
+  fi
+elif [ -x "$SCRIPT_DIR/../../build/modernwm-compositor" ]; then
   DEFAULT_COMPOSITOR="$SCRIPT_DIR/../../build/modernwm-compositor"
 elif command -v modernwm-compositor >/dev/null 2>&1; then
   DEFAULT_COMPOSITOR="$(command -v modernwm-compositor)"
@@ -260,7 +278,7 @@ bootstrap_config_if_missing() {
   local default_wp=""
   if [ -f "/usr/share/modernwm/wallpapers/alpine-dusk.png" ]; then
     default_wp="/usr/share/modernwm/wallpapers/alpine-dusk.png"
-  elif [ -f "$SCRIPT_DIR/../../assets/wallpapers/alpine-dusk.png" ]; then
+  elif [ "$INSTALLED_BIN" -eq 0 ] && [ -f "$SCRIPT_DIR/../../assets/wallpapers/alpine-dusk.png" ]; then
     default_wp="$(cd "$SCRIPT_DIR/../../assets/wallpapers" && pwd)/alpine-dusk.png"
   fi
   if [ ! -f "$CONFIG_DIR/modernwm.config" ]; then
@@ -423,12 +441,12 @@ fi
 
 ensure_modernwm_fonts() {
   local font_src="" conf_src=""
-  if [ -d "$SCRIPT_DIR/../../assets/fonts" ]; then
+  if [ "$INSTALLED_BIN" -eq 0 ] && [ -d "$SCRIPT_DIR/../../assets/fonts" ]; then
     font_src="$(cd "$SCRIPT_DIR/../../assets/fonts" && pwd)"
   elif [ -d "/usr/share/fonts/modernwm" ]; then
     font_src="/usr/share/fonts/modernwm"
   fi
-  if [ -f "$SCRIPT_DIR/../wayland/99-modernwm-fonts.conf" ]; then
+  if [ "$INSTALLED_BIN" -eq 0 ] && [ -f "$SCRIPT_DIR/../wayland/99-modernwm-fonts.conf" ]; then
     conf_src="$(cd "$SCRIPT_DIR/../wayland" && pwd)/99-modernwm-fonts.conf"
   elif [ -f "/usr/share/fontconfig/conf.avail/99-modernwm-fonts.conf" ]; then
     conf_src="/usr/share/fontconfig/conf.avail/99-modernwm-fonts.conf"
@@ -459,7 +477,18 @@ ensure_modernwm_fonts() {
 run_helper_bin() {
   local name="$1"
   shift || true
-  if [ -x "$SCRIPT_DIR/../../build/$name" ]; then
+  if [ "$INSTALLED_BIN" -eq 1 ]; then
+    # System paths only: sibling install first, then /usr/bin. Never the
+    # dev build/ tree and never an ambient $PATH resolution (F9).
+    if [ -x "$SCRIPT_DIR/$name" ]; then
+      exec "$SCRIPT_DIR/$name" "$@"
+    elif [ -x "/usr/bin/$name" ]; then
+      exec "/usr/bin/$name" "$@"
+    else
+      printf '[modernwm:error] Native %s binary not found in system paths (%s, /usr/bin). Run: make native\n' "$name" "$SCRIPT_DIR" >&2
+      exit 1
+    fi
+  elif [ -x "$SCRIPT_DIR/../../build/$name" ]; then
     exec "$SCRIPT_DIR/../../build/$name" "$@"
   elif [ -x "$SCRIPT_DIR/$name" ]; then
     exec "$SCRIPT_DIR/$name" "$@"
@@ -548,7 +577,9 @@ if [ "$MODE" = "compositor" ]; then
 
   ensure_xdg_runtime_dir
 
-  if [ -d "$SCRIPT_DIR/../../build" ]; then
+  # Dev-tree PATH prepend only for repo runs; an installed launcher must
+  # not let a writable build/ directory shadow system helpers (F9).
+  if [ "$INSTALLED_BIN" -eq 0 ] && [ -d "$SCRIPT_DIR/../../build" ]; then
     export PATH="$SCRIPT_DIR/../../build:$SCRIPT_DIR:$PATH"
   fi
   export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-ModernWM:wlroots}"

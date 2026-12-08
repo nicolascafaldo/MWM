@@ -148,6 +148,8 @@ struct MlockApp {
   pid_t pam_pid;
   int pam_res_fd;
   pid_t waykey_pid; /* async keyring-lock worker; reaped, never blocks startup */
+  unsigned failed_attempts;      /* consecutive PAM failures (backoff state) */
+  long long backoff_until_ms;    /* no new verify attempt before this time */
 };
 
 static void secure_zero(void *ptr, size_t len) {
@@ -373,8 +375,25 @@ static int mlock_pam_conv(int num_msg, const struct pam_message **msg,
 
   for (int i = 0; i < num_msg; i++) {
     switch (msg[i]->msg_style) {
-      case PAM_PROMPT_ECHO_OFF:
       case PAM_PROMPT_ECHO_ON:
+        /* Never answer an echo-on prompt with the password: the prompt is
+         * meant to be visible (e.g. a username/question), and handing it
+         * the secret would spray it into whatever module asked. Answer
+         * empty; the authenticate stack then fails closed. */
+        r[i].resp = strdup("");
+        if (!r[i].resp) {
+          for (int j = 0; j < i; j++) {
+            if (r[j].resp) {
+              secure_zero(r[j].resp, strlen(r[j].resp));
+              free(r[j].resp);
+            }
+          }
+          free(r);
+          return PAM_BUF_ERR;
+        }
+        r[i].resp_retcode = 0;
+        break;
+      case PAM_PROMPT_ECHO_OFF:
         r[i].resp = strdup(ctx->password ? ctx->password : "");
         if (!r[i].resp) {
           for (int j = 0; j < i; j++) {
@@ -408,8 +427,30 @@ static int mlock_pam_conv(int num_msg, const struct pam_message **msg,
   return PAM_SUCCESS;
 }
 
+/* Failure backoff (audit F7): brief, exponentially increasing pause after
+ * each failed PAM attempt (500ms, 1s, 2s, 4s, capped at 5s), enforced in
+ * the UI event loop — never by sleeping — so Esc/Ctrl-U cancel and redraw
+ * stay responsive throughout. Cancelling input does NOT reset the counter
+ * or the deadline (that would make the backoff trivially bypassable). */
+static long long mlock_backoff_ms(unsigned attempts) {
+  if (attempts == 0) return 0;
+  unsigned shift = attempts - 1;
+  if (shift > 4) shift = 4; /* 500ms << 4 = 8s, capped below */
+  long long ms = 500LL << shift;
+  return ms > 5000LL ? 5000LL : ms;
+}
+
+static void mlock_register_auth_failure(MlockApp *app) {
+  if (!app) return;
+  app->failed_attempts++;
+  app->backoff_until_ms = now_ms() + mlock_backoff_ms(app->failed_attempts);
+  app->auth_state = AUTH_FAILED;
+  app->state_since_ms = now_ms();
+}
+
 static void start_pam_verify(MlockApp *app) {
   if (!app || app->pam_pid > 0) return;
+  if (now_ms() < app->backoff_until_ms) return; /* backoff: refuse new attempts */
   if (app->pw_len == 0) {
     app->auth_state = AUTH_EMPTY_HINT;
     app->state_since_ms = now_ms();
@@ -923,7 +964,9 @@ static void render_output(MlockOutput *out, bool is_primary) {
     const char *status_txt = "Press Enter to unlock  •  Esc to clear";
     MlockRgb status_col = app->cfg.muted;
     if (app->auth_state == AUTH_FAILED) {
-      status_txt = "Authentication failed — try again";
+      status_txt = (now_ms() < app->backoff_until_ms)
+                       ? "Authentication failed — please wait a moment"
+                       : "Authentication failed — try again";
       status_col = (MlockRgb){0.96, 0.38, 0.46};
     } else if (app->auth_state == AUTH_EMPTY_HINT) {
       status_txt = "Password cannot be empty";
@@ -1102,16 +1145,20 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
   bool ctrl = xkb_state_mod_name_is_active(app->xkb_state, XKB_MOD_NAME_CTRL,
                                            XKB_STATE_MODS_EFFECTIVE) > 0;
 
-  if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
-    start_pam_verify(app);
-    mark_all_dirty(app);
-    return;
-  }
+  /* Cancel stays responsive during backoff, but clearing the input must
+   * NOT reset failed_attempts/backoff_until_ms (see mlock_backoff_ms). */
   if (sym == XKB_KEY_Escape || (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U))) {
     secure_zero(app->pw_buf, sizeof(app->pw_buf));
     app->pw_len = 0;
     app->pw_glyphs = 0;
     app->auth_state = AUTH_IDLE;
+    mark_all_dirty(app);
+    return;
+  }
+  if (now_ms() < app->backoff_until_ms) return; /* backoff: ignore Enter/typing */
+
+  if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+    start_pam_verify(app);
     mark_all_dirty(app);
     return;
   }
@@ -1411,7 +1458,8 @@ int main(int argc, char **argv) {
   while (!app.unlocked && !app.finished_abort) {
     long long t_now = now_ms();
     if ((app.auth_state == AUTH_FAILED || app.auth_state == AUTH_EMPTY_HINT) &&
-        (t_now - app.state_since_ms) >= 2500LL) {
+        (t_now - app.state_since_ms) >= 2500LL &&
+        !(app.auth_state == AUTH_FAILED && t_now < app.backoff_until_ms)) {
       app.auth_state = app.pw_len > 0 ? AUTH_TYPING : AUTH_IDLE;
       mark_all_dirty(&app);
     }
@@ -1496,10 +1544,11 @@ int main(int argc, char **argv) {
         app.pam_pid = 0;
       }
       if (n == 1 && ok == 1) {
+        app.failed_attempts = 0;
+        app.backoff_until_ms = 0;
         app.unlocked = true;
       } else {
-        app.auth_state = AUTH_FAILED;
-        app.state_since_ms = now_ms();
+        mlock_register_auth_failure(&app);
         mark_all_dirty(&app);
       }
     }

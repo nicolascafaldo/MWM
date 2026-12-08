@@ -23,6 +23,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <linux/input-event-codes.h>
 #include <math.h>
 #include <pango/pangocairo.h>
@@ -167,6 +168,18 @@ static bool parse_bool(const char *v) {
           strcasecmp(v, "yes") == 0 || strcasecmp(v, "on") == 0);
 }
 
+/* Bounded config integer: strtol + ERANGE/endptr/range checks instead of
+ * atoi (whose overflow on a long digit run is UB). False keeps the default. */
+static bool parse_config_int(const char *v, int lo, int hi, int *out) {
+  if (!v || !out) return false;
+  errno = 0;
+  char *end = NULL;
+  long n = strtol(v, &end, 10);
+  if (errno == ERANGE || end == v || !end || *end != '\0' || n < lo || n > hi) return false;
+  *out = (int)n;
+  return true;
+}
+
 static void apply_mmenu_palette_preset(MmenuApp *app, const char *name) {
   if (strcasecmp(name, "phosphor-amber") == 0) {
     parse_hex("#1f1d1b", &app->void_bg);
@@ -266,9 +279,9 @@ static void load_config(MmenuApp *app) {
       if (strcmp(k, "floating") == 0) app->bar_floating = parse_bool(v);
       else if (strcmp(k, "position") == 0) app->bar_bottom = (strcasecmp(v, "bottom") == 0);
     } else if (strcmp(sec, "decoration") == 0) {
-      if (strcmp(k, "rounding") == 0) app->rounding = atoi(v);
-      else if (strcmp(k, "border_size") == 0) app->border_size = atoi(v);
-      else if (strcmp(k, "border_angle") == 0) app->border_angle = atoi(v);
+      if (strcmp(k, "rounding") == 0) { int n; if (parse_config_int(v, 0, 64, &n)) app->rounding = n; }
+      else if (strcmp(k, "border_size") == 0) { int n; if (parse_config_int(v, 0, 64, &n)) app->border_size = n; }
+      else if (strcmp(k, "border_angle") == 0) { int n; if (parse_config_int(v, -360, 360, &n)) app->border_angle = n; }
       else if (strcmp(k, "border_style") == 0) safe_copy(app->border_style, sizeof(app->border_style), v);
       else if (strcmp(k, "border_color_a") == 0 && parse_hex(v, &app->border_a)) app->has_ba = true;
       else if (strcmp(k, "border_color_b") == 0 && parse_hex(v, &app->border_b)) app->has_bb = true;
@@ -515,8 +528,12 @@ static void json_unescape(const char *start, const char *end, char *out, size_t 
         }
         if (ok) {
           adv = start + 6;
-          /* UTF-8 encode BMP code point */
-          if (cp < 0x80) {
+          /* UTF-8 encode BMP code point; \u0000 becomes U+FFFD so the
+           * value never embeds a NUL into the C string (see F10 fix in
+           * modernwm-common.c) */
+          if (cp == 0) {
+            if (o + 3 < cap) { out[o++] = (char)0xEF; out[o++] = (char)0xBF; out[o++] = (char)0xBD; }
+          } else if (cp < 0x80) {
             if (o + 1 < cap) out[o++] = (char)cp;
           } else if (cp < 0x800) {
             if (o + 2 < cap) { out[o++] = (char)(0xC0 | (cp >> 6)); out[o++] = (char)(0x80 | (cp & 0x3F)); }
@@ -579,12 +596,17 @@ static const char *json_find_value(const char *obj, const char *obj_end, const c
 static bool json_get_int(const char *obj, const char *end, const char *key, int *out) {
   const char *v = json_find_value(obj, end, key);
   if (!v) return false;
-  /* strict integer */
+  /* strict integer: bounded strtol instead of atoi (atoi overflow on a
+   * long digit run supplied by a fake IPC peer is UB) */
   const char *q = v;
   if (*q == '-') q++;
   if (!isdigit((unsigned char)*q)) return false;
   while (isdigit((unsigned char)*q)) q++;
-  *out = atoi(v);
+  errno = 0;
+  char *endp = NULL;
+  long n = strtol(v, &endp, 10);
+  if (errno == ERANGE || !endp || endp != q || n < INT_MIN || n > INT_MAX) return false;
+  *out = (int)n;
   return true;
 }
 
@@ -633,6 +655,7 @@ static void fetch_workspaces(MmenuApp *app) {
 
     int idx = 0;
     (void)json_get_int(obj, obj_end, "index", &idx);
+    if (idx < 0 || idx >= MMENU_MAX_WS) idx = app->ws_count; /* bogus IPC index: use position */
     char name[48] = "";
     if (!json_get_string(obj, obj_end, "name", name, sizeof(name))) name[0] = '\0';
     bool active = false;
@@ -673,9 +696,64 @@ static bool has_executable(const char *cmd) {
   return false;
 }
 
+/* IPC exec tokens must never carry CR/LF or other controls: the IPC wire
+ * is one line per request, and a newline inside $TERMINAL/$HOME would
+ * split/inject requests even though the compositor now refuses shell
+ * syntax (audit F4). */
+static bool ipc_token_safe(const char *s) {
+  if (!s || !s[0]) return false;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p < 0x20u || *p == 0x7Fu) return false;
+  }
+  return true;
+}
+
+/* Append one shell-safe single-quoted token (same scheme as the launcher's
+ * shell_quote_append: ' -> '\'' ). The compositor tokenizes this argv form
+ * without a shell, so metacharacters inside the quotes stay literal. */
+static bool shell_quote_append(char *buf, size_t cap, size_t *off, const char *arg) {
+  size_t o = *off;
+#define MMENU_PUT(ch) do { if (o + 1 >= cap) return false; buf[o++] = (char)(ch); } while (0)
+  MMENU_PUT('\'');
+  for (const char *p = arg; *p; p++) {
+    if (*p == '\'') {
+      MMENU_PUT('\''); MMENU_PUT('\\'); MMENU_PUT('\''); MMENU_PUT('\'');
+    } else {
+      MMENU_PUT(*p);
+    }
+  }
+  MMENU_PUT('\'');
+#undef MMENU_PUT
+  buf[o] = '\0';
+  *off = o;
+  return true;
+}
+
+/* Build `exec 'tok0' 'tok1' ...` from an argv array. Every interpolated
+ * value ($TERMINAL, $HOME, program names) is quoted and CR/LF-checked;
+ * returns false (fail closed, no IPC sent) on unsafe input or overflow. */
+static bool build_ipc_exec_cmd(char *out, size_t cap, char *const argv[]) {
+  if (!out || cap == 0 || !argv || !argv[0]) return false;
+  size_t off = 0;
+  static const char k_prefix[] = "exec";
+  for (size_t i = 0; i < sizeof(k_prefix) - 1; i++) {
+    if (off + 1 >= cap) return false;
+    out[off++] = k_prefix[i];
+  }
+  out[off] = '\0';
+  for (int i = 0; argv[i]; i++) {
+    if (!ipc_token_safe(argv[i])) return false;
+    if (off + 1 >= cap) return false;
+    out[off++] = ' ';
+    out[off] = '\0';
+    if (!shell_quote_append(out, cap, &off, argv[i])) return false;
+  }
+  return off > 0 && off < cap;
+}
+
 static const char *detect_terminal(void) {
   const char *env = getenv("TERMINAL");
-  if (env && env[0] && has_executable(env)) return env;
+  if (env && env[0] && ipc_token_safe(env) && has_executable(env)) return env;
   static const char *const terms[] = {"foot", "kitty", "alacritty", "wezterm", "xterm", NULL};
   for (int i = 0; terms[i]; i++) {
     if (has_executable(terms[i])) return terms[i];
@@ -729,13 +807,8 @@ static int terminal_exec_prefix(const char *term, char **argv, int idx, int max)
   return idx;
 }
 
-/* Build a shell command string prefix for IPC `exec`. */
-static void terminal_exec_str_prefix(const char *term, char *buf, size_t cap) {
-  int style = terminal_exec_style(term);
-  const char *suffix = (style == TERM_EXEC_WEZTERM) ? " start --"
-                     : (style == TERM_EXEC_GNOME_DD) ? " --" : " -e";
-  snprintf(buf, cap, "%s%s", term ? term : "", suffix);
-}
+/* (IPC exec strings are built argv-style by build_ipc_exec_cmd(); the old
+ * string-prefix helper interpolated $TERMINAL unquoted and is gone.) */
 
 static void spawn_in_terminal(char *const inner_argv[]) {
   const char *term = detect_terminal();
@@ -759,22 +832,25 @@ static bool unsandboxed_launch_allowed(void) {
   return ov && strcmp(ov, "1") == 0;
 }
 
-static bool ipc_exec_or_fallback(const char *exec_str, char *const fallback_argv[]) {
-  char cmd[240];
+static bool ipc_exec_or_fallback(char *const exec_argv[]) {
+  char cmd[1024];
   char reply[128] = "";
-  int n = snprintf(cmd, sizeof(cmd), "exec %s", exec_str);
-  if (n > 0 && (size_t)n < sizeof(cmd) && ipc_cmd(cmd, reply, sizeof(reply))) {
+  /* argv-style construction: every token is single-quoted and CR/LF-checked
+   * by build_ipc_exec_cmd(), so $HOME/$TERMINAL values cannot break out
+   * into shell syntax (audit F4). */
+  if (build_ipc_exec_cmd(cmd, sizeof(cmd), exec_argv) &&
+      ipc_cmd(cmd, reply, sizeof(reply))) {
     if (strstr(reply, "\"ok\":true") != NULL || strstr(reply, "\"ok\": true") != NULL)
       return true;
   }
-  if (unsandboxed_launch_allowed()) {
-    spawn_argv(fallback_argv);
+  if (exec_argv && exec_argv[0] && unsandboxed_launch_allowed()) {
+    spawn_argv(exec_argv);
     return true;
   }
   fprintf(stderr,
           "[mmenu] refusing unsandboxed launch of '%s': compositor IPC exec failed "
           "(set MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1 to allow direct exec)\n",
-          exec_str);
+          (exec_argv && exec_argv[0]) ? exec_argv[0] : "<invalid>");
   return false;
 }
 
@@ -794,7 +870,7 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
   case MMENU_ACT_TERMINAL: {
     const char *term = detect_terminal();
     char *const fb[] = {(char *)term, NULL};
-    if (!ipc_exec_or_fallback(term, fb)) keep_open = true;
+    if (!ipc_exec_or_fallback(fb)) keep_open = true;
     break;
   }
   case MMENU_ACT_BROWSER: {
@@ -803,10 +879,10 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
                    : (has_executable("brave") ? "brave" : NULL));
     if (br) {
       char *const fb[] = {(char *)br, NULL};
-      if (!ipc_exec_or_fallback(br, fb)) keep_open = true;
+      if (!ipc_exec_or_fallback(fb)) keep_open = true;
     } else {
       char *const fb[] = {"xdg-open", "https://", NULL};
-      if (!ipc_exec_or_fallback("xdg-open https://", fb)) keep_open = true;
+      if (!ipc_exec_or_fallback(fb)) keep_open = true;
     }
     break;
   }
@@ -833,37 +909,21 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
     }
     if (gui_fm) {
       char *const fb[] = {(char *)gui_fm, NULL};
-      if (!ipc_exec_or_fallback(gui_fm, fb)) keep_open = true;
+      if (!ipc_exec_or_fallback(fb)) keep_open = true;
     } else if (tui_fm) {
       const char *term = detect_terminal();
-      char cmd[320];
-      char prefix[160];
-      terminal_exec_str_prefix(term, prefix, sizeof(prefix));
-      snprintf(cmd, sizeof(cmd), "%s %s", prefix, tui_fm);
-      char reply[128] = "";
-      char req[384];
-      snprintf(req, sizeof(req), "exec %s", cmd);
-      if (!(ipc_cmd(req, reply, sizeof(reply)) &&
-            (strstr(reply, "\"ok\":true") != NULL ||
-             strstr(reply, "\"ok\": true") != NULL))) {
-        if (unsandboxed_launch_allowed()) {
-          char *const inner[] = {(char *)tui_fm, NULL};
-          spawn_in_terminal(inner);
-        } else {
-          fprintf(stderr,
-                  "[mmenu] refusing unsandboxed launch of '%s': compositor IPC exec failed "
-                  "(set MODERNWM_ALLOW_UNSANDBOXED_LAUNCH=1 to allow direct exec)\n",
-                  cmd);
-          keep_open = true;
-        }
-      }
+      char *argv[8];
+      int idx = 0;
+      argv[idx++] = (char *)term;
+      idx = terminal_exec_prefix(term, argv, idx, 7);
+      argv[idx++] = (char *)tui_fm;
+      argv[idx] = NULL;
+      if (!ipc_exec_or_fallback(argv)) keep_open = true;
     } else {
       const char *home = getenv("HOME");
       if (!home || !home[0]) home = "/";
       char *const fb[] = {"xdg-open", (char *)home, NULL};
-      char req[1024];
-      snprintf(req, sizeof(req), "xdg-open \"%s\"", home); /* same path as fallback */
-      if (!ipc_exec_or_fallback(req, fb)) keep_open = true;
+      if (!ipc_exec_or_fallback(fb)) keep_open = true;
     }
     break;
   }
@@ -1082,6 +1142,7 @@ static void render_mmenu(MmenuApp *app) {
   if (!app->configured || !app->shm) return;
   int w = app->surf_w > 0 ? app->surf_w : MMENU_W;
   int h = app->surf_h > 0 ? app->surf_h : MMENU_H;
+  if (w > 8192 || h > 8192) return; /* pre-multiply bound (configure clamp is 8192) */
   int stride = w * 4;
   size_t size = (size_t)stride * (size_t)h;
   int fd = create_shm_file(size);

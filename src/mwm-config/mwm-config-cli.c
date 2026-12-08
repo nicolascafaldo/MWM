@@ -1453,8 +1453,27 @@ static bool ipc_load_token(const char *sock, char *out, size_t cap) {
   return true;
 }
 
+/* A wallpaper path is sent over one-line IPC inside double quotes, and
+ * the compositor's quoted-path parser does no escape processing: reject
+ * (never escape) control chars (incl. CR/LF, which would split the IPC
+ * line) and '"' here instead of corrupting/injecting the request. */
+static bool wallpaper_path_ipc_safe(const char *path) {
+  if (!path || !path[0]) return false;
+  for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+    if (*p < 0x20u || *p == 0x7Fu || *p == '"') return false;
+  }
+  return true;
+}
+
 static bool send_ipc_command(const char *cmd, char *reply, size_t reply_cap) {
   if (reply && reply_cap > 0) reply[0] = '\0';
+  /* Line IPC: a CR/LF or other control byte in the command would split
+   * the request (or inject a second one). Refuse before connecting. */
+  if (cmd) {
+    for (const unsigned char *p = (const unsigned char *)cmd; *p; p++) {
+      if ((*p < 0x20u && *p != '\t') || *p == 0x7Fu) return false;
+    }
+  }
   const char *env = getenv("MODERNWM_IPC_SOCK");
   char sock_path[256] = "";
   /* validate socket with lstat(): S_ISSOCK + st_uid==getuid(); no /tmp scan */
@@ -1548,7 +1567,11 @@ static bool send_ipc_reload(void) {
 static int signal_compositor_usr2(void) {
   /* prefer IPC `reload` first */
   if (send_ipc_reload()) return 1;
-  /* fallback: signal only user-owned session processes */
+  /* Fallback (IPC reload failed): signal only processes that ARE the
+   * reload targets, verified by the kernel-owned /proc/<pid>/exe symlink
+   * — never by argv[0] from cmdline, which any same-uid process can spoof
+   * (audit F10). Same-uid ownership is rechecked, "(deleted)" exes and
+   * any candidate that fails a check are skipped. */
   int sent = 0;
   uid_t myuid = getuid();
   DIR *dir = opendir("/proc");
@@ -1556,8 +1579,13 @@ static int signal_compositor_usr2(void) {
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
       if (!isdigit((unsigned char)ent->d_name[0])) continue;
-      pid_t pid = (pid_t)strtol(ent->d_name, NULL, 10);
-      if (pid <= 1 || pid == getpid()) continue;
+      char *endp = NULL;
+      errno = 0;
+      long pid_long = strtol(ent->d_name, &endp, 10);
+      if (errno == ERANGE || !endp || *endp != '\0' ||
+          pid_long <= 1 || pid_long > INT_MAX) continue;
+      pid_t pid = (pid_t)pid_long;
+      if (pid == getpid()) continue;
 
       /* check /proc/<pid> ownership: st_uid == getuid() */
       char proc_path[300];
@@ -1565,18 +1593,15 @@ static int signal_compositor_usr2(void) {
       struct stat pst;
       if (stat(proc_path, &pst) != 0 || pst.st_uid != myuid) continue;
 
-      char cmd_path[300];
-      snprintf(cmd_path, sizeof(cmd_path), "/proc/%s/cmdline", ent->d_name);
-      FILE *fp = fopen(cmd_path, "rb");
-      if (!fp) continue;
-      char buf[512];
-      size_t nr = fread(buf, 1, sizeof(buf) - 1, fp);
-      fclose(fp);
-      if (nr == 0) continue;
-      buf[nr] = '\0';
-
-      const char *base = strrchr(buf, '/');
-      base = base ? base + 1 : buf;
+      char exe_path[300];
+      snprintf(exe_path, sizeof(exe_path), "/proc/%s/exe", ent->d_name);
+      char exe[512];
+      ssize_t nr = readlink(exe_path, exe, sizeof(exe) - 1);
+      if (nr <= 0) continue;
+      exe[nr] = '\0';
+      const char *base = strrchr(exe, '/');
+      base = base ? base + 1 : exe;
+      if (strcmp(base, "(deleted)") == 0) continue;
       if (strcmp(base, "modernwm-compositor") == 0 ||
           strcmp(base, "mbar") == 0 ||
           strcmp(base, "mnotify") == 0) {
@@ -1606,6 +1631,7 @@ void tui_keybind_init_empty(CustomKeybind *kb) { keybind_init_empty(kb); }
 const char *tui_tristate_str(TriState t) { return tristate_str(t); }
 const TuiPalette *tui_find_palette(const char *id) { return find_palette(id); }
 bool tui_send_ipc_command(const char *cmd) { return send_ipc_command(cmd, NULL, 0); }
+bool tui_wallpaper_path_ipc_safe(const char *path) { return wallpaper_path_ipc_safe(path); }
 int tui_find_tab_index(const char *name) {
   if (!name || !name[0]) return 0;
   for (int i = 0; i < TAB_COUNT; i++) {
@@ -1927,6 +1953,32 @@ static inline bool rgb_eq(Rgb a, Rgb b) {
   return a.r == b.r && a.g == b.g && a.b == b.b;
 }
 
+/* Config strings (paths, rules, binds) are drawn into cells and then
+ * emitted raw — an ESC/OSC sequence in a value would inject terminal
+ * escapes on open (audit F9). Neutralise at the sink: any C0/C1 control
+ * codepoint (incl. ESC and the C1 range U+0080..U+009F) or invalid byte
+ * in a cell is emitted as a space, preserving cell layout; all other
+ * bytes pass through unchanged. */
+static void sb_append_sanitized_cell(StrBuf *sb, const char *s) {
+  if (!s) return;
+  size_t i = 0;
+  while (s[i]) {
+    uint32_t cp = 0;
+    size_t clen = utf8_decode_cp(s + i, &cp);
+    if (clen == 0) break;
+    bool bad = (cp < 0x20u) || (cp == 0x7Fu) || (cp >= 0x80u && cp <= 0x9Fu);
+    /* utf8_decode_cp() yields U+FFFD with clen==1 for an invalid lead byte;
+     * a genuine U+FFFD encodes as 3 bytes, so clen==1+FFFD means raw junk */
+    if (cp == 0xFFFDu && clen == 1 && (unsigned char)s[i] >= 0x80u) bad = true;
+    if (bad) {
+      sb_append_n(sb, " ", 1);
+    } else {
+      sb_append_n(sb, s + i, clen);
+    }
+    i += clen;
+  }
+}
+
 static void flush_canvas(const Canvas *cv, const TuiPalette *pal) {
   static char frame_backing[FRAME_CAP];
   StrBuf fb;
@@ -1963,7 +2015,7 @@ static void flush_canvas(const Canvas *cv, const TuiPalette *pal) {
         cur_bg = cell->bg;
         sb_printf(&fb, "\x1b[48;2;%d;%d;%dm", cur_bg.r, cur_bg.g, cur_bg.b);
       }
-      sb_append(&fb, cell->utf8);
+      sb_append_sanitized_cell(&fb, cell->utf8);
     }
   }
   sb_append(&fb, "\x1b[0m\x1b[?2026l");
@@ -3569,14 +3621,20 @@ static int handle_wallpaper_cli(int argc, char **argv) {
     }
 
     char cmd[700];
+    bool path_ipc_ok = true;
     if (state.wallpaper_path[0]) {
       /* match compositor order: set_wallpaper "<path>" <mode> */
-      snprintf(cmd, sizeof(cmd), "set_wallpaper \"%s\" %s", state.wallpaper_path, state.wallpaper_mode);
+      path_ipc_ok = wallpaper_path_ipc_safe(state.wallpaper_path);
+      if (path_ipc_ok) {
+        snprintf(cmd, sizeof(cmd), "set_wallpaper \"%s\" %s", state.wallpaper_path, state.wallpaper_mode);
+      } else {
+        cmd[0] = '\0'; /* unsendable path: live apply skipped, save+reload still applies */
+      }
     } else {
       snprintf(cmd, sizeof(cmd), "set_wallpaper none %s", state.wallpaper_mode);
     }
     char reply[512];
-    bool live = send_ipc_command(cmd, reply, sizeof(reply));
+    bool live = path_ipc_ok && send_ipc_command(cmd, reply, sizeof(reply));
     if (!live) (void)signal_compositor_usr2();
     printf("Wallpaper set: path=%s mode=%s%s\n",
            state.wallpaper_path[0] ? state.wallpaper_path : "(gradient)",

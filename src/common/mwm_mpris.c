@@ -55,6 +55,36 @@ static long long mpris_mono_ms(void) {
   return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000LL);
 }
 
+/* Same-session spoofing defence (audit F6): any session-bus player can
+ * claim to be the "Playing" player, so its title/artist must not smuggle
+ * C0/C1 control bytes (ESC, OSC starters, ...) into the bar's renderer.
+ * Strip controls in place; TAB becomes a space (word separator), and the
+ * 2-byte UTF-8 forms of C1 controls (U+0080..U+009F, C2 80..C2 9F) are
+ * dropped. Length only shrinks, so existing bounds are preserved. */
+static void mpris_sanitize_inplace(char *s) {
+  if (!s) return;
+  size_t o = 0;
+  for (size_t i = 0; s[i]; ) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x20u) {
+      if (c == '\t') s[o++] = ' ';
+      i++;
+      continue;
+    }
+    if (c == 0x7Fu) {
+      i++;
+      continue;
+    }
+    if (c == 0xC2u && (unsigned char)s[i + 1] >= 0x80u &&
+        (unsigned char)s[i + 1] <= 0x9Fu) {
+      i += 2;
+      continue;
+    }
+    s[o++] = s[i++];
+  }
+  s[o] = '\0';
+}
+
 static bool mpris_select_player(sd_bus *bus, char *chosen, size_t chosen_cap, bool *out_playing) {
   chosen[0] = '\0';
   if (out_playing) *out_playing = false;
@@ -170,6 +200,7 @@ MwmErr mwm_mpris_get_status(char *out_title, size_t title_cap, bool *out_playing
               const char *val = NULL;
               if (sd_bus_message_read(reply, "s", &val) >= 0 && val) {
                 modernwm_safe_copy(title, sizeof(title), val);
+                mpris_sanitize_inplace(title);
               }
               sd_bus_message_exit_container(reply);
             } else {
@@ -181,6 +212,7 @@ MwmErr mwm_mpris_get_status(char *out_title, size_t title_cap, bool *out_playing
                 const char *val = NULL;
                 if (sd_bus_message_read(reply, "s", &val) > 0 && val) {
                   modernwm_safe_copy(artist, sizeof(artist), val);
+                  mpris_sanitize_inplace(artist);
                 }
                 while (sd_bus_message_read(reply, "s", &val) > 0) {}
                 sd_bus_message_exit_container(reply);

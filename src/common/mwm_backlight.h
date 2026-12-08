@@ -24,7 +24,8 @@ long mwm_backlight_step_raw(long current, long max, int delta_pct);
 int mwm_backlight_pct_from_raw(long current, long max);
 long mwm_backlight_raw_from_pct(int pct, long max);
 
-/* Discover and read best backlight device under sysfs_root (NULL -> "/sys/class/backlight") */
+/* Discover and read best backlight device under sysfs_root (NULL -> "/sys/class/backlight";
+ * a supplied root must be absolute with no ".." components, else MWM_ERR_INVALID_ARG) */
 MwmErr mwm_backlight_probe(const char *sysfs_root, MwmBacklightInfo *out);
 
 /* Adjust backlight by delta_pct (e.g. +5 or -5). Tries sysfs direct write first, then

@@ -48,6 +48,87 @@ static bool img_dims_safe(int w, int h, size_t *out_bytes) {
   return true;
 }
 
+#if defined(MODERNWM_HAS_CAIRO_PANGO) || defined(MODERNWM_HAS_LIBJPEG)
+static uint32_t img_rd_be32(const uint8_t *p) {
+  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+         ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static bool img_u32_dims_safe(uint32_t w, uint32_t h) {
+  if (w == 0 || h == 0 || w > (uint32_t)MODERNWM_IMG_MAX_DIM ||
+      h > (uint32_t)MODERNWM_IMG_MAX_DIM) {
+    return false;
+  }
+  return (uint64_t)w * (uint64_t)h <= MODERNWM_IMG_MAX_PIXELS;
+}
+#endif
+
+#ifdef MODERNWM_HAS_CAIRO_PANGO
+/* Pre-decode PNG dimension check (audit F7): * 1 = IHDR dims within caps,
+ * -1 = IHDR dims over caps (reject BEFORE the decoder allocates),
+ *  0 = dims undetermined (fall through to the decoder; the post-decode
+ *      img_dims_safe() check remains as defence in depth). */
+static int img_png_precheck(FILE *fp) {
+  if (!fp || fseek(fp, 0, SEEK_SET) != 0) return 0;
+  static const uint8_t k_sig[8] = {0x89u, 'P', 'N', 'G', 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+  uint8_t sig[8];
+  if (fread(sig, 1, sizeof(sig), fp) != sizeof(sig) ||
+      memcmp(sig, k_sig, sizeof(k_sig)) != 0) {
+    return 0;
+  }
+  uint8_t hdr[8];
+  if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr) ||
+      memcmp(hdr + 4, "IHDR", 4) != 0 || img_rd_be32(hdr) < 13u) {
+    return 0;
+  }
+  uint8_t dim[8];
+  if (fread(dim, 1, sizeof(dim), fp) != sizeof(dim)) return 0;
+  return img_u32_dims_safe(img_rd_be32(dim), img_rd_be32(dim + 4)) ? 1 : -1;
+}
+#endif
+
+#ifdef MODERNWM_HAS_LIBJPEG
+/* Pre-decode JPEG dimension check (audit F7): scan markers for the first
+ * SOFn segment (C0..CF except C4/C8/CC) and apply the same caps before
+ * libjpeg allocates anything. Tri-state as img_png_precheck(). */
+static int img_jpeg_precheck(FILE *fp) {
+  if (!fp || fseek(fp, 0, SEEK_SET) != 0) return 0;
+  if (fgetc(fp) != 0xFF || fgetc(fp) != 0xD8) return 0; /* SOI */
+  for (int seg = 0; seg < 4096; seg++) {
+    int c;
+    do {
+      c = fgetc(fp);
+      if (c == EOF) return 0;
+    } while (c != 0xFF);
+    int marker;
+    do {
+      marker = fgetc(fp);
+      if (marker == EOF) return 0;
+    } while (marker == 0xFF); /* skip fill bytes */
+    if (marker == 0x00) continue;                    /* stuffed FF, not a marker */
+    if (marker == 0xD9) return 0;                    /* EOI before any SOF */
+    if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue; /* no length */
+    int hi = fgetc(fp), lo = fgetc(fp);
+    if (hi == EOF || lo == EOF) return 0;
+    int seglen = (hi << 8) | lo;                     /* includes the 2 length bytes */
+    if (seglen < 2) return 0;
+    bool sof = (marker >= 0xC0 && marker <= 0xCF && marker != 0xC4 &&
+                marker != 0xC8 && marker != 0xCC);
+    if (sof) {
+      if (seglen < 7) return 0; /* precision + height + width need 5 payload bytes */
+      int b0 = fgetc(fp), b1 = fgetc(fp), b2 = fgetc(fp), b3 = fgetc(fp), b4 = fgetc(fp);
+      if (b0 == EOF || b1 == EOF || b2 == EOF || b3 == EOF || b4 == EOF) return 0;
+      uint32_t h = (uint32_t)((b1 << 8) | b2);
+      uint32_t w = (uint32_t)((b3 << 8) | b4);
+      return img_u32_dims_safe(w, h) ? 1 : -1;
+    }
+    if (marker == 0xDA) return 0; /* SOS begins: SOF must precede it */
+    if (fseek(fp, (long)(seglen - 2), SEEK_CUR) != 0) return 0;
+  }
+  return 0;
+}
+#endif
+
 #ifdef MODERNWM_HAS_CAIRO_PANGO
 static cairo_status_t mwm_cairo_read_fp(void *closure, unsigned char *data,
                                         unsigned int length) {
@@ -517,6 +598,10 @@ bool modernwm_img_load_argb(const char *path, uint32_t **out_pixels,
       magic[3] == 'G' && magic[4] == 0x0Du && magic[5] == 0x0Au &&
       magic[6] == 0x1Au && magic[7] == 0x0Au) {
 #ifdef MODERNWM_HAS_CAIRO_PANGO
+    if (img_png_precheck(fp) < 0) { /* over-cap IHDR: reject pre-decode */
+      fclose(fp);
+      return false;
+    }
     rewind(fp);
     bool ok = load_png_cairo(fp, out_pixels, out_w, out_h);
     fclose(fp);
@@ -530,6 +615,10 @@ bool modernwm_img_load_argb(const char *path, uint32_t **out_pixels,
   /* JPEG signature: FF D8 FF */
   if (magic[0] == 0xFFu && magic[1] == 0xD8u && magic[2] == 0xFFu) {
 #ifdef MODERNWM_HAS_LIBJPEG
+    if (img_jpeg_precheck(fp) < 0) { /* over-cap SOF: reject pre-decode */
+      fclose(fp);
+      return false;
+    }
     rewind(fp);
     bool ok = load_jpeg_turbo(fp, out_pixels, out_w, out_h);
     fclose(fp);

@@ -269,9 +269,11 @@ static bool json_extract_int_bounded(const char *start, const char *end,
                                      const char *key, int *out) {
   const char *p = json_find_key(start, end, key);
   if (!p || p >= end) return false;
+  errno = 0;
   char *ep = NULL;
   long v = strtol(p, &ep, 10);
-  if (!ep || ep == p || ep > end) return false;
+  /* Reject ERANGE and any value that would truncate in the long->int cast */
+  if (!ep || ep == p || ep > end || errno == ERANGE || v < INT_MIN || v > INT_MAX) return false;
   *out = (int)v;
   return true;
 }
@@ -400,11 +402,15 @@ static void query_ipc_windows(MshotApp *app) {
     const char *end = json_match_object(open, buf + total);
     if (!end) break;
     int x = 0, y = 0, w = 0, h = 0;
+    /* Range-check IPC-supplied geometry BEFORE any x+w-style arithmetic:
+     * dims are output-class (<= MSHOT_MAX_DIM) and coords are bounded to a
+     * generous multi-output span, so downstream int adds cannot overflow. */
     if (json_extract_int_bounded(open, end, "x", &x) &&
         json_extract_int_bounded(open, end, "y", &y) &&
         json_extract_int_bounded(open, end, "width", &w) &&
         json_extract_int_bounded(open, end, "height", &h) &&
-        w >= 4 && h >= 4) {
+        w >= 4 && w <= MSHOT_MAX_DIM && h >= 4 && h <= MSHOT_MAX_DIM &&
+        x >= -65536 && x <= 65536 && y >= -65536 && y <= 65536) {
       MshotRect *r = &app->windows[app->window_count++];
       r->x = x;
       r->y = y;
@@ -429,10 +435,11 @@ static int find_hovered_window(const MshotApp *app, int x, int y) {
   }
   int ox = ch ? ch->x : 0;
   int oy = ch ? ch->y : 0;
-  int gx = x + ox, gy = y + oy;
+  long long gx = (long long)x + (long long)ox, gy = (long long)y + (long long)oy;
   for (int i = 0; i < app->window_count; i++) {
     const MshotRect *r = &app->windows[i];
-    if (gx >= r->x && gx < r->x + r->w && gy >= r->y && gy < r->y + r->h) {
+    if (gx >= r->x && gx < (long long)r->x + r->w &&
+        gy >= r->y && gy < (long long)r->y + r->h) {
       return i;
     }
   }
@@ -463,13 +470,15 @@ static int match_output_for_rect(MshotApp *app, int x, int y, int w, int h) {
     MshotOutput *o = &app->outputs[i];
     int32_t lw = output_logical_w(o);
     int32_t lh = output_logical_h(o);
-    if (x >= o->x && x < o->x + lw && y >= o->y && y < o->y + lh) return i;
+    if (x >= o->x && (long long)x < (long long)o->x + lw &&
+        y >= o->y && (long long)y < (long long)o->y + lh) return i;
   }
-  /* fallback: output containing window center */
-  int cx = x + w / 2, cy = y + h / 2;
+  /* fallback: output containing window center (int64: x/w are IPC-derived) */
+  long long cx = (long long)x + w / 2, cy = (long long)y + h / 2;
   for (int i = 0; i < app->output_count; i++) {
     MshotOutput *o = &app->outputs[i];
-    if (cx >= o->x && cx < o->x + output_logical_w(o) && cy >= o->y && cy < o->y + output_logical_h(o)) return i;
+    if (cx >= o->x && cx < (long long)o->x + output_logical_w(o) &&
+        cy >= o->y && cy < (long long)o->y + output_logical_h(o)) return i;
   }
   return -1;
 }
@@ -488,7 +497,7 @@ static void out_mode(void *data, struct wl_output *o, uint32_t flags,
                      int32_t w, int32_t h, int32_t refresh) {
   (void)o; (void)refresh;
   MshotOutput *mo = (MshotOutput *)data;
-  if (flags & WL_OUTPUT_MODE_CURRENT) {
+  if ((flags & WL_OUTPUT_MODE_CURRENT) && w > 0 && w <= 32768 && h > 0 && h <= 32768) {
     mo->width = w;
     mo->height = h;
   }
@@ -497,7 +506,9 @@ static void out_done(void *data, struct wl_output *o) { (void)data; (void)o; }
 static void out_scale(void *data, struct wl_output *o, int32_t factor) {
   (void)o;
   MshotOutput *mo = (MshotOutput *)data;
-  mo->scale = factor > 0 ? factor : 1;
+  /* HiDPI factors are small integers; anything absurd is treated as 1
+   * rather than feeding an unbounded multiply downstream. */
+  mo->scale = (factor >= 1 && factor <= 8) ? factor : 1;
 }
 static void out_name(void *data, struct wl_output *o, const char *name) {
   (void)o;
@@ -582,8 +593,14 @@ static void destroy_overlay_buffers(MshotApp *app) {
 
 /* physical pw/ph derived from logical w/h * scale; int32 truncation safe */
 static bool ensure_overlay_buffers(MshotApp *app, int w, int h, int scale) {
-  int pw = w * scale, ph = h * scale;
-  if (pw <= 0 || ph <= 0 || pw > INT32_MAX || ph > INT32_MAX) return false;
+  /* Range-check BEFORE multiplying: the old code computed w*scale in int
+   * first, so a huge scale overflowed (UB) before the range check ran. */
+  if (w <= 0 || h <= 0 || w > MSHOT_MAX_DIM || h > MSHOT_MAX_DIM ||
+      scale < 1 || scale > 8) return false;
+  long long pw64 = (long long)w * (long long)scale;
+  long long ph64 = (long long)h * (long long)scale;
+  if (pw64 <= 0 || ph64 <= 0 || pw64 > INT32_MAX || ph64 > INT32_MAX) return false;
+  int pw = (int)pw64, ph = (int)ph64;
   long stride = (long)pw * 4;
   if (stride <= 0 || stride > INT32_MAX) return false;
   size_t size = (size_t)stride * (size_t)ph;
@@ -824,10 +841,16 @@ static void ptr_button(void *data, struct wl_pointer *p, uint32_t serial,
         /* hovered rects are global; sel coords are output-local on chosen output */
         MshotOutput *ch = chosen_output(app);
         int ox = ch ? ch->x : 0, oy = ch ? ch->y : 0;
-        app->sel_x0 = wr->x - ox;
-        app->sel_y0 = wr->y - oy;
-        app->sel_x1 = wr->x + wr->w - ox;
-        app->sel_y1 = wr->y + wr->h - oy;
+        long long sx0 = (long long)wr->x - ox, sy0 = (long long)wr->y - oy;
+        long long sx1 = (long long)wr->x + wr->w - ox;
+        long long sy1 = (long long)wr->y + wr->h - oy;
+        if (sx0 >= INT_MIN && sx0 <= INT_MAX && sy0 >= INT_MIN && sy0 <= INT_MAX &&
+            sx1 >= INT_MIN && sx1 <= INT_MAX && sy1 >= INT_MIN && sy1 <= INT_MAX) {
+          app->sel_x0 = (int)sx0;
+          app->sel_y0 = (int)sy0;
+          app->sel_x1 = (int)sx1;
+          app->sel_y1 = (int)sy1;
+        }
       }
       app->sel_done = true;
     }
@@ -981,6 +1004,9 @@ static void start_frame_copy(MshotApp *app, struct zwlr_screencopy_frame_v1 *fra
   if (app->buf_w == 0 || app->buf_h == 0 || app->buf_stride == 0) { app->failed = true; return; }
   if (app->buf_w > (uint32_t)INT32_MAX || app->buf_h > (uint32_t)INT32_MAX ||
       app->buf_stride > (uint32_t)INT32_MAX) { app->failed = true; return; }
+  if (app->buf_stride != 0 && app->buf_h > (uint32_t)INT32_MAX / app->buf_stride) {
+    app->failed = true; return; /* pre-multiply overflow guard */
+  }
   size_t size = (size_t)app->buf_stride * (size_t)app->buf_h;
   if (size == 0 || size > (size_t)INT32_MAX) { app->failed = true; return; }
   int fd = create_shm_file(size);
@@ -1431,8 +1457,15 @@ int main(int argc, char **argv) {
     if (oi >= 0) app.chosen_idx = oi;
     MshotOutput *ch = chosen_output(&app);
     int ox = ch ? ch->x : 0, oy = ch ? ch->y : 0;
-    /* subtract output origin before output-local capture_output_region */
-    rx = gx - ox; ry = gy - oy; rw = gw; rh = gh;
+    /* subtract output origin before output-local capture_output_region
+     * (int64 intermediate: a hostile wl_output origin must not overflow) */
+    long long lrx = (long long)gx - ox, lry = (long long)gy - oy;
+    if (lrx < INT_MIN || lrx > INT_MAX || lry < INT_MIN || lry > INT_MAX) {
+      fprintf(stderr, "[mshot] --window rect out of range.\n");
+      cleanup(&app);
+      return 1;
+    }
+    rx = (int)lrx; ry = (int)lry; rw = gw; rh = gh;
     use_region = true;
   } else if (region_mode) {
     if (!app.compositor || !app.layer_shell) {
