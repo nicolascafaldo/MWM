@@ -31,6 +31,7 @@
 #include <fcntl.h>
 #include <grp.h>
 #include <pwd.h>
+#include <dirent.h>
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
 #include <stdbool.h>
@@ -72,6 +73,40 @@ static bool lookup_user_passwd(pam_handle_t *pamh, struct passwd *out_pw,
     return false;
   }
   return true;
+}
+
+/*
+ * F8: close every inherited descriptor above STDERR_FILENO in the PAM-spawn
+ * child before exec, so a non-CLOEXEC privileged fd from the PAM host
+ * application cannot leak into the long-lived user daemon. Preferred path
+ * scans /proc/self/fd (exact, independent of RLIMIT_NOFILE); if that is
+ * unavailable, fall back to the fixed 3..1023 loop the Polkit helper child
+ * in waykeyd.c uses. Call only after the stdio dup2 setup is complete:
+ * fds 0, 1, 2 are the ones exec preserves (dup2 clears CLOEXEC on them).
+ */
+static void close_inherited_fds(void) {
+  DIR *dfd = opendir("/proc/self/fd");
+  if (dfd) {
+    int keep_fd = dirfd(dfd);
+    int fds[512];
+    size_t n_fds = 0;
+    struct dirent *de;
+    while ((de = readdir(dfd)) != NULL) {
+      if (de->d_name[0] == '.') continue;
+      char *endp = NULL;
+      long fd = strtol(de->d_name, &endp, 10);
+      if (!endp || *endp != '\0' || fd <= STDERR_FILENO || fd == keep_fd) continue;
+      if (n_fds < sizeof(fds) / sizeof(fds[0])) {
+        fds[n_fds++] = (int)fd;
+      } else {
+        close((int)fd); /* overflow: close immediately, never keep leaks */
+      }
+    }
+    closedir(dfd);
+    for (size_t i = 0; i < n_fds; i++) close(fds[i]);
+    return;
+  }
+  for (int fd = STDERR_FILENO + 1; fd < 1024; fd++) close(fd);
 }
 
 static bool spawn_waykeyd_for_user(pam_handle_t *pamh, const struct passwd *pw) {
@@ -137,6 +172,8 @@ static bool spawn_waykeyd_for_user(pam_handle_t *pamh, const struct passwd *pw) 
       (void)dup2(logfd, STDERR_FILENO);
       if (logfd > 2) close(logfd);
     }
+    /* Stdio is final (0/1/2): drop every other inherited fd before exec (F8). */
+    close_inherited_fds();
 
     char env_home[512];
     char env_user[192];

@@ -2,6 +2,9 @@
  * waykey_vault.h — Encrypted Secret Service vault engine (Argon2id + AES-256-GCM
  * at rest, RFC 2409 DH-1024 + HKDF-SHA256 + AES-128-CBC for org.freedesktop.secrets
  * wire sessions, atomic 0600 file persistence, and mlock/zeroize memory hygiene).
+ * The DH-1024/CBC transport is spec-mandated interop debt (F9): see the
+ * residual note above waykey_dh_negotiate in waykey_vault.c. "Plain"
+ * sessions are rejected by the daemon, not negotiated here.
  */
 #ifndef WAYKEY_VAULT_H
 #define WAYKEY_VAULT_H

@@ -1307,6 +1307,21 @@ size_t waykey_vault_search(const WaykeyVault *v, const WaykeyAttr *query, size_t
 
 /* ------------------------------------------------------------------ *
  * Freedesktop Secret Service Transport Crypto (DH-1024 + AES-128-CBC)
+ *
+ * F9 residual, stated precisely: this is the only DH algorithm the Secret
+ * Service API registers (dh-ietf1024-sha256-aes128-cbc-pkcs7, RFC 2409
+ * 1024-bit MODP group, HKDF-SHA256 to a 128-bit key, unauthenticated
+ * AES-128-CBC). Interop requires this exact group under this exact name:
+ * libsecret/gnome-keyring clients compute the shared secret modulo the
+ * 1024-bit prime, so substituting a 2048-bit group would break every spec
+ * client, and no client negotiates an unregistered stronger name. The
+ * residual exposure is therefore inherent to protocol compatibility:
+ * 1024-bit DH offers only ~80-bit-class passive security (log-now,
+ * decrypt-later) and CBC has no integrity tag. Preconditions are local:
+ * an attacker must share the user's session bus (same UID domain; msandbox
+ * callers are denied at the daemon, and "plain" sessions are rejected so
+ * passive observers at least face the DH exchange). Do not "upgrade" the
+ * group under the dh-ietf1024 name.
  * ------------------------------------------------------------------ */
 
 bool waykey_dh_negotiate(const uint8_t *client_pub, size_t client_pub_len,

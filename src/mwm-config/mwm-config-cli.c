@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <poll.h>
@@ -1406,6 +1407,52 @@ const char *tui_scanned_wallpaper_path(int idx) {
   return g_scanned_wallpapers[idx];
 }
 
+/* IPC session token (audit F4; see src/common/mwm_ipc_proto.h): the compositor
+ * writes a 128-bit token 0600 next to the IPC socket
+ * (modernwm-ipc-<pid>.token), or at $MODERNWM_IPC_TOKEN_FILE. Fail closed if
+ * the file is missing, is not a private regular file owned by us, or does not
+ * contain exactly 32 hex chars. */
+static bool ipc_load_token(const char *sock, char *out, size_t cap) {
+  if (!sock || !out || cap < 33) return false;
+  char path[512];
+  const char *ov = getenv("MODERNWM_IPC_TOKEN_FILE");
+  if (ov && ov[0]) {
+    if (strlen(ov) >= sizeof(path)) return false;
+    memcpy(path, ov, strlen(ov) + 1);
+  } else {
+    size_t slen = strlen(sock);
+    size_t base = slen;
+    if (slen > 5 && strcmp(sock + slen - 5, ".sock") == 0) base = slen - 5;
+    if (base + 7 > sizeof(path)) return false;
+    memcpy(path, sock, base);
+    memcpy(path + base, ".token", 7);
+  }
+  struct stat st;
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+      (st.st_mode & 0077) != 0) return false;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[80];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  size_t len = (size_t)n;
+  while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                     buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+    buf[--len] = '\0';
+  }
+  if (len != 32) return false;
+  for (size_t i = 0; i < 32; i++) {
+    char c = buf[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
+      return false;
+    }
+  }
+  memcpy(out, buf, 33);
+  return true;
+}
+
 static bool send_ipc_command(const char *cmd, char *reply, size_t reply_cap) {
   if (reply && reply_cap > 0) reply[0] = '\0';
   const char *env = getenv("MODERNWM_IPC_SOCK");
@@ -1441,6 +1488,8 @@ static bool send_ipc_command(const char *cmd, char *reply, size_t reply_cap) {
     }
   }
   if (!sock_path[0]) return false;
+  char token[33];
+  if (!ipc_load_token(sock_path, token, sizeof(token))) return false;
   int fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) return false;
   struct timeval tv = {.tv_sec = 0, .tv_usec = 250000};
@@ -1456,8 +1505,8 @@ static bool send_ipc_command(const char *cmd, char *reply, size_t reply_cap) {
   snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
   bool ok = false;
   if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-    char wire[768];
-    int nw_len = snprintf(wire, sizeof(wire), "%s\n", cmd ? cmd : "");
+    char wire[832];
+    int nw_len = snprintf(wire, sizeof(wire), "MWM1 %s %s\n", token, cmd ? cmd : "");
     if (nw_len > 0 && (size_t)nw_len < sizeof(wire)) {
       ssize_t nw;
       do {

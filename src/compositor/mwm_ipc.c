@@ -185,6 +185,70 @@ static const char *output_transform_str(enum wl_output_transform t) {
   }
 }
 
+/* Audit F8: parse a "WxH[@Hz]" mode value with hard bounds BEFORE any use.
+ * Width/height are capped at 16384 (the largest sane framebuffer dimension
+ * for this compositor) and refresh must be finite and within [0, 1000] Hz,
+ * so the llround(hz*1000) conversion below can never overflow int. Parsing
+ * is token-exact (strtol/strtod with full-consumption checks) and rejects
+ * non-finite values such as "inf"/"1e308" instead of clamping them into a
+ * bogus mode. Returns false on any malformation; callers ignore the token. */
+static bool parse_ipc_mode_value(const char *s, int *out_w, int *out_h, int *out_mhz) {
+  if (!s || !s[0]) return false;
+  char *endp = NULL;
+  errno = 0;
+  long w = strtol(s, &endp, 10);
+  if (errno != 0 || endp == s || !endp) return false;
+  if (*endp != 'x' && *endp != 'X') return false;
+  const char *h_str = endp + 1;
+  errno = 0;
+  long h = strtol(h_str, &endp, 10);
+  if (errno != 0 || endp == h_str || !endp) return false;
+  if (w < 1 || w > 16384 || h < 1 || h > 16384) return false;
+  int mhz = 0;
+  if (*endp == '@') {
+    const char *hz_str = endp + 1;
+    if (!hz_str[0]) return false;
+    errno = 0;
+    double hz = strtod(hz_str, &endp);
+    if (errno != 0 || endp == hz_str || !endp || *endp != '\0') return false;
+    if (!isfinite(hz) || hz < 0.0 || hz > 1000.0) return false;
+    mhz = hz > 0.0 ? (int)llround(hz * 1000.0) : 0;
+  } else if (*endp != '\0') {
+    return false;
+  }
+  *out_w = (int)w;
+  *out_h = (int)h;
+  *out_mhz = mhz;
+  return true;
+}
+
+/* Apply a parsed mode to the pending output state (audit F8). Enumerated
+ * modes are used directly; custom modes go through wlr_output_test_state()
+ * first, exactly like the config path in mwm_output.c
+ * (apply_output_config_to_output), falling back to the preferred mode when
+ * the backend rejects the custom mode. Returns false when the mode must not
+ * be committed at all (custom mode rejected and no preferred mode exists). */
+static bool apply_ipc_mode_to_state(struct wlr_output *output,
+                                    struct wlr_output_state *state,
+                                    int mw, int mh, int mhz) {
+  struct wlr_output_mode *m = find_matching_mode(output, mw, mh, mhz);
+  if (m) {
+    wlr_output_state_set_mode(state, m);
+    return true;
+  }
+  wlr_output_state_set_custom_mode(state, mw, mh, mhz);
+  if (!wlr_output_test_state(output, state)) {
+    wlr_log(WLR_ERROR,
+            "IPC output_set: custom mode %dx%d@%.3fHz rejected by backend; "
+            "falling back to preferred mode",
+            mw, mh, mhz / 1000.0);
+    struct wlr_output_mode *pref = wlr_output_preferred_mode(output);
+    if (!pref) return false;
+    wlr_output_state_set_mode(state, pref);
+  }
+  return true;
+}
+
 static bool apply_ipc_output_set(struct modernwm_server *server, const char *args) {
   if (!server || !args || !args[0]) return false;
   char buf[512];
@@ -206,6 +270,7 @@ static bool apply_ipc_output_set(struct modernwm_server *server, const char *arg
   struct wlr_output_state state;
   wlr_output_state_init(&state);
   bool want_pos = false;
+  bool mode_ok = true;
   int px = 0, py = 0;
 
   for (char *tok = strtok_r(NULL, " \t", &savep); tok; tok = strtok_r(NULL, " \t", &savep)) {
@@ -229,28 +294,22 @@ static bool apply_ipc_output_set(struct modernwm_server *server, const char *arg
                      strcmp(vv, "1") == 0 || strcasecmp(vv, "yes") == 0);
       wlr_output_state_set_adaptive_sync_enabled(&state, vrr_on);
     } else if (strncasecmp(tok, "mode=", 5) == 0) {
-      int mw = 0, mh = 0;
-      double hz = 0.0;
-      if (sscanf(tok + 5, "%dx%d@%lf", &mw, &mh, &hz) >= 2 && mw > 0 && mh > 0) {
-        int mhz = hz > 0.0 ? (int)llround(hz * 1000.0) : 0;
-        struct wlr_output_mode *m = find_matching_mode(target->wlr_output, mw, mh, mhz);
-        if (m) wlr_output_state_set_mode(&state, m);
-        else wlr_output_state_set_custom_mode(&state, mw, mh, mhz);
+      int mw = 0, mh = 0, mhz = 0;
+      if (parse_ipc_mode_value(tok + 5, &mw, &mh, &mhz)) {
+        if (!apply_ipc_mode_to_state(target->wlr_output, &state, mw, mh, mhz)) {
+          mode_ok = false;
+        }
       }
     } else if (strncasecmp(tok, "pos=", 4) == 0) {
       if (sscanf(tok + 4, "%d,%d", &px, &py) == 2 || sscanf(tok + 4, "%dx%d", &px, &py) == 2) {
         want_pos = true;
       }
     } else if (strchr(tok, 'x') != NULL || strchr(tok, 'X') != NULL) {
-      int mw = 0, mh = 0;
-      double hz = 0.0;
-      if ((sscanf(tok, "%dx%d@%lf", &mw, &mh, &hz) >= 2 ||
-           sscanf(tok, "%dX%d@%lf", &mw, &mh, &hz) >= 2) &&
-          mw > 0 && mh > 0) {
-        int mhz = hz > 0.0 ? (int)llround(hz * 1000.0) : 0;
-        struct wlr_output_mode *m = find_matching_mode(target->wlr_output, mw, mh, mhz);
-        if (m) wlr_output_state_set_mode(&state, m);
-        else wlr_output_state_set_custom_mode(&state, mw, mh, mhz);
+      int mw = 0, mh = 0, mhz = 0;
+      if (parse_ipc_mode_value(tok, &mw, &mh, &mhz)) {
+        if (!apply_ipc_mode_to_state(target->wlr_output, &state, mw, mh, mhz)) {
+          mode_ok = false;
+        }
       }
     } else {
       char *endp = NULL;
@@ -261,7 +320,10 @@ static bool apply_ipc_output_set(struct modernwm_server *server, const char *arg
     }
   }
 
-  bool ok = wlr_output_commit_state(target->wlr_output, &state);
+  /* A rejected custom mode with no preferred fallback must not be
+   * committed (audit F8); other attributes in the same request are dropped
+   * with it rather than applied against an untested mode. */
+  bool ok = mode_ok && wlr_output_commit_state(target->wlr_output, &state);
   wlr_output_state_finish(&state);
   if (ok) {
     if (server->output_layout) {
@@ -558,7 +620,20 @@ static void build_ipc_reply(struct modernwm_server *server, const char *req,
   } else if (strncasecmp(cmd, "exec ", 5) == 0) {
     const char *ecmd = cmd + 5;
     while (*ecmd == ' ' || *ecmd == '\t') ecmd++;
-    bool ok = (ecmd[0] != '\0');
+    /* Audit F4: IPC `exec` is argv-form only. spawn_command() would route
+     * shell metacharacters (pipes, redirection, $(), globs, ...) to
+     * `/bin/sh -c`; over IPC that makes any token holder a shell, which is
+     * more than every in-tree caller needs: modernwm-launcher shell-quotes
+     * argv tokens before sending, mmenu sends bare program names or a
+     * quoted home path, and .desktop Exec strings are argv-shaped. A
+     * metachar-bearing command is refused (ok:false, fail-closed for the
+     * launcher/menu fallbacks) instead of being silently shell-expanded.
+     * Compositor-internal spawns (keybinds, config commands) are unaffected
+     * and keep their existing spawn_command() semantics. */
+    bool ok = (ecmd[0] != '\0') && !mwm_cmd_needs_shell(ecmd);
+    if (ecmd[0] != '\0' && !ok) {
+      wlr_log(WLR_ERROR, "Rejected IPC exec with shell metacharacters (argv form required)");
+    }
     if (ok) spawn_in_active_workspace(server, ecmd);
     jb_kv_bool(&jb, &first, "ok", ok);
     jb_kv_str(&jb, &first, "action", "exec");
@@ -869,6 +944,23 @@ static void ipc_conn_start_reply(struct ipc_conn *conn) {
   if (conn->responded) return;
   conn->responded = true;
   conn->req[conn->req_len < sizeof(conn->req) ? conn->req_len : sizeof(conn->req) - 1] = '\0';
+  /* Audit F4: per-session token auth. The one-request-per-connection framing
+   * carries the token as a "MWM1 <token> " prefix on the request line (see
+   * mwm_ipc_proto.h). Verify (constant-time) and strip it here -- the single
+   * choke point every dispatch path (normal read, EOF, HUP drain) funnels
+   * through -- and close without dispatching on any mismatch. Empty/zeroed
+   * server token (IPC initialised fail-closed) also rejects here. Liveness
+   * probes that connect and close without sending never reach this path
+   * with req_len > 0 and remain harmless. */
+  {
+    size_t vlen = conn->req_len;
+    if (mwm_ipc_verify_authed_request(conn->req, &vlen, conn->server->ipc_token) != MWM_OK) {
+      wlr_log(WLR_ERROR, "Rejected IPC request: missing or invalid auth token");
+      ipc_conn_close(conn);
+      return;
+    }
+    conn->req_len = vlen;
+  }
   conn->reply = build_ipc_reply_dynamic(conn->server, conn->req);
   if (!conn->reply) {
     static const char oom[] = "{\"ok\":false,\"error\":\"oom\"}\n";
@@ -972,6 +1064,7 @@ static int handle_ipc_readable(int fd, uint32_t mask, void *data) {
 
     pid_t peer_pid = -1;
     if (mwm_ipc_verify_peer_uid(cfd, expected_uid, &peer_pid) != MWM_OK ||
+        peer_pid <= 0 ||
         mwm_pid_in_foreign_user_ns(peer_pid)) {
       wlr_log(WLR_ERROR, "Rejected IPC connection from unauthorized/sandboxed peer (pid=%ld)", (long)peer_pid);
       const char *denied = "{\"ok\":false,\"error\":\"permission_denied\"}\n";
@@ -990,6 +1083,75 @@ static int handle_ipc_readable(int fd, uint32_t mask, void *data) {
     g_ipc_active_conns++;
   }
   return 0;
+}
+
+/* Audit F4: generate the per-session IPC token and persist it 0600 next to
+ * the socket (path derived from the socket path: modernwm-ipc-<pid>.sock ->
+ * modernwm-ipc-<pid>.token). XDG_RUNTIME_DIR ownership was just verified, so
+ * unlinking a stale token from a previous crashed instance is safe here.
+ * Returns false on any failure: the caller must then refuse to bind the IPC
+ * socket at all (fail closed -- no unauthenticated IPC, ever). */
+static bool create_ipc_token_file(struct modernwm_server *server) {
+  server->ipc_token[0] = '\0';
+  server->ipc_token_path[0] = '\0';
+  if (mwm_ipc_token_generate(server->ipc_token, sizeof(server->ipc_token)) != MWM_OK) {
+    wlr_log(WLR_ERROR, "IPC token generation failed (getrandom); refusing IPC socket");
+    return false;
+  }
+  /* The server always uses the sibling path (it built ipc_sock_path itself);
+   * MODERNWM_IPC_TOKEN_FILE is a client-side override only, so a stray
+   * inherited environment variable cannot redirect the token at startup. */
+  {
+    size_t slen = strlen(server->ipc_sock_path);
+    const char *suffix = ".sock";
+    size_t suffix_len = strlen(suffix);
+    if (slen <= suffix_len || strcmp(server->ipc_sock_path + slen - suffix_len, suffix) != 0) {
+      wlr_log(WLR_ERROR, "Unexpected IPC socket path shape; refusing IPC socket");
+      return false;
+    }
+    size_t base_len = slen - suffix_len;
+    if (base_len + strlen(".token") + 1 > sizeof(server->ipc_token_path)) {
+      wlr_log(WLR_ERROR, "IPC token path too long; refusing IPC socket");
+      return false;
+    }
+    memcpy(server->ipc_token_path, server->ipc_sock_path, base_len);
+    memcpy(server->ipc_token_path + base_len, ".token", strlen(".token") + 1);
+  }
+  unlink(server->ipc_token_path); /* stale file from a dead instance */
+  int tfd = open(server->ipc_token_path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (tfd < 0) {
+    wlr_log(WLR_ERROR, "Cannot create IPC token file %s: %s; refusing IPC socket",
+            server->ipc_token_path, strerror(errno));
+    return false;
+  }
+  if (fchmod(tfd, 0600) != 0) {
+    wlr_log(WLR_ERROR, "Cannot chmod IPC token file: %s; refusing IPC socket", strerror(errno));
+    close(tfd);
+    unlink(server->ipc_token_path);
+    return false;
+  }
+  char line[MWM_IPC_TOKEN_HEX_LEN + 2];
+  snprintf(line, sizeof(line), "%s\n", server->ipc_token);
+  size_t llen = strlen(line);
+  size_t off = 0;
+  bool wrote = true;
+  while (off < llen) {
+    ssize_t n = write(tfd, line + off, llen - off);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      wrote = false;
+      break;
+    }
+    off += (size_t)n;
+  }
+  if (close(tfd) != 0) wrote = false;
+  if (!wrote) {
+    wlr_log(WLR_ERROR, "Cannot write IPC token file; refusing IPC socket");
+    unlink(server->ipc_token_path);
+    return false;
+  }
+  setenv("MODERNWM_IPC_TOKEN_FILE", server->ipc_token_path, true);
+  return true;
 }
 
 void init_ipc_socket(struct modernwm_server *server) {
@@ -1011,6 +1173,12 @@ void init_ipc_socket(struct modernwm_server *server) {
   snprintf(server->ipc_sock_path, sizeof(server->ipc_sock_path),
            "%s/modernwm-ipc-%ld.sock", runtime_dir, (long)getpid());
   unlink(server->ipc_sock_path);
+
+  /* Token first: if it cannot be created, no socket is bound (fail closed). */
+  if (!create_ipc_token_file(server)) {
+    server->ipc_sock_path[0] = '\0';
+    return;
+  }
 
   int sfd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (sfd < 0) return;
@@ -1034,6 +1202,11 @@ void init_ipc_socket(struct modernwm_server *server) {
     close(sfd);
     unlink(server->ipc_sock_path);
     server->ipc_sock_path[0] = '\0';
+    if (server->ipc_token_path[0]) {
+      unlink(server->ipc_token_path);
+      server->ipc_token_path[0] = '\0';
+    }
+    memset(server->ipc_token, 0, sizeof(server->ipc_token));
     return;
   }
   server->ipc_fd = sfd;
@@ -1057,5 +1230,10 @@ void cleanup_ipc_socket(struct modernwm_server *server) {
     unlink(server->ipc_sock_path);
     server->ipc_sock_path[0] = '\0';
   }
+  if (server->ipc_token_path[0]) {
+    unlink(server->ipc_token_path);
+    server->ipc_token_path[0] = '\0';
+  }
+  memset(server->ipc_token, 0, sizeof(server->ipc_token));
 }
 

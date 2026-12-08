@@ -19,6 +19,53 @@ struct modernwm_decoration {
 
 /* ---------------- Scene Hit Testing & XDG / Layer Shell Lifecycle ---------------- */
 
+/* Client-object caps (audit F6). Counting by list scan is O(n) per creation
+ * with n bounded by the caps themselves (<=1024 windows), so no separate
+ * accounting state can drift out of sync. Per-client counts are by pid;
+ * pid <= 0 (identity unavailable) skips the per-client cap but never the
+ * global one. */
+static int count_windows_for_pid(const struct modernwm_server *server, pid_t pid) {
+  if (pid <= 0) return 0;
+  int cnt = 0;
+  const struct modernwm_window *w;
+  wl_list_for_each(w, &server->windows, link) {
+    if (w->pid == pid) cnt++;
+  }
+  return cnt;
+}
+
+static int count_all_windows(const struct modernwm_server *server) {
+  int cnt = 0;
+  const struct modernwm_window *w;
+  wl_list_for_each(w, &server->windows, link) cnt++;
+  return cnt;
+}
+
+static bool window_cap_reached(const struct modernwm_server *server, pid_t pid) {
+  if (count_all_windows(server) >= MODERNWM_MAX_WINDOWS_GLOBAL) return true;
+  if (pid > 0 && count_windows_for_pid(server, pid) >= MODERNWM_MAX_TOPLEVELS_PER_CLIENT) {
+    return true;
+  }
+  return false;
+}
+
+static int count_layer_surfaces_for_pid(const struct modernwm_server *server, pid_t pid) {
+  if (pid <= 0) return 0;
+  int cnt = 0;
+  const struct modernwm_layer_surface *ls;
+  wl_list_for_each(ls, &server->layer_surfaces, link) {
+    if (ls->pid == pid) cnt++;
+  }
+  return cnt;
+}
+
+static int count_all_layer_surfaces(const struct modernwm_server *server) {
+  int cnt = 0;
+  const struct modernwm_layer_surface *ls;
+  wl_list_for_each(ls, &server->layer_surfaces, link) cnt++;
+  return cnt;
+}
+
 static struct wlr_surface *scene_surface_from_tree_at(
     struct wlr_scene_tree *root, double lx, double ly,
     void **data_out, double *sx, double *sy) {
@@ -522,6 +569,22 @@ static void detect_window_sandbox_context(struct modernwm_server *server,
 void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
   struct modernwm_server *server = wl_container_of(listener, server, new_xdg_toplevel);
   struct wlr_xdg_toplevel *xdg_toplevel = data;
+
+  /* Audit F6 cap: refuse (destroy the xdg_surface resource, which tears
+   * down the toplevel in wlroots) rather than growing server state without
+   * bound for a single client or overall. */
+  {
+    pid_t pid = 0;
+    struct wl_client *client = wl_resource_get_client(xdg_toplevel->base->resource);
+    if (client) wl_client_get_credentials(client, &pid, NULL, NULL);
+    if (window_cap_reached(server, pid)) {
+      wlr_log(WLR_ERROR,
+              "Refusing XDG toplevel: client window cap reached (pid=%ld)",
+              (long)pid);
+      wl_resource_destroy(xdg_toplevel->base->resource);
+      return;
+    }
+  }
 
   struct modernwm_window *window = calloc(1, sizeof(*window));
   if (!window) return;
@@ -1177,6 +1240,17 @@ void server_new_xwayland_surface(struct wl_listener *listener, void *data) {
   struct modernwm_server *server = wl_container_of(listener, server, new_xwayland_surface);
   struct wlr_xwayland_surface *xsurface = data;
 
+  /* Audit F6 cap, same limits as XDG toplevels. wlroots exposes no
+   * per-surface destroy for XWayland surfaces, so refuse by not creating
+   * (or associating) a window; the surface stays unmanaged and invisible
+   * and server-side state remains bounded. */
+  if (window_cap_reached(server, xsurface->pid)) {
+    wlr_log(WLR_ERROR,
+            "Refusing XWayland surface: client window cap reached (pid=%ld)",
+            (long)xsurface->pid);
+    return;
+  }
+
   struct modernwm_window *window = calloc(1, sizeof(*window));
   if (!window) return;
   window->server = server;
@@ -1560,6 +1634,22 @@ void server_new_layer_surface(struct wl_listener *listener, void *data) {
     return;
   }
 
+  /* Audit F6 cap: per-client and global layer-surface limits. */
+  pid_t ls_pid = 0;
+  {
+    struct wl_client *client =
+        wl_resource_get_client(layer_surface->surface->resource);
+    if (client) wl_client_get_credentials(client, &ls_pid, NULL, NULL);
+    if (count_all_layer_surfaces(server) >= MODERNWM_MAX_LAYER_SURFACES_GLOBAL ||
+        (ls_pid > 0 && count_layer_surfaces_for_pid(server, ls_pid) >=
+                           MODERNWM_MAX_LAYER_SURFACES_PER_CLIENT)) {
+      wlr_log(WLR_ERROR,
+              "Refusing layer surface: cap reached (pid=%ld)", (long)ls_pid);
+      wlr_layer_surface_v1_destroy(layer_surface);
+      return;
+    }
+  }
+
   struct modernwm_layer_surface *ls = calloc(1, sizeof(*ls));
   if (!ls) {
     wlr_layer_surface_v1_destroy(layer_surface);
@@ -1567,6 +1657,7 @@ void server_new_layer_surface(struct wl_listener *listener, void *data) {
   }
   ls->server = server;
   ls->layer_surface = layer_surface;
+  ls->pid = ls_pid;
 
   enum zwlr_layer_shell_v1_layer lyr = layer_surface->pending.layer;
   if ((unsigned)lyr > ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) {

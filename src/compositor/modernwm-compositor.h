@@ -3,6 +3,7 @@
 
 #include "modernwm-common.h"
 #include "mwm_error.h"
+#include "mwm_ipc_proto.h"
 #include "mwm_sandbox_policy.h"
 
 #include <stdbool.h>
@@ -80,6 +81,16 @@ enum modernwm_border_style {
 
 #define MODERNWM_MAX_WINDOW_RULES 32
 #define MODERNWM_MAX_OUTPUT_CONFIGS 16
+
+/* Client-object caps (audit F6): bound memory/fd exhaustion from a single
+ * misbehaving or hostile client, and overall compositor state. Per-client
+ * counts are by client pid (XWayland: the surface's X-client pid); surfaces
+ * beyond a cap are refused and destroyed at creation time. The global caps
+ * generously exceed any realistic desktop session (a few hundred windows). */
+#define MODERNWM_MAX_TOPLEVELS_PER_CLIENT 64
+#define MODERNWM_MAX_LAYER_SURFACES_PER_CLIENT 32
+#define MODERNWM_MAX_WINDOWS_GLOBAL 1024
+#define MODERNWM_MAX_LAYER_SURFACES_GLOBAL 256
 
 struct modernwm_output_config {
   char name[64];
@@ -352,6 +363,19 @@ struct modernwm_window {
   char sandbox_engine[48];
   char sandbox_instance[64];
   pid_t pid;
+
+  /* Decoration-rule match memo (audit F6): bitmask of deco_rules indices
+   * matching this window for the cached (app_id, title) strings below.
+   * Valid only while fx_cache_gen == server->deco_rules_gen; titles are
+   * client-controlled and change often, so an exact string-keyed memo --
+   * not a bare hash -- avoids both regexec cost per commit and false hits.
+   * Windows whose strings do not fit are never cached. */
+  uint32_t fx_rules_mask;
+  uint32_t fx_cache_gen;
+  bool fx_cache_valid;
+  char fx_cache_app_id[128];
+  char fx_cache_title_str[128]; /* window_title_str() (fallback applied separately) */
+  char fx_cache_wtitle[64];     /* window->title, the other title match subject */
 };
 
 struct modernwm_popup {
@@ -367,6 +391,7 @@ struct modernwm_layer_surface {
   struct wlr_layer_surface_v1 *layer_surface;
   struct wlr_scene_layer_surface_v1 *scene_layer;
   bool mapped;
+  pid_t pid; /* owning client pid, for per-client caps (audit F6) */
 
   struct wl_listener map;
   struct wl_listener unmap;
@@ -601,6 +626,11 @@ struct modernwm_server {
   int ipc_fd;
   struct wl_event_source *ipc_event;
   char ipc_sock_path[256];
+  /* Per-session IPC auth token (audit F4): 128-bit random, generated at
+   * startup and held in ipc_token_path (0600 sibling of the socket). Empty
+   * means IPC failed closed (no socket bound). Zeroed on cleanup. */
+  char ipc_token[MWM_IPC_TOKEN_HEX_LEN + 1];
+  char ipc_token_path[256];
 
   struct wlr_cursor *cursor;
   struct wlr_xcursor_manager *cursor_mgr;
@@ -673,6 +703,7 @@ struct modernwm_server {
   bool deco_shadow;
   struct modernwm_window_rule deco_rules[MODERNWM_MAX_WINDOW_RULES];
   int deco_rule_count;
+  uint32_t deco_rules_gen; /* bumped by free_deco_rules(); invalidates fx memos */
 
   /* Custom Built-in Autotiler ([tiling]) */
   bool autotile_enabled;

@@ -6,7 +6,8 @@
  *   1. System sd-bus: org.freedesktop.PolicyKit1.AuthenticationAgent
  *      (with setuid polkit-agent-helper-1 PAM pipe + JSON policy risk guard)
  *   2. Session sd-bus: org.freedesktop.secrets
- *      (plain + dh-ietf1024-sha256-aes128-cbc-pkcs7 + Argon2id/AES-256-GCM vault)
+ *      (dh-ietf1024-sha256-aes128-cbc-pkcs7 only; "plain" sessions are
+ *      rejected — see the F9 note at ss_open_session — + Argon2id/AES-256-GCM vault)
  *   3. Local 0600 SO_PEERCRED control socket ($XDG_RUNTIME_DIR/waykey/control.sock)
  *      for pam_waykey.so, mlock lock/re-unlock sync, and waykey CLI
  *   4. Built-in Dark Ash zwlr-layer-shell-v1 overlay UI (waykey_ui)
@@ -38,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -55,13 +57,19 @@
 #define WAYKEY_MAX_QUEUE         16
 #define WAYKEY_MAX_RETRIES       5
 #define WAYKEY_MAX_PENDING_PR    32
+/* Control-socket vault-unlock rate limit (F7): after this many consecutive
+ * failures, impose a cooldown that doubles per further failure from the base
+ * delay, capped. A successful unlock resets both counter and cooldown. */
+#define WAYKEY_UNLOCK_FAIL_THRESHOLD   5
+#define WAYKEY_UNLOCK_BASE_COOLDOWN_SEC 1L
+#define WAYKEY_UNLOCK_MAX_COOLDOWN_SEC  60L
 
 typedef struct {
   bool active;
   uint64_t id;
   char path[96];
   char owner[128];
-  bool encrypted; /* false=plain, true=dh-ietf1024-sha256-aes128-cbc-pkcs7 */
+  bool encrypted; /* always true for active sessions: "plain" is rejected (F9) */
   uint8_t aes_key[WAYKEY_AES128_KEY_LEN];
 } SecretSession;
 
@@ -97,6 +105,7 @@ typedef struct {
   /* Keyring prompt fields */
   uint64_t prompt_id;
   char prompt_path[96];
+  char owner[128]; /* D-Bus unique sender that created the prompt (F6) */
   char requester_info[256];
   bool is_create;
   char **req_paths;
@@ -151,6 +160,11 @@ typedef struct {
   char helper_line_buf[1024];
   size_t helper_line_len;
   int retry_count;
+
+  /* Control-socket UNLOCK rate limit (F7): consecutive-failure counter and
+   * cooldown deadline on CLOCK_MONOTONIC (zero = no cooldown). */
+  int unlock_fail_count;
+  struct timespec unlock_cooldown_until;
 } WaykeyDaemon;
 
 static void free_path_list(char **paths, size_t n) {
@@ -217,6 +231,103 @@ static bool record_pending_prompt(WaykeyDaemon *d, const char *path, const char 
   pp->req_paths = req_paths;
   pp->n_req_paths = n_req_paths;
   return true;
+}
+
+/* CSPRNG bytes for prompt IDs (F6): getrandom(2), /dev/urandom fallback. */
+static bool fill_random_daemon(uint8_t *out, size_t len) {
+  size_t got = 0;
+  while (got < len) {
+    ssize_t n = getrandom(out + got, len - got, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      if (errno != ENOSYS) break;
+      /* ENOSYS (ancient kernel): fall back to /dev/urandom below. */
+      int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+      if (fd < 0) return false;
+      while (got < len) {
+        ssize_t r = read(fd, out + got, len - got);
+        if (r < 0) {
+          if (errno == EINTR) continue;
+          close(fd);
+          return false;
+        }
+        if (r == 0) {
+          close(fd);
+          return false;
+        }
+        got += (size_t)r;
+      }
+      close(fd);
+      return true;
+    }
+    got += (size_t)n;
+  }
+  return got == len;
+}
+
+/*
+ * Allocate an unpredictable prompt object path (F6): sequential ids under
+ * /org/freedesktop/secrets/prompt/ were guessable by any bus client, letting
+ * it race Prompt.Run/Dismiss on another client's prompt. The path is
+ * "p<seq><16 hex from the CSPRNG>" (hex only: '-' is not a valid D-Bus
+ * object-path character). Fails closed if randomness is unavailable.
+ */
+static bool make_prompt_path(WaykeyDaemon *d, char *out, size_t out_sz) {
+  static const char hexd[] = "0123456789abcdef";
+  for (int attempt = 0; attempt < 8; attempt++) {
+    uint8_t rnd[8];
+    if (!fill_random_daemon(rnd, sizeof(rnd))) return false;
+    char suffix[17];
+    for (size_t i = 0; i < sizeof(rnd); i++) {
+      suffix[2 * i] = hexd[rnd[i] >> 4];
+      suffix[2 * i + 1] = hexd[rnd[i] & 0x0F];
+    }
+    suffix[16] = '\0';
+    uint64_t seq = ++d->next_prompt_id;
+    int n = snprintf(out, out_sz, "/org/freedesktop/secrets/prompt/p%lu%s",
+                     (unsigned long)seq, suffix);
+    if (n <= 0 || (size_t)n >= out_sz) return false;
+    if (find_pending_prompt(d, out)) continue;
+    if (d->has_active && d->active.kind == PROMPT_KIND_KEYRING &&
+        strcmp(d->active.prompt_path, out) == 0) {
+      continue;
+    }
+    bool queued_collision = false;
+    for (int i = 0; i < d->queue_count; i++) {
+      if (d->queue[i].kind == PROMPT_KIND_KEYRING &&
+          strcmp(d->queue[i].prompt_path, out) == 0) {
+        queued_collision = true;
+        break;
+      }
+    }
+    if (!queued_collision) return true;
+  }
+  return false;
+}
+
+/*
+ * Owner (creating D-Bus sender) of a live prompt path, or NULL if no live
+ * prompt (pending, queued, or active) matches. Used by Prompt.Run/Dismiss
+ * ownership checks and by the prompt fallback finder (F6).
+ */
+static const char *live_prompt_owner(const WaykeyDaemon *d, const char *path) {
+  if (!path || !path[0]) return NULL;
+  for (int i = 0; i < WAYKEY_MAX_PENDING_PR; i++) {
+    if (d->pending_prompts[i].active && strcmp(d->pending_prompts[i].path, path) == 0) {
+      return d->pending_prompts[i].owner[0] ? d->pending_prompts[i].owner : NULL;
+    }
+  }
+  if (d->has_active && d->active.kind == PROMPT_KIND_KEYRING &&
+      strcmp(d->active.prompt_path, path) == 0) {
+    return d->active.owner[0] ? d->active.owner : NULL;
+  }
+  for (int i = 0; i < d->queue_count; i++) {
+    if (d->queue[i].kind == PROMPT_KIND_KEYRING &&
+        strcmp(d->queue[i].prompt_path, path) == 0) {
+      return d->queue[i].owner[0] ? d->queue[i].owner : NULL;
+    }
+  }
+  return NULL;
 }
 
 static void emit_collection_signals(WaykeyDaemon *d, bool lock_changed, bool items_changed,
@@ -334,6 +445,23 @@ static bool bus_caller_is_sandboxed(sd_bus_message *m, pid_t *pid_out) {
   }
   if (pid_out) *pid_out = pid;
   return waykey_is_pid_sandboxed(pid);
+}
+
+/*
+ * Sandbox gate for read-only property getters (F6). Getters receive the
+ * reply message being built, which does not reliably carry the requester,
+ * so attribute the caller via sd_bus_get_current_message() (the request
+ * being dispatched). Fail closed (deny) when the caller cannot be
+ * attributed to a non-sandboxed PID.
+ */
+static int prop_sandbox_gate(sd_bus *bus, sd_bus_message *reply, sd_bus_error *ret_error) {
+  sd_bus_message *who = bus ? sd_bus_get_current_message(bus) : NULL;
+  if (!who) who = reply;
+  if (!who || bus_caller_is_sandboxed(who, NULL)) {
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.AccessDenied",
+                                  "Sandboxed workspaces cannot access host keyring");
+  }
+  return 0;
 }
 
 /*
@@ -1154,6 +1282,7 @@ static bool prepare_secret_payload(const SecretSession *ses, const WaykeyItem *i
   *enc_len_out = 0;
   const uint8_t *val_ptr = it->secret ? it->secret : (const uint8_t *)"";
   size_t val_len = it->secret_len;
+  if (ses && !ses->encrypted) return false; /* F9: never emit plaintext for a session */
   if (ses && ses->encrypted) {
     if (!waykey_aes128_cbc_encrypt(ses->aes_key, val_ptr, val_len, iv_out, enc_out, enc_len_out)) {
       return false;
@@ -1225,13 +1354,9 @@ static int read_secret_struct(sd_bus_message *m, WaykeyDaemon *d,
     return 0;
   }
 
-  uint8_t *buf = (uint8_t *)malloc(val_len + 1);
-  if (!buf) return -ENOMEM;
-  if (val_len > 0 && val) memcpy(buf, val, val_len);
-  buf[val_len] = 0;
-  *plain_out = buf;
-  *plain_len_out = val_len;
-  return 0;
+  /* Unreachable since F9: ss_open_session creates only DH sessions. Fail
+   * closed rather than ever accepting a plaintext secret payload. */
+  return -EINVAL;
 }
 
 static int ss_open_session(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
@@ -1265,20 +1390,27 @@ static int ss_open_session(sd_bus_message *m, void *userdata, sd_bus_error *ret_
   const char *sender = sd_bus_message_get_sender(m);
   if (sender) snprintf(ses->owner, sizeof(ses->owner), "%s", sender);
 
+  /*
+   * F9: "plain" sessions are rejected. No in-tree client opens a plain
+   * session against waykeyd (the only in-tree plain OpenSession is
+   * waykey_cli's import-gnome path, which targets an external daemon after
+   * asking waykeyd to release the bus name), and spec clients (libsecret)
+   * negotiate dh-ietf1024-sha256-aes128-cbc-pkcs7. Secrets therefore never
+   * cross the bus unencrypted.
+   *
+   * Residual (documented, not silently accepted as equivalence): the only
+   * DH algorithm registered by the Secret Service API is dh-ietf1024, so
+   * transport confidentiality still rests on 1024-bit DH (~80-bit-class
+   * group, passive log-now-decrypt-later exposure) with unauthenticated
+   * AES-128-CBC. Upgrading the group under the same algorithm name would
+   * break every spec client (they compute the shared secret modulo the RFC
+   * 2409 1024-bit prime) and no client negotiates any stronger name, so no
+   * stronger option is offered; see waykey_dh_negotiate in waykey_vault.c.
+   */
   if (strcmp(algo, "plain") == 0) {
-    (void)sd_bus_message_skip(m, "v");
-    ses->active = true;
-    ses->encrypted = false;
-
-    sd_bus_message *reply = NULL;
-    if (sd_bus_message_new_method_return(m, &reply) < 0 || !reply) return -ENOMEM;
-    sd_bus_message_open_container(reply, 'v', "s");
-    sd_bus_message_append(reply, "s", "");
-    sd_bus_message_close_container(reply);
-    sd_bus_message_append(reply, "o", ses->path);
-    r = sd_bus_send(d->ses_bus, reply, NULL);
-    sd_bus_message_unref(reply);
-    return r >= 0 ? 1 : r;
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.NotSupported",
+                                  "Plain Secret Service sessions are not supported; "
+                                  "use dh-ietf1024-sha256-aes128-cbc-pkcs7");
   }
 
   if (strcmp(algo, "dh-ietf1024-sha256-aes128-cbc-pkcs7") == 0) {
@@ -1348,9 +1480,11 @@ static int ss_create_collection(sd_bus_message *m, void *userdata, sd_bus_error 
   if (d->login_vault && d->login_vault->unlocked) {
     return sd_bus_reply_method_return(m, "oo", WAYKEY_LOGIN_COL_PATH, "/");
   }
-  uint64_t pid_num = ++d->next_prompt_id;
   char ppath[96];
-  snprintf(ppath, sizeof(ppath), "/org/freedesktop/secrets/prompt/p%lu", (unsigned long)pid_num);
+  if (!make_prompt_path(d, ppath, sizeof(ppath))) {
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.Failed",
+                                  "Failed to allocate prompt");
+  }
   (void)record_pending_prompt(d, ppath, sd_bus_message_get_sender(m), true, NULL, 0);
   return sd_bus_reply_method_return(m, "oo", "/", ppath);
 }
@@ -1489,9 +1623,12 @@ static int ss_unlock(sd_bus_message *m, void *userdata, sd_bus_error *ret_error)
     return r >= 0 ? 1 : r;
   }
 
-  uint64_t pid_num = ++d->next_prompt_id;
   char ppath[96];
-  snprintf(ppath, sizeof(ppath), "/org/freedesktop/secrets/prompt/p%lu", (unsigned long)pid_num);
+  if (!make_prompt_path(d, ppath, sizeof(ppath))) {
+    free_path_list(req_paths, n_req);
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.Failed",
+                                  "Failed to allocate prompt");
+  }
   (void)record_pending_prompt(d, ppath, sd_bus_message_get_sender(m), false, req_paths, n_req);
 
   sd_bus_message *reply = NULL;
@@ -1603,7 +1740,9 @@ static int ss_get_secrets(sd_bus_message *m, void *userdata, sd_bus_error *ret_e
 static int ss_prop_collections(sd_bus *bus, const char *path, const char *iface,
                                const char *prop, sd_bus_message *reply,
                                void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)path; (void)iface; (void)prop; (void)userdata; (void)ret_error;
+  (void)path; (void)iface; (void)prop; (void)userdata;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   sd_bus_message_open_container(reply, 'a', "o");
   sd_bus_message_append(reply, "o", WAYKEY_LOGIN_COL_PATH);
   sd_bus_message_close_container(reply);
@@ -1748,7 +1887,9 @@ static int col_create_item(sd_bus_message *m, void *userdata, sd_bus_error *ret_
 
 static int col_prop_items(sd_bus *bus, const char *path, const char *iface, const char *prop,
                           sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)path; (void)iface; (void)prop; (void)ret_error;
+  (void)path; (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   sd_bus_message_open_container(reply, 'a', "o");
   if (d->login_vault && d->login_vault->unlocked) {
@@ -1765,7 +1906,9 @@ static int col_prop_items(sd_bus *bus, const char *path, const char *iface, cons
 
 static int col_prop_label(sd_bus *bus, const char *path, const char *iface, const char *prop,
                           sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)path; (void)iface; (void)prop; (void)ret_error;
+  (void)path; (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   return sd_bus_message_append(reply, "s", d->login_vault ? d->login_vault->label : "Login");
 }
@@ -1792,7 +1935,9 @@ static int col_prop_set_label(sd_bus *bus, const char *path, const char *iface, 
 
 static int col_prop_locked(sd_bus *bus, const char *path, const char *iface, const char *prop,
                            sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)path; (void)iface; (void)prop; (void)ret_error;
+  (void)path; (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   int locked = (!d->login_vault || !d->login_vault->unlocked) ? 1 : 0;
   return sd_bus_message_append(reply, "b", locked);
@@ -1800,14 +1945,18 @@ static int col_prop_locked(sd_bus *bus, const char *path, const char *iface, con
 
 static int col_prop_created(sd_bus *bus, const char *path, const char *iface, const char *prop,
                             sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)path; (void)iface; (void)prop; (void)ret_error;
+  (void)path; (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   return sd_bus_message_append(reply, "t", d->login_vault ? d->login_vault->created : (uint64_t)0);
 }
 
 static int col_prop_modified(sd_bus *bus, const char *path, const char *iface, const char *prop,
                              sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)path; (void)iface; (void)prop; (void)ret_error;
+  (void)path; (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   return sd_bus_message_append(reply, "t", d->login_vault ? d->login_vault->modified : (uint64_t)0);
 }
@@ -1911,7 +2060,9 @@ static int item_set_secret_m(sd_bus_message *m, void *userdata, sd_bus_error *re
 
 static int item_prop_locked(sd_bus *bus, const char *path, const char *iface, const char *prop,
                             sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)iface; (void)prop;
+  (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   if (d->login_vault && d->login_vault->unlocked) {
     if (!waykey_vault_find_by_id(d->login_vault, parse_item_id_from_path(path))) {
@@ -1923,7 +2074,9 @@ static int item_prop_locked(sd_bus *bus, const char *path, const char *iface, co
 
 static int item_prop_label(sd_bus *bus, const char *path, const char *iface, const char *prop,
                            sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)iface; (void)prop;
+  (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   WaykeyItem *it = waykey_vault_find_by_id(d->login_vault, parse_item_id_from_path(path));
   if (!it) {
@@ -1955,7 +2108,9 @@ static int item_prop_set_label(sd_bus *bus, const char *path, const char *iface,
 
 static int item_prop_type(sd_bus *bus, const char *path, const char *iface, const char *prop,
                           sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)iface; (void)prop;
+  (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   WaykeyItem *it = waykey_vault_find_by_id(d->login_vault, parse_item_id_from_path(path));
   if (!it) {
@@ -1966,7 +2121,9 @@ static int item_prop_type(sd_bus *bus, const char *path, const char *iface, cons
 
 static int item_prop_attrs(sd_bus *bus, const char *path, const char *iface, const char *prop,
                            sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)iface; (void)prop;
+  (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   WaykeyItem *it = waykey_vault_find_by_id(d->login_vault, parse_item_id_from_path(path));
   if (!it) {
@@ -2006,7 +2163,9 @@ static int item_prop_set_attrs(sd_bus *bus, const char *path, const char *iface,
 
 static int item_prop_created(sd_bus *bus, const char *path, const char *iface, const char *prop,
                              sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)iface; (void)prop;
+  (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   WaykeyItem *it = waykey_vault_find_by_id(d->login_vault, parse_item_id_from_path(path));
   if (!it) {
@@ -2017,7 +2176,9 @@ static int item_prop_created(sd_bus *bus, const char *path, const char *iface, c
 
 static int item_prop_modified(sd_bus *bus, const char *path, const char *iface, const char *prop,
                               sd_bus_message *reply, void *userdata, sd_bus_error *ret_error) {
-  (void)bus; (void)iface; (void)prop;
+  (void)iface; (void)prop;
+  int gr = prop_sandbox_gate(bus, reply, ret_error);
+  if (gr < 0) return gr;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
   WaykeyItem *it = waykey_vault_find_by_id(d->login_vault, parse_item_id_from_path(path));
   if (!it) {
@@ -2054,7 +2215,18 @@ static int prompt_run_m(sd_bus_message *m, void *userdata, sd_bus_error *ret_err
   (void)sd_bus_message_read(m, "s", &win_id);
   const char *ppath = sd_bus_message_get_path(m);
 
+  /*
+   * F6: only the sender that created this prompt (via Unlock /
+   * CreateCollection, which recorded it as pending) may run it. Arbitrary
+   * or foreign /prompt/ paths are rejected without queueing a UI prompt or
+   * emitting Completed; the pending record (and its req_paths) is untouched.
+   */
+  const char *sender = sd_bus_message_get_sender(m);
   PendingPrompt *pp = find_pending_prompt(d, ppath);
+  if (!pp || !sender || strcmp(pp->owner, sender) != 0) {
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.AccessDenied",
+                                  "Prompt not found or not owned by caller");
+  }
   bool is_create = pp ? pp->is_create : false;
   char **req_paths = pp ? pp->req_paths : NULL;
   size_t n_req_paths = pp ? pp->n_req_paths : 0;
@@ -2081,6 +2253,7 @@ static int prompt_run_m(sd_bus_message *m, void *userdata, sd_bus_error *ret_err
   memset(&qp, 0, sizeof(qp));
   qp.kind = PROMPT_KIND_KEYRING;
   snprintf(qp.prompt_path, sizeof(qp.prompt_path), "%s", ppath ? ppath : "");
+  snprintf(qp.owner, sizeof(qp.owner), "%s", sender ? sender : "");
   qp.is_create = is_create;
   qp.req_paths = req_paths;
   qp.n_req_paths = n_req_paths;
@@ -2096,33 +2269,50 @@ static int prompt_run_m(sd_bus_message *m, void *userdata, sd_bus_error *ret_err
 }
 
 static int prompt_dismiss_m(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
-  (void)ret_error;
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
+  /* F6: sandboxed callers may never dismiss host keyring prompts. */
+  if (bus_caller_is_sandboxed(m, NULL)) {
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.AccessDenied",
+                                  "Sandboxed workspaces cannot dismiss host keyring prompts");
+  }
   const char *ppath = sd_bus_message_get_path(m);
-  if (ppath) {
-    PendingPrompt *pp = find_pending_prompt(d, ppath);
-    if (pp) {
-      emit_keyring_prompt_completed(d, ppath, true, false, pp->is_create, pp->req_paths, pp->n_req_paths);
-      clear_pending_prompt(pp);
-    }
-    if (d->has_active && d->active.kind == PROMPT_KIND_KEYRING &&
-        strcmp(d->active.prompt_path, ppath) == 0) {
-      finish_active_prompt(d, false, true);
-      activate_next_prompt(d);
-    } else {
-      for (int i = 0; i < d->queue_count; i++) {
-        if (d->queue[i].kind == PROMPT_KIND_KEYRING &&
-            strcmp(d->queue[i].prompt_path, ppath) == 0) {
-          QueuedPrompt qp = d->queue[i];
-          if (i + 1 < d->queue_count) {
-            memmove(&d->queue[i], &d->queue[i + 1], (size_t)(d->queue_count - i - 1) * sizeof(QueuedPrompt));
-          }
-          d->queue_count--;
-          emit_keyring_prompt_completed(d, qp.prompt_path, true, false,
-                                        qp.is_create, qp.req_paths, qp.n_req_paths);
-          free_prompt_owned(&qp);
-          break;
+  if (!ppath) return sd_bus_reply_method_return(m, "");
+
+  /*
+   * F6: only the creating sender may dismiss. A live prompt owned by a
+   * different sender is denied without side effects; a path with no live
+   * prompt remains an idempotent no-op success.
+   */
+  const char *live_owner = live_prompt_owner(d, ppath);
+  const char *sender = sd_bus_message_get_sender(m);
+  if (live_owner && (!sender || strcmp(live_owner, sender) != 0)) {
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.AccessDenied",
+                                  "Prompt not owned by caller");
+  }
+  if (!live_owner) return sd_bus_reply_method_return(m, "");
+
+  PendingPrompt *pp = find_pending_prompt(d, ppath);
+  if (pp) {
+    emit_keyring_prompt_completed(d, ppath, true, false, pp->is_create, pp->req_paths, pp->n_req_paths);
+    clear_pending_prompt(pp);
+  }
+  if (d->has_active && d->active.kind == PROMPT_KIND_KEYRING &&
+      strcmp(d->active.prompt_path, ppath) == 0) {
+    finish_active_prompt(d, false, true);
+    activate_next_prompt(d);
+  } else {
+    for (int i = 0; i < d->queue_count; i++) {
+      if (d->queue[i].kind == PROMPT_KIND_KEYRING &&
+          strcmp(d->queue[i].prompt_path, ppath) == 0) {
+        QueuedPrompt qp = d->queue[i];
+        if (i + 1 < d->queue_count) {
+          memmove(&d->queue[i], &d->queue[i + 1], (size_t)(d->queue_count - i - 1) * sizeof(QueuedPrompt));
         }
+        d->queue_count--;
+        emit_keyring_prompt_completed(d, qp.prompt_path, true, false,
+                                      qp.is_create, qp.req_paths, qp.n_req_paths);
+        free_prompt_owned(&qp);
+        break;
       }
     }
   }
@@ -2158,6 +2348,159 @@ static bool send_ctrl_reply(int fd, WaykeyCtrlStatus st, const void *body, size_
 }
 
 static void ensure_buses(WaykeyDaemon *d, bool force);
+
+/* --- F7: control-socket unlock rate limit (monotonic clock) --- */
+
+static int64_t ts_to_ms(const struct timespec *ts) {
+  return (int64_t)ts->tv_sec * 1000LL + (int64_t)(ts->tv_nsec / 1000000L);
+}
+
+/* Exponential cooldown for a consecutive-failure count, capped at the max. */
+static long unlock_cooldown_sec(int fail_count) {
+  long sec = WAYKEY_UNLOCK_BASE_COOLDOWN_SEC;
+  for (int i = WAYKEY_UNLOCK_FAIL_THRESHOLD; i < fail_count; i++) {
+    sec *= 2;
+    if (sec >= WAYKEY_UNLOCK_MAX_COOLDOWN_SEC) return WAYKEY_UNLOCK_MAX_COOLDOWN_SEC;
+  }
+  return sec > WAYKEY_UNLOCK_MAX_COOLDOWN_SEC ? WAYKEY_UNLOCK_MAX_COOLDOWN_SEC : sec;
+}
+
+/* --- F5: bus-admin caller identity + SYNC_ENV value validation --- */
+
+/*
+ * Strict peer-exe identity for the bus-admin ops (SYNC_ENV / RELEASE_BUS):
+ * root peers (the PAM module, which runs privileged) are trusted; a
+ * same-UID peer must be the genuine `waykey` CLI binary. Uses
+ * /proc/<pid>/exe readlink only (never the spoofable comm fallback),
+ * requires an absolute non-deleted path whose basename is "waykey" for a
+ * regular executable owned by root or the daemon UID and not other-writable.
+ * Deliberately no installed-inode pinning (unlike peer_is_waykeyd in
+ * waykey_common.c, which guards credentials sent *to* a daemon): the
+ * legitimate same-UID callers here are the installed CLI and dev-tree
+ * build/waykey, and a determined same-UID attacker could exec the genuine
+ * CLI anyway; the format/state validation below bounds what even that
+ * caller can achieve.
+ */
+static bool ctrl_peer_is_waykey_cli(const struct ucred *cred) {
+  if (cred->uid == 0) return true;
+  if (cred->pid <= 0) return false;
+
+  char exe[1024];
+  char linkpath[64];
+  snprintf(linkpath, sizeof(linkpath), "/proc/%ld/exe", (long)cred->pid);
+  ssize_t n = readlink(linkpath, exe, sizeof(exe) - 1);
+  if (n <= 0 || (size_t)n >= sizeof(exe) - 1) return false;
+  exe[n] = '\0';
+  if (exe[0] != '/') return false;
+  if (n > 10 && strcmp(exe + n - 10, " (deleted)") == 0) return false;
+
+  const char *base = strrchr(exe, '/');
+  base = base ? base + 1 : exe;
+  if (strcmp(base, "waykey") != 0) return false;
+
+  struct stat st;
+  if (stat(exe, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  if (st.st_uid != 0 && st.st_uid != getuid()) return false;
+  if ((st.st_mode & S_IWOTH) != 0) return false;
+  if ((st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0) return false;
+  return true;
+}
+
+static bool sync_val_charset_ok(const char *v, size_t len, bool allow_slash) {
+  if (!v || len == 0) return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)v[i];
+    if (isalnum(c) || c == '.' || c == '_' || c == '-') continue;
+    if (allow_slash && c == '/') continue;
+    return false;
+  }
+  return true;
+}
+
+/* WAYLAND_DISPLAY: a socket name (wayland-0) or absolute socket path. */
+static bool valid_wayland_display_value(const char *v, size_t len) {
+  return len <= 255 && sync_val_charset_ok(v, len, true);
+}
+
+/* XDG_SESSION_ID: systemd session ids are short [A-Za-z0-9_-] tokens. */
+static bool valid_session_id_value(const char *v, size_t len) {
+  return len <= 64 && sync_val_charset_ok(v, len, false);
+}
+
+/* dbus-launch temp-bus suffix after /tmp/dbus- : no path separators. */
+static bool valid_dbus_tmp_suffix(const char *v, size_t len) {
+  return len >= 1 && len <= 64 && sync_val_charset_ok(v, len, false);
+}
+
+static bool hex32_ok(const char *v, size_t len) {
+  if (len != 32) return false;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)v[i];
+    if (!(isdigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+  }
+  return true;
+}
+
+/*
+ * DBUS_SESSION_BUS_ADDRESS allowlist (F5). Accepted forms (each optionally
+ * followed by exactly one ",guid=<32 hex>"):
+ *   unix:path=/run/user/<daemon-uid>/bus
+ *   unix:path=<daemon $XDG_RUNTIME_DIR>/bus
+ *   unix:path=/tmp/dbus-<suffix>        (dbus-launch temp bus)
+ *   unix:abstract=/tmp/dbus-<suffix>    (dbus-launch abstract bus)
+ * Everything else (tcp:, arbitrary unix paths, address lists, extra
+ * parameters) fails closed, so a same-UID caller cannot redirect the
+ * daemon onto an attacker-chosen bus.
+ */
+static bool valid_dbus_bus_address(const char *addr, size_t len) {
+  if (!addr || len == 0 || len >= 512) return false;
+  if (memchr(addr, ';', len) != NULL) return false; /* no address lists */
+
+  /* Strip a single trailing ,guid=<32hex> if present. */
+  size_t base_len = len;
+  const char *comma = (const char *)memchr(addr, ',', len);
+  if (comma) {
+    size_t suffix_len = len - (size_t)(comma - addr) - 1;
+    if (suffix_len < 5 || strncmp(comma + 1, "guid=", 5) != 0 ||
+        !hex32_ok(comma + 6, suffix_len - 5)) {
+      return false;
+    }
+    base_len = (size_t)(comma - addr);
+  }
+
+  char addr_buf[512];
+  memcpy(addr_buf, addr, base_len);
+  addr_buf[base_len] = '\0';
+
+  char canonical[128];
+  int cn = snprintf(canonical, sizeof(canonical), "unix:path=/run/user/%lu/bus",
+                    (unsigned long)getuid());
+  if (cn > 0 && (size_t)cn < sizeof(canonical) && strcmp(addr_buf, canonical) == 0) {
+    return true;
+  }
+
+  const char *xrd = getenv("XDG_RUNTIME_DIR");
+  if (xrd && xrd[0] == '/' && strcmp(xrd, "/") != 0) {
+    char xrd_bus[512];
+    int xn = snprintf(xrd_bus, sizeof(xrd_bus), "unix:path=%s/bus", xrd);
+    if (xn > 0 && (size_t)xn < sizeof(xrd_bus) && strcmp(addr_buf, xrd_bus) == 0) {
+      return true;
+    }
+  }
+
+  static const char *const tmp_prefixes[] = {
+      "unix:path=/tmp/dbus-",
+      "unix:abstract=/tmp/dbus-",
+      NULL,
+  };
+  for (int i = 0; tmp_prefixes[i]; i++) {
+    size_t plen = strlen(tmp_prefixes[i]);
+    if (strncmp(addr_buf, tmp_prefixes[i], plen) == 0) {
+      return valid_dbus_tmp_suffix(addr_buf + plen, strlen(addr_buf + plen));
+    }
+  }
+  return false;
+}
 
 static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
   struct ucred cred;
@@ -2258,12 +2601,31 @@ static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
         break;
       }
       const char *pw = (const char *)(payload + 4 + cl);
+      /* F7: after WAYKEY_UNLOCK_FAIL_THRESHOLD consecutive failures, refuse
+       * further attempts (without paying the KDF cost) until the cooldown
+       * deadline; attempts during cooldown do not extend it. A success
+       * resets the counter, so PAM-unlock-then-CLI-unlock is unaffected. */
+      struct timespec now_ts;
+      (void)clock_gettime(CLOCK_MONOTONIC, &now_ts);
+      if (d->unlock_fail_count >= WAYKEY_UNLOCK_FAIL_THRESHOLD &&
+          ts_to_ms(&now_ts) < ts_to_ms(&d->unlock_cooldown_until)) {
+        (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_DENIED, NULL, 0);
+        break;
+      }
       if (d->login_vault &&
           waykey_vault_unlock(d->login_vault, pw, pl, !d->login_vault->exists_on_disk)) {
+        d->unlock_fail_count = 0;
+        memset(&d->unlock_cooldown_until, 0, sizeof(d->unlock_cooldown_until));
         emit_collection_signals(d, true, true, false, NULL, NULL, NULL);
         resolve_queued_keyring_prompts(d);
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_OK, NULL, 0);
       } else {
+        d->unlock_fail_count++;
+        if (d->unlock_fail_count >= WAYKEY_UNLOCK_FAIL_THRESHOLD) {
+          long cd = unlock_cooldown_sec(d->unlock_fail_count);
+          d->unlock_cooldown_until = now_ts;
+          d->unlock_cooldown_until.tv_sec += (time_t)cd;
+        }
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_BAD_AUTH, NULL, 0);
       }
       break;
@@ -2488,7 +2850,21 @@ static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
     }
 
     case WAYKEY_CTRL_SYNC_ENV: {
-      /* Accepts KEY=VALUE\n lines (from waykey_ctrl_sync_env) or legacy wl\0dbus\0sid\0 */
+      /*
+       * F5 hardening. Legitimate senders (verified by repo-wide grep):
+       * pam_waykey.so via waykey_ctrl_sync_env() (root peer; sends the
+       * canonical unix:path=/run/user/<uid>/bus) and `waykey sync-env`
+       * (waykey_cli.c; same-UID peer running the genuine waykey binary,
+       * sends its own session env). Gate same-UID callers on that binary
+       * identity, allowlist exactly the three keys those callers emit
+       * (unknown/duplicate/empty/overlong lines fail closed instead of
+       * being ignored/truncated), validate every present value, and only
+       * then apply — never a partial sync.
+       */
+      if (!ctrl_peer_is_waykey_cli(&cred)) {
+        (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_DENIED, NULL, 0);
+        break;
+      }
       if (!payload || req.payload_len < 3) {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
         break;
@@ -2496,38 +2872,52 @@ static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
       char wl_buf[256] = "";
       char dbus_buf[512] = "";
       char sid_buf[128] = "";
-      bool parsed = false;
+      size_t wl_len = 0, dbus_len = 0, sid_len = 0;
+      bool seen_wl = false, seen_dbus = false, seen_sid = false;
+      bool invalid = false;
 
-      if (memchr(payload, '=', req.payload_len) != NULL) {
+      /* Format sniff: the KEY=VALUE form never contains NUL bytes; the legacy
+       * positional form is NUL-separated (and its bus address contains '=',
+       * so '=' cannot be used as the discriminator). */
+      if (memchr(payload, '\0', req.payload_len) == NULL) {
         char *cur = (char *)payload;
         char *end = (char *)payload + req.payload_len;
-        while (cur < end) {
+        while (cur < end && !invalid) {
           char *nl = (char *)memchr(cur, '\n', (size_t)(end - cur));
           size_t line_len = nl ? (size_t)(nl - cur) : (size_t)(end - cur);
           if (line_len > 0 && cur[line_len - 1] == '\r') line_len--;
           if (line_len > 16 && strncmp(cur, "WAYLAND_DISPLAY=", 16) == 0) {
             size_t vlen = line_len - 16;
-            if (vlen >= sizeof(wl_buf)) vlen = sizeof(wl_buf) - 1;
+            if (seen_wl || vlen == 0 || vlen >= sizeof(wl_buf)) { invalid = true; break; }
             memcpy(wl_buf, cur + 16, vlen);
             wl_buf[vlen] = '\0';
-            parsed = true;
+            wl_len = vlen;
+            seen_wl = true;
           } else if (line_len > 25 && strncmp(cur, "DBUS_SESSION_BUS_ADDRESS=", 25) == 0) {
             size_t vlen = line_len - 25;
-            if (vlen >= sizeof(dbus_buf)) vlen = sizeof(dbus_buf) - 1;
+            if (seen_dbus || vlen == 0 || vlen >= sizeof(dbus_buf)) { invalid = true; break; }
             memcpy(dbus_buf, cur + 25, vlen);
             dbus_buf[vlen] = '\0';
-            parsed = true;
+            dbus_len = vlen;
+            seen_dbus = true;
           } else if (line_len > 15 && strncmp(cur, "XDG_SESSION_ID=", 15) == 0) {
             size_t vlen = line_len - 15;
-            if (vlen >= sizeof(sid_buf)) vlen = sizeof(sid_buf) - 1;
+            if (seen_sid || vlen == 0 || vlen >= sizeof(sid_buf)) { invalid = true; break; }
             memcpy(sid_buf, cur + 15, vlen);
             sid_buf[vlen] = '\0';
-            parsed = true;
+            sid_len = vlen;
+            seen_sid = true;
+          } else {
+            invalid = true; /* unknown or empty key: fail closed */
+            break;
           }
           if (!nl) break;
           cur = nl + 1;
         }
       } else {
+        /* Legacy positional wl\0dbus\0sid\0 form: no in-tree sender emits
+         * it (waykey_ctrl_sync_env always uses KEY=VALUE), but validate it
+         * identically rather than trusting it. */
         size_t pos = 0;
         const char *wl = (const char *)(payload + pos);
         pos += strlen(wl) + 1;
@@ -2536,21 +2926,28 @@ static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
           pos += strlen(dbus) + 1;
           if (pos < req.payload_len) {
             const char *sid = (const char *)(payload + pos);
-            size_t wl_n = strnlen(wl, sizeof(wl_buf) - 1);
-            memcpy(wl_buf, wl, wl_n);
-            wl_buf[wl_n] = '\0';
-            size_t dbus_n = strnlen(dbus, sizeof(dbus_buf) - 1);
-            memcpy(dbus_buf, dbus, dbus_n);
-            dbus_buf[dbus_n] = '\0';
-            size_t sid_n = strnlen(sid, sizeof(sid_buf) - 1);
-            memcpy(sid_buf, sid, sid_n);
-            sid_buf[sid_n] = '\0';
-            parsed = true;
+            wl_len = strlen(wl);
+            dbus_len = strlen(dbus);
+            sid_len = strlen(sid);
+            if (wl_len >= sizeof(wl_buf) || dbus_len >= sizeof(dbus_buf) ||
+                sid_len >= sizeof(sid_buf)) {
+              invalid = true;
+            } else {
+              memcpy(wl_buf, wl, wl_len + 1);
+              memcpy(dbus_buf, dbus, dbus_len + 1);
+              memcpy(sid_buf, sid, sid_len + 1);
+              seen_wl = wl_len > 0;
+              seen_dbus = dbus_len > 0;
+              seen_sid = sid_len > 0;
+            }
           }
         }
       }
 
-      if (!parsed) {
+      if (!invalid && seen_wl && !valid_wayland_display_value(wl_buf, wl_len)) invalid = true;
+      if (!invalid && seen_dbus && !valid_dbus_bus_address(dbus_buf, dbus_len)) invalid = true;
+      if (!invalid && seen_sid && !valid_session_id_value(sid_buf, sid_len)) invalid = true;
+      if (invalid || (!seen_wl && !seen_dbus && !seen_sid)) {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
         break;
       }
@@ -2579,14 +2976,38 @@ static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
     }
 
     case WAYKEY_CTRL_RELEASE_BUS: {
-      bool release = (payload && req.payload_len >= 1 && payload[0] == '1');
-      if (release) {
+      /*
+       * F5 hardening. The only legitimate sender is `waykey import-gnome`
+       * (waykey_cli.c), which sends "1" only after verifying via the bus
+       * that waykeyd owns org.freedesktop.secrets, then "0" on its exit
+       * paths. Require the same caller gate as SYNC_ENV, an exact "1"/"0"
+       * payload, and matching daemon state: "1" only while the daemon
+       * actually owns the name, "0" only while a release is outstanding.
+       * Fail closed otherwise.
+       */
+      if (!ctrl_peer_is_waykey_cli(&cred)) {
+        (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_DENIED, NULL, 0);
+        break;
+      }
+      if (!payload || req.payload_len != 1 || (payload[0] != '1' && payload[0] != '0')) {
+        (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
+        break;
+      }
+      if (payload[0] == '1') {
+        if (!d->enable_secrets || !d->ses_bus_claimed) {
+          (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
+          break;
+        }
         d->bus_released = true;
-        if (d->ses_bus && d->ses_bus_claimed) {
+        if (d->ses_bus) {
           (void)sd_bus_release_name(d->ses_bus, "org.freedesktop.secrets");
           d->ses_bus_claimed = false;
         }
       } else {
+        if (!d->bus_released) {
+          (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
+          break;
+        }
         d->bus_released = false;
         ensure_buses(d, true);
       }
@@ -2663,8 +3084,27 @@ static int secret_session_fallback_find(sd_bus *bus, const char *path, const cha
 }
 static int secret_prompt_fallback_find(sd_bus *bus, const char *path, const char *iface,
                                        void *userdata, void **ret_found, sd_bus_error *ret_error) {
-  (void)bus; (void)iface; (void)ret_error;
-  return secret_fallback_find_common(path, "/org/freedesktop/secrets/prompt", userdata, ret_found);
+  (void)iface; (void)ret_error;
+  /*
+   * F6: arbitrary /prompt/ paths are no longer accepted. The path must be a
+   * live prompt (pending, queued, or active) owned by the current sender;
+   * anything else returns "not found" so libsystemd answers UnknownObject.
+   * The find callback has no message argument, so attribute the sender via
+   * sd_bus_get_current_message(). Fail closed when unattributable.
+   */
+  static const char prefix[] = "/org/freedesktop/secrets/prompt";
+  size_t plen = strlen(prefix);
+  if (strncmp(path, prefix, plen) != 0) return 0;
+  if (path[plen] != '/' || path[plen + 1] == '\0') return 0;
+
+  WaykeyDaemon *d = (WaykeyDaemon *)userdata;
+  sd_bus_message *cur = bus ? sd_bus_get_current_message(bus) : NULL;
+  const char *sender = cur ? sd_bus_message_get_sender(cur) : NULL;
+  if (!sender || !sender[0]) return 0;
+  const char *owner = live_prompt_owner(d, path);
+  if (!owner || strcmp(owner, sender) != 0) return 0;
+  *ret_found = userdata;
+  return 1;
 }
 
 static void ensure_buses(WaykeyDaemon *d, bool force) {

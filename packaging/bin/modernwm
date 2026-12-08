@@ -374,6 +374,24 @@ if [ "$MODE" = "ipc" ]; then
     printf '[modernwm:error] No running ModernWM IPC socket found.\n' >&2
     exit 1
   fi
+  # IPC requests must carry the per-session token (MWM1 <token> <cmd>);
+  # the compositor refuses unauthenticated requests fail-closed.
+  TOKEN_FILE="${MODERNWM_IPC_TOKEN_FILE:-${SOCK%.sock}.token}"
+  IPC_TOKEN=""
+  if [ -f "$TOKEN_FILE" ] && [ -O "$TOKEN_FILE" ]; then
+    IPC_TOKEN="$(cat "$TOKEN_FILE" 2>/dev/null)"
+  fi
+  case "$IPC_TOKEN" in
+    *[!0-9a-f]*|'')
+      printf '[modernwm:error] No valid IPC token at %s (compositor session token required).\n' "$TOKEN_FILE" >&2
+      exit 1
+      ;;
+  esac
+  if [ "${#IPC_TOKEN}" -ne 32 ]; then
+    printf '[modernwm:error] Malformed IPC token at %s.\n' "$TOKEN_FILE" >&2
+    exit 1
+  fi
+  IPC_CMD="MWM1 $IPC_TOKEN $IPC_CMD"
   if command -v python3 >/dev/null 2>&1; then
     exec python3 - "$SOCK" "$IPC_CMD" <<'PY'
 import socket, sys

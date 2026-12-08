@@ -70,6 +70,41 @@ MwmErr mwm_ipc_verify_peer_uid(int client_fd, uid_t expected_uid, pid_t *out_pid
 MwmErr mwm_ipc_read_bounded(int fd, char *buf, size_t cap, int timeout_ms, size_t *out_len);
 MwmErr mwm_ipc_write_all(int fd, const char *buf, size_t len);
 
+/* Per-session IPC authentication token (audit F4).
+ *
+ * The compositor generates a 128-bit random token at startup (getrandom())
+ * and stores it 0600 in a file next to the IPC socket. Every request on the
+ * socket must carry it as a prefix on the single request line:
+ *
+ *     "MWM1 <32 lowercase hex chars> <original request>\n"
+ *
+ * The server verifies the prefix (constant-time compare) and strips it
+ * before dispatch; requests without a valid prefix are never dispatched.
+ * The peer-UID / foreign-userns checks in the compositor still apply first,
+ * so the token only narrows the residual "same UID + same user namespace"
+ * boundary to processes that can also read the 0600 token file (the session
+ * processes the compositor itself spawned, which inherit the path via
+ * MODERNWM_IPC_TOKEN_FILE, plus the user's own interactive shell).
+ *
+ * Token file location: $MODERNWM_IPC_TOKEN_FILE if set, otherwise the socket
+ * path with its ".sock" suffix replaced by ".token" (e.g.
+ * modernwm-ipc-<pid>.sock -> modernwm-ipc-<pid>.token). Clients that cannot
+ * read a valid token must fail closed. */
+#define MWM_IPC_TOKEN_HEX_LEN 32
+#define MWM_IPC_AUTH_PREFIX "MWM1 "
+#define MWM_IPC_AUTH_PREFIX_LEN 5 /* strlen(MWM_IPC_AUTH_PREFIX) */
+
+/* Generate a fresh token (lowercase hex, MWM_IPC_TOKEN_HEX_LEN chars). */
+MwmErr mwm_ipc_token_generate(char *out, size_t cap);
+/* Constant-time token comparison (length is not secret). */
+bool mwm_ipc_token_equal(const char *a, const char *b);
+/* Resolve the token file path for a socket path (env override honoured). */
+MwmErr mwm_ipc_token_file_for_socket(const char *sock_path, char *out, size_t cap);
+/* Server side: verify the "MWM1 <token> " prefix of a NUL-terminated request
+ * buffer of *len_io bytes and strip it in place. Returns MWM_ERR_AUTH and
+ * leaves the buffer untouched on any mismatch/malformed input. */
+MwmErr mwm_ipc_verify_authed_request(char *buf, size_t *len_io, const char *expected_token);
+
 #ifdef __cplusplus
 }
 #endif

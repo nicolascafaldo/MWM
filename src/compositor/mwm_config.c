@@ -552,6 +552,9 @@ void free_deco_rules(struct modernwm_server *server) {
     r->regex_count = 0;
   }
   server->deco_rule_count = 0;
+  /* Rule set is about to be replaced (or torn down): invalidate every
+   * window's rule-match memo so the next resolve recomputes (audit F6). */
+  server->deco_rules_gen++;
 }
 
 static void compile_window_rule_regexes(struct modernwm_window_rule *r) {
@@ -1308,7 +1311,12 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
             } else if (strcasecmp(ok, "mode") == 0 || strcasecmp(ok, "res") == 0) {
               int mw = 0, mh = 0;
               double hz = 0.0;
-              if (sscanf(ov, "%dx%d@%lf", &mw, &mh, &hz) >= 2 && mw > 0 && mh > 0) {
+              /* Audit F8: bound before llround so a hostile/absurd config
+               * value (e.g. 1e308) cannot overflow the int cast. Mirrors
+               * the IPC output-set validation in mwm_ipc.c. */
+              if (sscanf(ov, "%dx%d@%lf", &mw, &mh, &hz) >= 2 && mw >= 1 &&
+                  mw <= 16384 && mh >= 1 && mh <= 16384 && isfinite(hz) &&
+                  hz >= 0.0 && hz <= 1000.0) {
                 oc.width = mw;
                 oc.height = mh;
                 oc.refresh_mhz = hz > 0.0 ? (int)llround(hz * 1000.0) : 0;

@@ -53,3 +53,42 @@ The media pill (`show_media = true`) follows the active MPRIS player and shows t
 - `modernwm --clip --list` (`mclip`)
 - `modernwm --notify --send "Title" "Body"` (`mnotify`)
 - `modernwm --sandbox --check` (`msandbox`)
+
+## IPC Socket Authentication
+
+The compositor IPC socket (`$XDG_RUNTIME_DIR/modernwm-ipc-<pid>.sock`, also in
+`$MODERNWM_IPC_SOCK`) is authenticated per session. At startup the compositor
+generates a random 128-bit token and writes it, mode `0600`, to a sibling file:
+the socket path with `.sock` replaced by `.token` (e.g.
+`$XDG_RUNTIME_DIR/modernwm-ipc-<pid>.token`). The token file is deleted when
+the compositor exits. Set `MODERNWM_IPC_TOKEN_FILE` to point clients at a
+different token file if needed; the compositor exports it to session processes
+(it is imported into the D-Bus/systemd user environment alongside
+`MODERNWM_IPC_SOCK`).
+
+Every request must present the token as a prefix on the single request line:
+
+```
+MWM1 <token> <request>\n
+```
+
+Requests without a valid prefix are rejected (connection closed, nothing
+dispatched). In-tree clients (`mbar`, `mmenu`, `mclip`, `mshot`,
+`modernwm-launcher`, `mwm-config-cli`) read the token automatically and fail
+closed if it cannot be read. External scripts that talk to the socket directly
+must do the same, e.g.:
+
+```python
+import pathlib, socket
+sock = "/run/user/1000/modernwm-ipc-12345.sock"  # $MODERNWM_IPC_SOCK
+token = pathlib.Path(sock[:-5] + ".token").read_text().strip()
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sock)
+s.sendall(f"MWM1 {token} get_workspaces\n".encode())
+print(s.recv(65536).decode())
+```
+
+Note that IPC `exec` commands are argv-form only: commands containing shell
+metacharacters (`|`, `;`, `&&`, `>`, `$()`, globs, …) are refused instead of
+being run through `/bin/sh -c`. Quote arguments that contain spaces, as with
+any argv syntax.

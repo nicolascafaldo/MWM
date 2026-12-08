@@ -180,7 +180,7 @@ static bool rule_matches_window(const struct modernwm_window *window,
 }
 
 static void resolve_window_fx(const struct modernwm_server *server,
-                                     const struct modernwm_window *window,
+                                     struct modernwm_window *window,
                                      struct modernwm_tile_rect *r) {
   int rounding = server->deco_rounding;
   int border_sz = server->deco_border_size;
@@ -190,9 +190,45 @@ static void resolve_window_fx(const struct modernwm_server *server,
   double opacity = server->deco_active_opacity;
   bool blur_explicit_off = false;
 
+  /* Rule-match memo (audit F6): rule_matches_window() runs up to
+   * MODERNWM_MAX_RULE_TOKENS regexec() calls per rule per match subject on
+   * every commit/layout pass. The match outcome depends only on the rule
+   * set generation and the (app_id, title) strings, so memoise the matched
+   * rule bitmask per window keyed by exact copies of those strings. Rotating
+   * titles miss and recompute; overlong strings bypass the cache entirely. */
+  uint32_t matched_mask = 0;
+  {
+    const char *app_id = window_app_id(window);
+    const char *title_str = window_title_str(window);
+    bool fits = strlen(app_id) < sizeof(window->fx_cache_app_id) &&
+                strlen(title_str) < sizeof(window->fx_cache_title_str);
+    bool hit = fits && window->fx_cache_valid &&
+               window->fx_cache_gen == server->deco_rules_gen &&
+               strcmp(window->fx_cache_app_id, app_id) == 0 &&
+               strcmp(window->fx_cache_title_str, title_str) == 0 &&
+               strcmp(window->fx_cache_wtitle, window->title) == 0;
+    if (hit) {
+      matched_mask = window->fx_rules_mask;
+    } else {
+      for (int i = 0; i < server->deco_rule_count; i++) {
+        if (rule_matches_window(window, &server->deco_rules[i])) {
+          matched_mask |= (uint32_t)1u << i;
+        }
+      }
+      if (fits) {
+        modernwm_safe_copy(window->fx_cache_app_id, sizeof(window->fx_cache_app_id), app_id);
+        modernwm_safe_copy(window->fx_cache_title_str, sizeof(window->fx_cache_title_str), title_str);
+        modernwm_safe_copy(window->fx_cache_wtitle, sizeof(window->fx_cache_wtitle), window->title);
+        window->fx_rules_mask = matched_mask;
+        window->fx_cache_gen = server->deco_rules_gen;
+        window->fx_cache_valid = true;
+      }
+    }
+  }
+
   for (int i = 0; i < server->deco_rule_count; i++) {
     const struct modernwm_window_rule *rule = &server->deco_rules[i];
-    if (!rule_matches_window(window, rule)) continue;
+    if (!(matched_mask & ((uint32_t)1u << i))) continue;
     if (rule->rounding >= 0) rounding = rule->rounding;
     if (rule->border_size >= 0) border_sz = rule->border_size;
     if (rule->shadow == 1) shadow = true;
@@ -1183,7 +1219,11 @@ void move_focused_to_workspace(struct modernwm_server *server, int ws_idx) {
 }
 
 bool mwm_pid_in_foreign_user_ns(pid_t pid) {
-  if (pid <= 0) return false;
+  /* Fail closed (audit F4 minor): an unestablished pid (0/negative, e.g.
+   * SO_PEERCRED yielding 0) must be treated as foreign/untrusted, not as
+   * "not in a foreign namespace". Callers that pass window pids already
+   * guard pid > 0 where 0 means "unknown", so they are unaffected. */
+  if (pid <= 0) return true;
   struct stat self_st, peer_st;
   if (stat("/proc/self/ns/user", &self_st) != 0) return false;
   char peer_path[64];

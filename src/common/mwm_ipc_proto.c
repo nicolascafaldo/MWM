@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -331,6 +332,13 @@ MwmErr mwm_ipc_verify_peer_uid(int client_fd, uid_t expected_uid, pid_t *out_pid
   if (cred.uid != expected_uid) {
     return MWM_ERR_AUTH;
   }
+  /* pid 0 (or negative, which cannot occur) means the peer identity could
+   * not be established -- e.g. a kernel-side socket. Fail closed (audit F4
+   * minor): a pid of 0 would otherwise sail through the user-namespace
+   * check downstream, which cannot stat /proc/0/ns/user. */
+  if (cred.pid <= 0) {
+    return MWM_ERR_AUTH;
+  }
   if (out_pid) *out_pid = cred.pid;
   return MWM_OK;
 #else
@@ -417,5 +425,88 @@ MwmErr mwm_ipc_write_all(int fd, const char *buf, size_t len) {
     if (n == 0) return MWM_ERR_IO;
     off += (size_t)n;
   }
+  return MWM_OK;
+}
+
+/* ---------------- Per-session IPC token (audit F4) ---------------- */
+
+MwmErr mwm_ipc_token_generate(char *out, size_t cap) {
+  if (!out || cap < MWM_IPC_TOKEN_HEX_LEN + 1) return MWM_ERR_INVALID_ARG;
+  unsigned char raw[MWM_IPC_TOKEN_HEX_LEN / 2];
+  size_t off = 0;
+  while (off < sizeof(raw)) {
+    ssize_t n = getrandom(raw + off, sizeof(raw) - off, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      return MWM_ERR_IO; /* fail closed: caller must not run unauthenticated */
+    }
+    if (n == 0) return MWM_ERR_IO;
+    off += (size_t)n;
+  }
+  static const char hexd[] = "0123456789abcdef";
+  for (size_t i = 0; i < sizeof(raw); i++) {
+    out[i * 2] = hexd[(raw[i] >> 4) & 0xF];
+    out[i * 2 + 1] = hexd[raw[i] & 0xF];
+  }
+  out[MWM_IPC_TOKEN_HEX_LEN] = '\0';
+  return MWM_OK;
+}
+
+bool mwm_ipc_token_equal(const char *a, const char *b) {
+  if (!a || !b) return false;
+  size_t la = strlen(a), lb = strlen(b);
+  size_t n = la > lb ? la : lb;
+  unsigned int diff = (la != lb) ? 1u : 0u;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char ca = (i < la) ? (unsigned char)a[i] : 0;
+    unsigned char cb = (i < lb) ? (unsigned char)b[i] : 0;
+    diff |= (unsigned int)(ca ^ cb);
+  }
+  return diff == 0;
+}
+
+MwmErr mwm_ipc_token_file_for_socket(const char *sock_path, char *out, size_t cap) {
+  if (!out || cap == 0) return MWM_ERR_INVALID_ARG;
+  out[0] = '\0';
+  const char *override_path = getenv("MODERNWM_IPC_TOKEN_FILE");
+  if (override_path && override_path[0]) {
+    if (strlen(override_path) >= cap) return MWM_ERR_BOUNDS;
+    memcpy(out, override_path, strlen(override_path) + 1);
+    return MWM_OK;
+  }
+  if (!sock_path || !sock_path[0]) return MWM_ERR_INVALID_ARG;
+  size_t slen = strlen(sock_path);
+  const char *suffix = ".sock";
+  size_t suffix_len = strlen(suffix);
+  size_t base_len = slen;
+  if (slen > suffix_len && strcmp(sock_path + slen - suffix_len, suffix) == 0) {
+    base_len = slen - suffix_len;
+  }
+  const char *tsuffix = ".token";
+  size_t tsuffix_len = strlen(tsuffix);
+  if (base_len + tsuffix_len + 1 > cap) return MWM_ERR_BOUNDS;
+  memcpy(out, sock_path, base_len);
+  memcpy(out + base_len, tsuffix, tsuffix_len + 1);
+  return MWM_OK;
+}
+
+MwmErr mwm_ipc_verify_authed_request(char *buf, size_t *len_io, const char *expected_token) {
+  if (!buf || !len_io || !expected_token) return MWM_ERR_INVALID_ARG;
+  size_t len = *len_io;
+  if (strlen(expected_token) != MWM_IPC_TOKEN_HEX_LEN) return MWM_ERR_AUTH;
+  /* Request offset: "MWM1 " + 32-char token + " ". Require at least one
+   * request byte after it. */
+  const size_t want = MWM_IPC_AUTH_PREFIX_LEN + MWM_IPC_TOKEN_HEX_LEN + 1;
+  if (len <= want) return MWM_ERR_AUTH;
+  if (memcmp(buf, MWM_IPC_AUTH_PREFIX, MWM_IPC_AUTH_PREFIX_LEN) != 0) return MWM_ERR_AUTH;
+  if (buf[MWM_IPC_AUTH_PREFIX_LEN + MWM_IPC_TOKEN_HEX_LEN] != ' ') return MWM_ERR_AUTH;
+  char presented[MWM_IPC_TOKEN_HEX_LEN + 1];
+  memcpy(presented, buf + MWM_IPC_AUTH_PREFIX_LEN, MWM_IPC_TOKEN_HEX_LEN);
+  presented[MWM_IPC_TOKEN_HEX_LEN] = '\0';
+  if (!mwm_ipc_token_equal(presented, expected_token)) return MWM_ERR_AUTH;
+  size_t rest = len - want;
+  memmove(buf, buf + want, rest);
+  buf[rest] = '\0';
+  *len_io = rest;
   return MWM_OK;
 }
