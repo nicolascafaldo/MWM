@@ -701,6 +701,17 @@ void server_new_session_lock(struct wl_listener *listener, void *data) {
   struct modernwm_server *server = wl_container_of(listener, server, new_session_lock);
   struct wlr_session_lock_v1 *lock = data;
   if (!server || !lock) return;
+  /* Only trusted clients may take the session lock (the global filter in
+   * modernwm_global_filter already hides ext_session_lock_manager_v1 from
+   * sandboxed/foreign-userns clients; refuse here as a second barrier so
+   * an untrusted client can never present a fake lock surface). Same-user
+   * lockers such as mlock are not sandboxed and are unaffected. */
+  struct wl_client *client = lock->resource ? wl_resource_get_client(lock->resource) : NULL;
+  if (client && mwm_client_is_sandboxed(server, client, NULL)) {
+    wlr_log(WLR_ERROR, "Refusing session lock from sandboxed/untrusted client");
+    wlr_session_lock_v1_destroy(lock);
+    return;
+  }
   if (server->active_session_lock) {
     wlr_session_lock_v1_destroy(lock);
     return;

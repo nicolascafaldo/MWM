@@ -261,11 +261,22 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
     if (window->is_floating) {
       struct wlr_box geo = {0};
       modernwm_xdg_surface_get_geometry(window->xdg_toplevel->base, &geo);
-      if (geo.width >= 60 && geo.height >= 40 &&
-          (geo.width != window->float_box.width || geo.height != window->float_box.height)) {
-        window->float_box.width = geo.width;
-        window->float_box.height = geo.height;
-        arrange_tiled_windows(window->server);
+      if (geo.width >= 60 && geo.height >= 40) {
+        /* Clamp client-supplied geometry to the usable output area so a
+         * near-INT_MAX set_window_geometry cannot overflow downstream
+         * tx+tw / clip arithmetic (the map path at xdg_toplevel_map
+         * already clamps; this commit path did not). */
+        int aw = 1600, ah = 960;
+        get_usable_work_area(window->server, NULL, NULL, &aw, &ah, NULL, NULL);
+        if (aw < 60) aw = 60;
+        if (ah < 40) ah = 40;
+        int fw = geo.width > aw ? aw : geo.width;
+        int fh = geo.height > ah ? ah : geo.height;
+        if (fw != window->float_box.width || fh != window->float_box.height) {
+          window->float_box.width = fw;
+          window->float_box.height = fh;
+          arrange_tiled_windows(window->server);
+        }
       }
     }
   }
@@ -444,11 +455,13 @@ static void detect_window_sandbox_context(struct modernwm_server *server,
     /* sb_ws is only set for clients in a ModernWM msandbox domain (our own
      * sandbox socket, or a security-context instance_id of "ws-N"). */
     bool modernwm_domain = (sb_ws >= 0 && sb_ws < server->workspace_count);
+    bool has_sec_ctx = false;
 #ifdef MODERNWM_HAS_SECURITY_CONTEXT
     const struct wlr_security_context_v1_state *sec = NULL;
     if (server->security_context_mgr) {
       sec = wlr_security_context_manager_v1_lookup_client(server->security_context_mgr, client);
     }
+    has_sec_ctx = (sec != NULL);
     /* Clients confined by an external sandbox manager (Flatpak) also present
      * a security context (sandbox_engine "org.flatpak"), but they are not in
      * a ModernWM domain: don't pin/classify their windows as sandboxed, and
@@ -465,13 +478,23 @@ static void detect_window_sandbox_context(struct modernwm_server *server,
     }
 #endif
     window->is_sandboxed = true;
-    snprintf(window->sandbox_engine, sizeof(window->sandbox_engine), "modernwm-msandbox");
+    /* mwm_client_is_sandboxed() now also matches foreign-userns clients,
+     * which previously only reached the step-2 fallback below and were
+     * labelled "user-ns". Preserve that label for this case (no ModernWM
+     * domain, no security context) instead of calling it msandbox. */
+    bool userns_only = (!modernwm_domain && !has_sec_ctx);
+    snprintf(window->sandbox_engine, sizeof(window->sandbox_engine), "%s",
+             userns_only ? "user-ns" : "modernwm-msandbox");
     if (modernwm_domain) {
       window->workspace_idx = sb_ws;
       window->sandbox_ws_idx = sb_ws;
       snprintf(window->sandbox_instance, sizeof(window->sandbox_instance), "ws-%d", sb_ws + 1);
     } else {
       window->sandbox_ws_idx = window->workspace_idx;
+      if (userns_only) {
+        snprintf(window->sandbox_instance, sizeof(window->sandbox_instance), "ws-%d",
+                 window->workspace_idx + 1);
+      }
     }
 #ifdef MODERNWM_HAS_SECURITY_CONTEXT
     if (sec) {

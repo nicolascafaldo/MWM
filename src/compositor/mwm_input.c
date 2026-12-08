@@ -822,6 +822,16 @@ void server_new_virtual_pointer(struct wl_listener *listener, void *data) {
       wl_container_of(listener, server, new_virtual_pointer);
   struct wlr_virtual_pointer_v1_new_pointer_event *event = data;
   if (!server || !event || !event->new_pointer) return;
+  /* Defense in depth on top of modernwm_global_filter: never attach a
+   * virtual device from an untrusted (sandboxed/foreign-userns) client,
+   * so its events can never reach the seat or compositor keybindings. */
+  struct wl_client *client = event->new_pointer->resource
+                                 ? wl_resource_get_client(event->new_pointer->resource)
+                                 : NULL;
+  if (client && mwm_client_is_sandboxed(server, client, NULL)) {
+    wlr_log(WLR_ERROR, "Refusing virtual pointer from sandboxed/untrusted client");
+    return;
+  }
   struct wlr_input_device *device = &event->new_pointer->pointer.base;
   attach_input_device(server, device);
   if (event->suggested_output && server->cursor) {
@@ -836,6 +846,13 @@ void server_new_virtual_keyboard(struct wl_listener *listener, void *data) {
       wl_container_of(listener, server, new_virtual_keyboard);
   struct wlr_virtual_keyboard_v1 *vkb = data;
   if (!server || !vkb) return;
+  /* See server_new_virtual_pointer: untrusted clients must not be able
+   * to feed events into keyboard_handle_key / compositor keybindings. */
+  struct wl_client *client = vkb->resource ? wl_resource_get_client(vkb->resource) : NULL;
+  if (client && mwm_client_is_sandboxed(server, client, NULL)) {
+    wlr_log(WLR_ERROR, "Refusing virtual keyboard from sandboxed/untrusted client");
+    return;
+  }
   attach_input_device(server, &vkb->keyboard.base);
 }
 #endif
@@ -944,9 +961,18 @@ bool modernwm_global_filter(const struct wl_client *client,
 
 #ifdef MODERNWM_HAS_DRM_LEASE
 void server_drm_lease_request(struct wl_listener *listener, void *data) {
-  (void)listener;
   struct wlr_drm_lease_request_v1 *req = data;
   if (!req) return;
+  /* The global filter should already keep wp_drm_lease_device_v1 away
+   * from untrusted clients; refuse the lease here as a second barrier. */
+  struct modernwm_server *server =
+      listener ? wl_container_of(listener, server, drm_lease_request) : NULL;
+  struct wl_client *client = req->resource ? wl_resource_get_client(req->resource) : NULL;
+  if (server && client && mwm_client_is_sandboxed(server, client, NULL)) {
+    wlr_log(WLR_ERROR, "Refusing DRM lease request from sandboxed/untrusted client");
+    wlr_drm_lease_request_v1_reject(req);
+    return;
+  }
   struct wlr_drm_lease_v1 *lease = wlr_drm_lease_request_v1_grant(req);
   if (!lease) {
     wlr_drm_lease_request_v1_reject(req);

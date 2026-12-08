@@ -612,7 +612,7 @@ keyring_lock_with_mlock = true
 
 [sandbox]
 net = false
-gpu = true
+gpu = false
 audio = false
 clipboard = "isolated"
 

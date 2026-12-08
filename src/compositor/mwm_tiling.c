@@ -1222,6 +1222,18 @@ bool mwm_client_is_sandboxed(const struct modernwm_server *server,
     }
   }
 #endif
+
+  /* Main-socket clients in a foreign user namespace (e.g. a bwrap-style
+   * sandbox with the host socket bind-mounted, no security-context proxy)
+   * are untrusted too. Without this check they bypassed the privileged
+   * global filter. Same kernel check as window classification in
+   * mwm_shell.c. Trusted same-user clients outside any sandbox (e.g.
+   * mlock) have the compositor's own user namespace and are unaffected. */
+  pid_t client_pid = 0;
+  wl_client_get_credentials((struct wl_client *)client, &client_pid, NULL, NULL);
+  if (client_pid > 0 && mwm_pid_in_foreign_user_ns(client_pid)) {
+    return true;
+  }
   return false;
 }
 

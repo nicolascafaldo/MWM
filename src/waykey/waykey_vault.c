@@ -874,6 +874,29 @@ bool waykey_vault_unlock(WaykeyVault *v, const char *password, size_t password_l
   return true;
 }
 
+bool waykey_vault_verify_password(WaykeyVault *v, const char *password, size_t password_len) {
+  if (!v || !v->unlocked || !password || password_len == 0 ||
+      password_len > WAYKEY_MAX_PASS_LEN) {
+    return false;
+  }
+  uint32_t kdf_id = v->kdf_id, mem_kib = v->kdf_mem_kib, iters = v->kdf_iters, lanes = v->kdf_lanes;
+  uint8_t candidate_key[WAYKEY_VAULT_KEY_LEN];
+  waykey_lock_mem(candidate_key, sizeof(candidate_key));
+  if (!derive_master_key(&kdf_id, &mem_kib, &iters, &lanes,
+                         password, password_len, v->salt, candidate_key)) {
+    waykey_secure_zero(candidate_key, sizeof(candidate_key));
+    waykey_unlock_mem(candidate_key, sizeof(candidate_key));
+    return false;
+  }
+  unsigned char diff = 0;
+  for (size_t i = 0; i < sizeof(candidate_key); i++) {
+    diff |= (unsigned char)(candidate_key[i] ^ v->master_key[i]);
+  }
+  waykey_secure_zero(candidate_key, sizeof(candidate_key));
+  waykey_unlock_mem(candidate_key, sizeof(candidate_key));
+  return diff == 0;
+}
+
 bool waykey_vault_change_password(WaykeyVault *v, const char *new_pw, size_t new_pw_len) {
   if (!v || !v->unlocked || !new_pw || new_pw_len == 0 || new_pw_len > WAYKEY_MAX_PASS_LEN) {
     return false;

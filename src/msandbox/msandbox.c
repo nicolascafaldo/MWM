@@ -872,7 +872,7 @@ static void print_usage(void) {
          "  --vault DIR          Explicit vault directory path\n"
          "  --wayland-sock PATH  Dedicated Wayland security-context socket path\n"
          "  --net / --no-net     Allow or isolate network namespace (default: --no-net)\n"
-         "  --gpu / --no-gpu     Allow or deny /dev/dri GPU access (default: --gpu)\n"
+         "  --gpu / --no-gpu     Allow or deny /dev/dri GPU access (default: --no-gpu)\n"
          "  --audio / --no-audio Allow or deny PipeWire/Pulse audio (default: --no-audio)\n"
          "  --check              Print kernel sandbox capabilities and exit\n"
          "  --dry-run            Validate policy & print Landlock allowlist without exec\n"
@@ -885,7 +885,7 @@ int main(int argc, char **argv) {
   int ws_1based = 1;
   MwmSandboxMode mode = MWM_SANDBOX_EPHEMERAL;
   bool net_set = false, net_val = false;
-  bool gpu_set = false, gpu_val = true;
+  bool gpu_set = false, gpu_val = false;
   bool audio_set = false, audio_val = false;
   bool check_only = false;
   bool dry_run = false;
@@ -927,7 +927,7 @@ int main(int argc, char **argv) {
       const char *mstr = argv[++i];
       mode = mwm_sandbox_parse_mode(mstr);
       /* reject unrecognized --mode values (and 'off'); only ephemeral|persistent */
-      if (mode == MWM_SANDBOX_OFF) {
+      if (mode == MWM_SANDBOX_OFF || mode == MWM_SANDBOX_UNKNOWN) {
         fprintf(stderr, "[msandbox] Invalid --mode value '%s' (expected ephemeral|persistent).\n", mstr);
         print_usage();
         return 2;

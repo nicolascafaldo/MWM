@@ -68,6 +68,14 @@ bool waykey_vault_unlock(WaykeyVault *v, const char *password, size_t password_l
 bool waykey_vault_save(WaykeyVault *v);
 bool waykey_vault_change_password(WaykeyVault *v, const char *new_pw, size_t new_pw_len);
 
+/*
+ * Verify a candidate current password against the unlocked vault without
+ * mutating it: re-derive the master key from the candidate using the vault's
+ * stored KDF parameters and salt, and compare with the in-RAM master key.
+ * Returns false for a locked vault or any derivation mismatch.
+ */
+bool waykey_vault_verify_password(WaykeyVault *v, const char *password, size_t password_len);
+
 WaykeyItem *waykey_vault_find_by_id(WaykeyVault *v, uint64_t id);
 bool waykey_item_matches_attrs(const WaykeyItem *item, const WaykeyAttr *query, size_t n_query);
 

@@ -326,16 +326,18 @@ PAM_EXTERN int pam_sm_chauthtok(pam_handle_t *pamh, int flags, int argc, const c
   struct passwd pw;
   char pwbuf[1024];
   if (lookup_user_passwd(pamh, &pw, pwbuf, sizeof(pwbuf)) && pw.pw_uid != 0) {
-    /* If vault is currently locked, unlock it with PAM_OLDAUTHTOK first so re-keying succeeds */
+    /* Verify the old token against the vault first; only re-key (old+new)
+     * when the unlock succeeds, and never re-key without the old password. */
     const void *oldtok = NULL;
     if (pam_get_item(pamh, PAM_OLDAUTHTOK, &oldtok) == PAM_SUCCESS && oldtok) {
       const char *old_str = (const char *)oldtok;
       size_t olen = strnlen(old_str, WAYKEY_MAX_PASS_LEN + 1);
       if (olen > 0 && olen <= WAYKEY_MAX_PASS_LEN) {
-        (void)waykey_ctrl_unlock(pw.pw_uid, "login", old_str, olen);
+        if (waykey_ctrl_unlock(pw.pw_uid, "login", old_str, olen) == WAYKEY_CTRL_OK) {
+          (void)waykey_ctrl_passwd(pw.pw_uid, old_str, olen, pw_str, len);
+        }
       }
     }
-    (void)waykey_ctrl_request(pw.pw_uid, WAYKEY_CTRL_PASSWD, pw_str, len, NULL, NULL, 3000);
   }
   return PAM_IGNORE;
 }

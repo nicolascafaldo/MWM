@@ -254,17 +254,22 @@ bool waykey_get_pid_exe(pid_t pid, char *out, size_t out_sz) {
 }
 
 bool waykey_is_pid_sandboxed(pid_t pid) {
-  if (pid <= 0) return false;
+  if (pid <= 0) return true; /* Missing subject PID: fail closed. */
   if (pid == getpid()) return false;
 
-  /* 1. Compare user namespace against our own (msandbox creates CLONE_NEWUSER). */
+  /* 1. Compare user namespace against our own (msandbox creates CLONE_NEWUSER).
+   * Primary signal: if either namespace cannot be read the subject is missing,
+   * dead, or unreadable, so treat it as sandboxed rather than falling through
+   * to the supplementary markers (which an attacker-clearable env cannot be
+   * trusted to override). */
   struct stat self_ns, peer_ns;
   char peer_path[96];
   snprintf(peer_path, sizeof(peer_path), "/proc/%ld/ns/user", (long)pid);
-  if (stat("/proc/self/ns/user", &self_ns) == 0 && stat(peer_path, &peer_ns) == 0) {
-    if (self_ns.st_ino != peer_ns.st_ino || self_ns.st_dev != peer_ns.st_dev) {
-      return true;
-    }
+  if (stat("/proc/self/ns/user", &self_ns) != 0 || stat(peer_path, &peer_ns) != 0) {
+    return true;
+  }
+  if (self_ns.st_ino != peer_ns.st_ino || self_ns.st_dev != peer_ns.st_dev) {
+    return true;
   }
 
   /* 2. Check /proc/<pid>/cgroup for modernwm-sandbox / msandbox scope markers. */
@@ -397,6 +402,58 @@ typedef struct {
   uint32_t payload_len;
 } WaykeyCtrlHeader;
 
+/*
+ * Authenticate the control-socket peer as genuinely waykeyd (F1). Peer UID
+ * alone is not enough: a same-UID process can squat control.sock before the
+ * daemon starts and harvest the password PAM/CLI sends. Require the peer's
+ * strict /proc/<pid>/exe (never the spoofable comm fallback) to be a regular
+ * executable named "waykeyd", owned by root or the target uid and not
+ * other-writable. When a waykeyd is installed at a canonical path (the same
+ * /usr/bin + /usr/local/bin prefixes pam_waykey spawns from), also require
+ * the peer exe inode to match an installed binary; on a dev-only tree with
+ * no installed copy, fall back to the basename/ownership checks above.
+ */
+static bool peer_is_waykeyd(pid_t pid, uid_t target_uid) {
+  if (pid <= 0) return false;
+
+  char exe[1024];
+  char linkpath[64];
+  snprintf(linkpath, sizeof(linkpath), "/proc/%ld/exe", (long)pid);
+  ssize_t n = readlink(linkpath, exe, sizeof(exe) - 1);
+  if (n <= 0 || (size_t)n >= sizeof(exe) - 1) return false;
+  exe[n] = '\0';
+  if (exe[0] != '/') return false;
+  /* A replaced/unlinked binary (" (deleted)") is not the installed daemon. */
+  if (n > 10 && strcmp(exe + n - 10, " (deleted)") == 0) return false;
+
+  const char *base = strrchr(exe, '/');
+  base = base ? base + 1 : exe;
+  if (strcmp(base, "waykeyd") != 0) return false;
+
+  struct stat st;
+  if (stat(exe, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  if (st.st_uid != 0 && st.st_uid != target_uid) return false;
+  if ((st.st_mode & S_IWOTH) != 0) return false;
+  if ((st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH)) == 0) return false;
+
+  static const char *const installed_paths[] = {
+      "/usr/bin/waykeyd",
+      "/usr/local/bin/waykeyd",
+      NULL,
+  };
+  bool any_installed = false;
+  bool inode_match = false;
+  for (int i = 0; installed_paths[i]; i++) {
+    struct stat ist;
+    if (stat(installed_paths[i], &ist) != 0) continue;
+    if (!S_ISREG(ist.st_mode)) continue;
+    any_installed = true;
+    if (ist.st_dev == st.st_dev && ist.st_ino == st.st_ino) inode_match = true;
+  }
+  if (any_installed && !inode_match) return false;
+  return true;
+}
+
 WaykeyCtrlStatus waykey_ctrl_request(uid_t target_uid,
                                      WaykeyCtrlOp op,
                                      const void *payload,
@@ -444,6 +501,11 @@ WaykeyCtrlStatus waykey_ctrl_request(uid_t target_uid,
   socklen_t peer_len = sizeof(peer);
   if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &peer_len) != 0 ||
       peer_len != sizeof(peer) || peer.uid != target_uid) {
+    close(fd);
+    return WAYKEY_CTRL_ERR_DENIED;
+  }
+  /* Authenticate the peer binary before any credential bytes are sent. */
+  if (!peer_is_waykeyd(peer.pid, target_uid)) {
     close(fd);
     return WAYKEY_CTRL_ERR_DENIED;
   }
@@ -525,6 +587,33 @@ WaykeyCtrlStatus waykey_ctrl_unlock(uid_t target_uid, const char *collection,
 
   WaykeyCtrlStatus st =
       waykey_ctrl_request(target_uid, WAYKEY_CTRL_UNLOCK, buf, total, NULL, NULL, 5000);
+  waykey_secure_zero(buf, total);
+  waykey_unlock_mem(buf, total);
+  free(buf);
+  return st;
+}
+
+WaykeyCtrlStatus waykey_ctrl_passwd(uid_t target_uid,
+                                    const char *old_password, size_t old_len,
+                                    const char *new_password, size_t new_len) {
+  if (!old_password || old_len == 0 || old_len > WAYKEY_MAX_PASS_LEN ||
+      !new_password || new_len == 0 || new_len > WAYKEY_MAX_PASS_LEN) {
+    return WAYKEY_CTRL_ERR_INVALID;
+  }
+  size_t total = 2 + old_len + 2 + new_len;
+  uint8_t *buf = (uint8_t *)calloc(1, total);
+  if (!buf) return WAYKEY_CTRL_ERR_GENERIC;
+  waykey_lock_mem(buf, total);
+
+  buf[0] = (uint8_t)((old_len >> 8) & 0xFF);
+  buf[1] = (uint8_t)(old_len & 0xFF);
+  memcpy(buf + 2, old_password, old_len);
+  buf[2 + old_len] = (uint8_t)((new_len >> 8) & 0xFF);
+  buf[3 + old_len] = (uint8_t)(new_len & 0xFF);
+  memcpy(buf + 4 + old_len, new_password, new_len);
+
+  WaykeyCtrlStatus st =
+      waykey_ctrl_request(target_uid, WAYKEY_CTRL_PASSWD, buf, total, NULL, NULL, 5000);
   waykey_secure_zero(buf, total);
   waykey_unlock_mem(buf, total);
   free(buf);

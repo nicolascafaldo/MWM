@@ -336,6 +336,27 @@ static bool bus_caller_is_sandboxed(sd_bus_message *m, pid_t *pid_out) {
   return waykey_is_pid_sandboxed(pid);
 }
 
+/*
+ * Authenticate a system-bus sender as polkitd (F2). The vtable methods are
+ * UNPRIVILEGED, so without this check any local user could forge
+ * BeginAuthentication/CancelAuthentication calls. Sender creds come from the
+ * bus broker (kernel-verified): require uid 0 and a live PID, and fail closed
+ * when creds cannot be obtained. Only root-held processes can present uid 0.
+ */
+static bool bus_sender_is_polkitd(sd_bus_message *m) {
+  sd_bus_creds *creds = NULL;
+  if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_UID | SD_BUS_CREDS_PID, &creds) < 0 || !creds) {
+    return false;
+  }
+  uid_t uid = (uid_t)-1;
+  pid_t pid = 0;
+  int ruid = sd_bus_creds_get_uid(creds, &uid);
+  int rpid = sd_bus_creds_get_pid(creds, &pid);
+  sd_bus_creds_unref(creds);
+  if (ruid < 0 || rpid < 0 || uid != 0 || pid <= 0) return false;
+  return true;
+}
+
 static const char *find_polkit_helper_bin(void) {
   static const char *const candidates[] = {
       "/usr/libexec/polkit-1/polkit-agent-helper-1",
@@ -743,6 +764,13 @@ static void process_ui_events(WaykeyDaemon *d) {
 
 static int polkit_begin_authentication(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
+
+  /* Only polkitd may queue authentication prompts; drop forged senders. */
+  if (!bus_sender_is_polkitd(m)) {
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.AccessDenied",
+                                  "BeginAuthentication sender is not polkitd");
+  }
+
   const char *action_id = NULL;
   const char *message = NULL;
   const char *icon_name = NULL;
@@ -857,7 +885,8 @@ static int polkit_begin_authentication(sd_bus_message *m, void *userdata, sd_bus
   if (caller_pid > 0) {
     (void)waykey_get_pid_exe(caller_pid, caller_exe, sizeof(caller_exe));
   }
-  bool sandboxed = (caller_pid > 0) ? waykey_is_pid_sandboxed(caller_pid) : false;
+  /* Missing/unreadable subject PID fails closed as sandboxed. */
+  bool sandboxed = (caller_pid > 0) ? waykey_is_pid_sandboxed(caller_pid) : true;
 
   WaykeyPolicyQuery pq = {
       .action_id = qp.action_id,
@@ -910,6 +939,13 @@ static int polkit_begin_authentication(sd_bus_message *m, void *userdata, sd_bus
 
 static int polkit_cancel_authentication(sd_bus_message *m, void *userdata, sd_bus_error *ret_error) {
   WaykeyDaemon *d = (WaykeyDaemon *)userdata;
+
+  /* Only polkitd may cancel prompts (in addition to knowing the cookie). */
+  if (!bus_sender_is_polkitd(m)) {
+    return sd_bus_error_set_const(ret_error, "org.freedesktop.DBus.Error.AccessDenied",
+                                  "CancelAuthentication sender is not polkitd");
+  }
+
   const char *cookie = NULL;
   int r = sd_bus_message_read(m, "s", &cookie);
   if (r < 0) return sd_bus_error_set_errno(ret_error, -r);
@@ -2416,15 +2452,34 @@ static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
     }
 
     case WAYKEY_CTRL_PASSWD: {
+      /* Payload: u16be(old_len)||old||u16be(new_len)||new (UNLOCK framing). */
       if (!d->login_vault || !d->login_vault->unlocked) {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_LOCKED, NULL, 0);
         break;
       }
-      if (!payload || req.payload_len == 0 || req.payload_len > WAYKEY_MAX_PASS_LEN) {
+      if (!payload || req.payload_len < 5) {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
         break;
       }
-      if (waykey_vault_change_password(d->login_vault, (const char *)payload, req.payload_len)) {
+      uint16_t olen = (uint16_t)(((uint16_t)payload[0] << 8) | payload[1]);
+      if (olen == 0 || olen > WAYKEY_MAX_PASS_LEN || (size_t)4 + olen > req.payload_len) {
+        (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
+        break;
+      }
+      uint16_t nlen = (uint16_t)(((uint16_t)payload[2 + olen] << 8) | payload[3 + olen]);
+      if (nlen == 0 || nlen > WAYKEY_MAX_PASS_LEN ||
+          (size_t)4 + olen + nlen != req.payload_len) {
+        (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
+        break;
+      }
+      const char *old_pw = (const char *)(payload + 2);
+      const char *new_pw = (const char *)(payload + 4 + olen);
+      /* Require knowledge of the current password before re-keying. */
+      if (!waykey_vault_verify_password(d->login_vault, old_pw, olen)) {
+        (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_BAD_AUTH, NULL, 0);
+        break;
+      }
+      if (waykey_vault_change_password(d->login_vault, new_pw, nlen)) {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_OK, NULL, 0);
       } else {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_GENERIC, NULL, 0);

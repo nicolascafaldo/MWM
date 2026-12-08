@@ -14,12 +14,16 @@ typedef enum {
   MWM_SANDBOX_OFF = 0,
   MWM_SANDBOX_EPHEMERAL = 1,
   MWM_SANDBOX_PERSISTENT = 2,
+  /* Returned by mwm_sandbox_parse_mode() for NULL/empty/unrecognised input;
+   * callers must fail closed (keep previous policy), never treat as OFF. */
+  MWM_SANDBOX_UNKNOWN = 3,
 } MwmSandboxMode;
 
 typedef enum {
   MWM_CLIP_ISOLATED = 0,
   MWM_CLIP_ONEWAY_PASTE = 1,
   MWM_CLIP_SHARED = 2,
+  MWM_CLIP_UNKNOWN = 3,
 } MwmSandboxClipboard;
 
 typedef struct {
@@ -40,7 +44,9 @@ typedef struct {
 
 #define MWM_SANDBOX_MAX_FS_RULES 24
 
-/* Mode / clipboard string conversion */
+/* Mode / clipboard string conversion. mwm_sandbox_parse_mode() returns
+ * MWM_SANDBOX_UNKNOWN for NULL/empty/unrecognised input (fail closed);
+ * only an explicit "off"-family value maps to MWM_SANDBOX_OFF. */
 MwmSandboxMode mwm_sandbox_parse_mode(const char *str);
 const char *mwm_sandbox_mode_str(MwmSandboxMode mode);
 MwmSandboxClipboard mwm_sandbox_parse_clipboard(const char *str);

@@ -1816,11 +1816,20 @@ static void test_backlight_and_mpris(const char *tmp_root) {
 }
 
 static void test_sandbox_policy_and_wipe(const char *tmp_root) {
+  /* Point the state dir at the tmp root so canonical sandboxes base
+   * (<tmp>/modernwm/sandboxes) matches test vaults. Restored at end. */
+  const char *orig_state_home = getenv("XDG_STATE_HOME");
+  char saved_state_home[512] = "";
+  if (orig_state_home) modernwm_safe_copy(saved_state_home, sizeof(saved_state_home), orig_state_home);
+  setenv("XDG_STATE_HOME", tmp_root, 1);
+  char state_root[512];
+  snprintf(state_root, sizeof(state_root), "%s/modernwm", tmp_root);
   /* Mode & clipboard string conversion */
-  CHECK(mwm_sandbox_parse_mode(NULL) == MWM_SANDBOX_OFF);
-  CHECK(mwm_sandbox_parse_mode("") == MWM_SANDBOX_OFF);
+  CHECK(mwm_sandbox_parse_mode(NULL) == MWM_SANDBOX_UNKNOWN);
+  CHECK(mwm_sandbox_parse_mode("") == MWM_SANDBOX_UNKNOWN);
   CHECK(mwm_sandbox_parse_mode("off") == MWM_SANDBOX_OFF);
-  CHECK(mwm_sandbox_parse_mode("unknown") == MWM_SANDBOX_OFF);
+  CHECK(mwm_sandbox_parse_mode("unknown") == MWM_SANDBOX_UNKNOWN);
+  CHECK(mwm_sandbox_parse_mode("ephemerall") == MWM_SANDBOX_UNKNOWN);
   CHECK(mwm_sandbox_parse_mode("ephemeral") == MWM_SANDBOX_EPHEMERAL);
   CHECK(mwm_sandbox_parse_mode("disposable") == MWM_SANDBOX_EPHEMERAL);
   CHECK(mwm_sandbox_parse_mode("tmp") == MWM_SANDBOX_EPHEMERAL);
@@ -1880,7 +1889,7 @@ static void test_sandbox_policy_and_wipe(const char *tmp_root) {
   CHECK(mwm_sandbox_policy_validate(&pol) == MWM_OK);
 
   mwm_sandbox_policy_init(&pol, 2, MWM_SANDBOX_EPHEMERAL);
-  CHECK(pol.workspace_idx == 2 && pol.mode == MWM_SANDBOX_EPHEMERAL && !pol.net_enabled && pol.gpu_enabled);
+  CHECK(pol.workspace_idx == 2 && pol.mode == MWM_SANDBOX_EPHEMERAL && !pol.net_enabled && !pol.gpu_enabled);
   CHECK(mwm_sandbox_policy_validate(NULL) == MWM_ERR_INVALID_ARG);
   CHECK(mwm_sandbox_policy_validate(&pol) == MWM_ERR_SANDBOX); /* empty vault_dir */
 
@@ -1896,11 +1905,11 @@ static void test_sandbox_policy_and_wipe(const char *tmp_root) {
   CHECK(mwm_sandbox_policy_validate(&pol) == MWM_ERR_SANDBOX);
 
   char resolved[512];
-  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 2, MWM_SANDBOX_EPHEMERAL, resolved, sizeof(resolved)) == MWM_OK);
+  CHECK(mwm_sandbox_resolve_vault_dir(state_root, 2, MWM_SANDBOX_EPHEMERAL, resolved, sizeof(resolved)) == MWM_OK);
   CHECK(strstr(resolved, "/sandboxes/ephemeral/ws-3") != NULL);
-  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 0, MWM_SANDBOX_PERSISTENT, resolved, sizeof(resolved)) == MWM_OK);
+  CHECK(mwm_sandbox_resolve_vault_dir(state_root, 0, MWM_SANDBOX_PERSISTENT, resolved, sizeof(resolved)) == MWM_OK);
   CHECK(strstr(resolved, "/sandboxes/vaults/ws-1") != NULL);
-  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, MODERNWM_MAX_WORKSPACES - 1, MWM_SANDBOX_PERSISTENT, resolved, sizeof(resolved)) == MWM_OK);
+  CHECK(mwm_sandbox_resolve_vault_dir(state_root, MODERNWM_MAX_WORKSPACES - 1, MWM_SANDBOX_PERSISTENT, resolved, sizeof(resolved)) == MWM_OK);
   CHECK(mwm_sandbox_resolve_vault_dir(NULL, 0, MWM_SANDBOX_EPHEMERAL, resolved, sizeof(resolved)) == MWM_OK);
   CHECK(strstr(resolved, "/sandboxes/ephemeral/ws-1") != NULL);
   CHECK(mwm_sandbox_resolve_vault_dir("relative/base", 0, MWM_SANDBOX_EPHEMERAL, resolved, sizeof(resolved)) == MWM_OK);
@@ -1914,7 +1923,7 @@ static void test_sandbox_policy_and_wipe(const char *tmp_root) {
   CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 0, MWM_SANDBOX_EPHEMERAL, short_res, sizeof(short_res)) == MWM_ERR_BOUNDS);
 
   /* Valid policy + Landlock allowlist rule generation */
-  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 2, MWM_SANDBOX_EPHEMERAL, pol.vault_dir, sizeof(pol.vault_dir)) == MWM_OK);
+  CHECK(mwm_sandbox_resolve_vault_dir(state_root, 2, MWM_SANDBOX_EPHEMERAL, pol.vault_dir, sizeof(pol.vault_dir)) == MWM_OK);
   pol.wayland_socket[0] = '\0';
   CHECK(mwm_sandbox_policy_validate(&pol) == MWM_OK);
   modernwm_safe_copy(pol.wayland_socket, sizeof(pol.wayland_socket), "/run/user/1000/modernwm-sb-ws3.sock");
@@ -1999,7 +2008,7 @@ static void test_sandbox_policy_and_wipe(const char *tmp_root) {
   CHECK(n_net == n_nonet); /* +2 net rules, -1 gpu rule, -1 audio rule */
   pol.vault_dir[0] = '\0';
   CHECK(mwm_sandbox_build_fs_rules(&pol, rules, 32) == -1); /* invalid policy rejected */
-  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 2, MWM_SANDBOX_EPHEMERAL, pol.vault_dir, sizeof(pol.vault_dir)) == MWM_OK);
+  CHECK(mwm_sandbox_resolve_vault_dir(state_root, 2, MWM_SANDBOX_EPHEMERAL, pol.vault_dir, sizeof(pol.vault_dir)) == MWM_OK);
   pol.mode = MWM_SANDBOX_OFF;
   CHECK(mwm_sandbox_build_fs_rules(&pol, rules, 32) == 0);
 
@@ -2029,6 +2038,9 @@ static void test_sandbox_policy_and_wipe(const char *tmp_root) {
   CHECK(access(canary_file, R_OK) == 0);
   /* Idempotent wipe on already-deleted vault returns MWM_OK */
   CHECK(mwm_sandbox_wipe_vault_dir(pol.vault_dir) == MWM_OK);
+
+  if (saved_state_home[0]) setenv("XDG_STATE_HOME", saved_state_home, 1);
+  else unsetenv("XDG_STATE_HOME");
 }
 
 static void test_waykey_policy_and_common(void) {
@@ -2308,10 +2320,13 @@ static void test_mutation_hardening_edges(const char *tmp_root) {
   /* --- 1. Sandbox forbidden host path & validation coverage --- */
   const char *orig_home = getenv("HOME");
   const char *orig_xrd = getenv("XDG_RUNTIME_DIR");
+  const char *orig_state = getenv("XDG_STATE_HOME");
   char saved_home[256] = "";
   char saved_xrd[256] = "";
+  char saved_state[512] = "";
   if (orig_home) modernwm_safe_copy(saved_home, sizeof(saved_home), orig_home);
   if (orig_xrd) modernwm_safe_copy(saved_xrd, sizeof(saved_xrd), orig_xrd);
+  if (orig_state) modernwm_safe_copy(saved_state, sizeof(saved_state), orig_state);
 
   setenv("HOME", "/home/testuser/", 1);
   setenv("XDG_RUNTIME_DIR", "/run/user/4242/", 1);
@@ -2381,29 +2396,34 @@ static void test_mutation_hardening_edges(const char *tmp_root) {
   setenv("XDG_RUNTIME_DIR", "relative/runtime", 1);
   CHECK(!mwm_sandbox_is_forbidden_host_path("/tmp/safe_vault"));
 
-  /* Policy validation: unset HOME, root HOME, and $HOME subdirs outside/inside /sandboxes/ */
+  /* Policy validation: unset HOME, root HOME, and $HOME subdirs outside/inside /sandboxes/.
+   * Allow-list semantics: only this workspace's own vault dir under the canonical
+   * sandboxes base (here HOME-anchored, so clear XDG_STATE_HOME) validates. */
+  unsetenv("XDG_STATE_HOME");
   MwmSandboxPolicy hpol;
   mwm_sandbox_policy_init(&hpol, 0, MWM_SANDBOX_EPHEMERAL);
   modernwm_safe_copy(hpol.vault_dir, sizeof(hpol.vault_dir), "/tmp/safe_non_home");
   unsetenv("HOME");
-  CHECK(mwm_sandbox_policy_validate(&hpol) == MWM_OK);
+  CHECK(mwm_sandbox_policy_validate(&hpol) == MWM_ERR_SANDBOX);
   setenv("HOME", "/", 1);
-  CHECK(mwm_sandbox_policy_validate(&hpol) == MWM_OK);
+  CHECK(mwm_sandbox_policy_validate(&hpol) == MWM_ERR_SANDBOX);
   setenv("HOME", "/home/testuser/", 1);
   setenv("XDG_RUNTIME_DIR", "/tmp/custom_xrd/", 1);
 
   modernwm_safe_copy(hpol.vault_dir, sizeof(hpol.vault_dir), "/home/testuser/Documents");
   CHECK(mwm_sandbox_policy_validate(&hpol) == MWM_ERR_SANDBOX);
   modernwm_safe_copy(hpol.vault_dir, sizeof(hpol.vault_dir), "/home/testuser2/safe_dir");
-  CHECK(mwm_sandbox_policy_validate(&hpol) == MWM_OK);
+  CHECK(mwm_sandbox_policy_validate(&hpol) == MWM_ERR_SANDBOX);
   /* Exact cap boundary for mwm_sandbox_resolve_vault_dir ("/tmp/state/sandboxes/ephemeral/ws-1" == 35 chars) */
   char res_buf[64];
   CHECK(mwm_sandbox_resolve_vault_dir("/tmp/state", 0, MWM_SANDBOX_EPHEMERAL, res_buf, 35) == MWM_ERR_BOUNDS);
   CHECK(mwm_sandbox_resolve_vault_dir("/tmp/state", 0, MWM_SANDBOX_EPHEMERAL, res_buf, 36) == MWM_OK);
-  /* Exact 255 vs 256 byte vault_dir length boundary */
+  /* Exact 255 vs 256 byte vault_dir length boundary: pad a valid
+   * allow-listed descendant of this workspace's vault to length. */
   char len_vault[300];
-  strcpy(len_vault, "/tmp/sandboxes/");
-  memset(len_vault + 15, 'a', 240);
+  strcpy(len_vault, "/home/testuser/.local/state/modernwm/sandboxes/ephemeral/ws-1/");
+  size_t len_prefix = strlen(len_vault);
+  memset(len_vault + len_prefix, 'a', 255 - len_prefix);
   len_vault[255] = '\0';
   modernwm_safe_copy(hpol.vault_dir, sizeof(hpol.vault_dir), len_vault);
   CHECK(mwm_sandbox_policy_validate(&hpol) == MWM_OK);
@@ -2447,19 +2467,24 @@ static void test_mutation_hardening_edges(const char *tmp_root) {
   CHECK(mwm_sandbox_build_fs_rules(&hpol, srules, 16) == -1);
   CHECK(mwm_sandbox_build_fs_rules(&hpol, srules, 17) == 17);
 
-  /* Wipe vault guard on forbidden path, non-existent path, non-dir file, and depth > 32 */
+  /* Wipe vault guard on forbidden path, non-existent path, non-dir file, and depth > 32.
+   * Anchor the sandboxes base at <tmp>/modernwm so test vaults sit at depth >= 2
+   * below the canonical base (ephemeral/<leaf>), as wipe now requires. */
+  setenv("XDG_STATE_HOME", tmp_root, 1);
   CHECK(mwm_sandbox_wipe_vault_dir("/tmp/sandboxes/.ssh") == MWM_ERR_SANDBOX);
-  CHECK(mwm_sandbox_wipe_vault_dir("/tmp/sandboxes/does_not_exist_99999") == MWM_OK);
+  char missing_vault[512];
+  snprintf(missing_vault, sizeof(missing_vault), "%s/modernwm/sandboxes/ephemeral/does_not_exist_99999", tmp_root);
+  CHECK(mwm_sandbox_wipe_vault_dir(missing_vault) == MWM_OK);
   char reg_vault[512];
-  snprintf(reg_vault, sizeof(reg_vault), "%s/sandboxes/not_a_dir", tmp_root);
+  snprintf(reg_vault, sizeof(reg_vault), "%s/modernwm/sandboxes/ephemeral/not_a_dir", tmp_root);
   char sb_parent[512];
-  snprintf(sb_parent, sizeof(sb_parent), "%s/sandboxes", tmp_root);
+  snprintf(sb_parent, sizeof(sb_parent), "%s/modernwm/sandboxes/ephemeral", tmp_root);
   CHECK(modernwm_mkdir_p(sb_parent));
   CHECK(write_bytes(reg_vault, "x", 1));
   CHECK(mwm_sandbox_wipe_vault_dir(reg_vault) == MWM_ERR_IO);
   unlink(reg_vault);
   char deep_vault[512];
-  snprintf(deep_vault, sizeof(deep_vault), "%s/sandboxes/deep_wipe", tmp_root);
+  snprintf(deep_vault, sizeof(deep_vault), "%s/modernwm/sandboxes/ephemeral/deep_wipe", tmp_root);
   CHECK(modernwm_mkdir_p(deep_vault));
   char cur_deep[768];
   modernwm_safe_copy(cur_deep, sizeof(cur_deep), deep_vault);
@@ -2483,6 +2508,7 @@ static void test_mutation_hardening_edges(const char *tmp_root) {
 
   if (saved_home[0]) setenv("HOME", saved_home, 1); else unsetenv("HOME");
   if (saved_xrd[0]) setenv("XDG_RUNTIME_DIR", saved_xrd, 1); else unsetenv("XDG_RUNTIME_DIR");
+  if (saved_state[0]) setenv("XDG_STATE_HOME", saved_state, 1); else unsetenv("XDG_STATE_HOME");
 
   /* --- 2. MPRIS status & send NULL / zero-cap edge cases --- */
   char mpris_title[32] = "dirty";

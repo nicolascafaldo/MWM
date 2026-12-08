@@ -22,6 +22,7 @@ typedef enum {
 } ModernwmWallpaperMode;
 
 /* Path & Migration Helpers */
+bool resolve_home_dir(char *out, size_t cap);
 void modernwm_safe_copy(char *dst, size_t cap, const char *src);
 bool modernwm_mkdir_p(const char *path);
 bool modernwm_write_file_atomic(const char *path, const void *data, size_t len);

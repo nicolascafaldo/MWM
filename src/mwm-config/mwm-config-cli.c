@@ -621,7 +621,7 @@ static void init_default_state(ModernwmConfigState *s) {
     safe_copy(s->sandbox_ws_modes[i], sizeof(s->sandbox_ws_modes[i]), "off");
   }
   s->sandbox_net = false;
-  s->sandbox_gpu = true;
+  s->sandbox_gpu = false;
   s->sandbox_audio = false;
   safe_copy(s->sandbox_clipboard, sizeof(s->sandbox_clipboard), "isolated");
 

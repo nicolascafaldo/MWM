@@ -642,7 +642,7 @@ static void build_ipc_reply(struct modernwm_server *server, const char *req,
       else ws_idx = -1;
     }
     MwmSandboxMode smode = t_mode ? mwm_sandbox_parse_mode(t_mode) : MWM_SANDBOX_EPHEMERAL;
-    bool net_en = false, gpu_en = true, audio_en = false;
+    bool net_en = false, gpu_en = false, audio_en = false;
     MwmSandboxClipboard clip = MWM_CLIP_ISOLATED;
     for (char *tok = strtok_r(NULL, " \t", &sp); tok; tok = strtok_r(NULL, " \t", &sp)) {
       if (strncasecmp(tok, "net=", 4) == 0) net_en = (strcmp(tok + 4, "1") == 0 || strcasecmp(tok + 4, "true") == 0);

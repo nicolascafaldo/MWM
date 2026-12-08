@@ -61,7 +61,12 @@ bool waykey_validate_collection_name(const char *name);
 /* Ensure directory exists with strict mode (e.g. 0700) and owned by expected uid. */
 bool waykey_ensure_private_dir(const char *path, uid_t expected_uid);
 
-/* Check whether a Linux PID belongs to a ModernWM msandbox namespace or cgroup. */
+/*
+ * Check whether a Linux PID belongs to a ModernWM msandbox namespace or cgroup.
+ * Fail closed: pid <= 0 and PIDs whose /proc/<pid>/ns/user cannot be read
+ * (missing/dead/unreadable subject) are reported as sandboxed. The user-namespace
+ * comparison is primary; cgroup/mount/env markers are supplementary only.
+ */
 bool waykey_is_pid_sandboxed(pid_t pid);
 
 /* Resolve executable path for a PID from /proc/<pid>/exe (best effort). */
@@ -87,6 +92,14 @@ WaykeyCtrlStatus waykey_ctrl_request(uid_t target_uid,
 WaykeyCtrlStatus waykey_ctrl_lock(uid_t target_uid);
 WaykeyCtrlStatus waykey_ctrl_unlock(uid_t target_uid, const char *collection,
                                     const char *password, size_t password_len);
+/*
+ * Re-key the vault: payload is u16be(old_len)||old||u16be(new_len)||new,
+ * mirroring the UNLOCK framing. The daemon verifies old against the vault
+ * before changing the password.
+ */
+WaykeyCtrlStatus waykey_ctrl_passwd(uid_t target_uid,
+                                    const char *old_password, size_t old_len,
+                                    const char *new_password, size_t new_len);
 WaykeyCtrlStatus waykey_ctrl_sync_env(uid_t target_uid,
                                       const char *wayland_display,
                                       const char *dbus_addr,

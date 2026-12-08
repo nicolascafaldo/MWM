@@ -718,9 +718,13 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
   init_default_deco_tiling_keybinds(server);
 
   MwmSandboxMode cfg_ws_sandbox[MODERNWM_MAX_WORKSPACES];
-  for (int i = 0; i < MODERNWM_MAX_WORKSPACES; i++) cfg_ws_sandbox[i] = MWM_SANDBOX_OFF;
+  bool cfg_ws_sandbox_bad[MODERNWM_MAX_WORKSPACES];
+  for (int i = 0; i < MODERNWM_MAX_WORKSPACES; i++) {
+    cfg_ws_sandbox[i] = MWM_SANDBOX_OFF;
+    cfg_ws_sandbox_bad[i] = false;
+  }
   bool cfg_sb_net = false;
-  bool cfg_sb_gpu = true;
+  bool cfg_sb_gpu = false;
   bool cfg_sb_audio = false;
   MwmSandboxClipboard cfg_sb_clip = MWM_CLIP_ISOLATED;
   bool cfg_has_sandbox = false;
@@ -1207,8 +1211,19 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
         if (strncmp(key, "workspace_", 10) == 0) {
           int wnum = atoi(key + 10);
           if (wnum >= 1 && wnum <= MODERNWM_MAX_WORKSPACES) {
-            cfg_ws_sandbox[wnum - 1] = mwm_sandbox_parse_mode(sval);
-            cfg_has_sandbox = true;
+            MwmSandboxMode parsed_mode = mwm_sandbox_parse_mode(sval);
+            if (parsed_mode == MWM_SANDBOX_UNKNOWN) {
+              /* Fail closed: a garbage mode must not silently disable
+               * sandboxing; keep the previous policy for this workspace. */
+              cfg_ws_sandbox_bad[wnum - 1] = true;
+              wlr_log(WLR_ERROR,
+                      "sandbox: ignoring invalid mode '%s' for workspace %d (keeping previous policy)",
+                      sval, wnum);
+            } else {
+              cfg_ws_sandbox[wnum - 1] = parsed_mode;
+              cfg_ws_sandbox_bad[wnum - 1] = false;
+              cfg_has_sandbox = true;
+            }
           }
         } else if (strcmp(key, "net") == 0 || strcmp(key, "network") == 0) {
           cfg_sb_net = is_true;
@@ -1349,14 +1364,18 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
   for (int i = 0; i < server->workspace_count; i++) {
     const MwmSandboxPolicy *cur = &server->workspaces[i].sandbox;
     if (is_reload) {
-      if (cur->mode != cfg_ws_sandbox[i] ||
+      if (cfg_ws_sandbox_bad[i]) {
+        wlr_log(WLR_ERROR,
+                "sandbox: keeping previous policy for workspace %d (invalid mode in config)",
+                i + 1);
+      } else if (cur->mode != cfg_ws_sandbox[i] ||
           (cfg_ws_sandbox[i] != MWM_SANDBOX_OFF &&
            (cur->net_enabled != cfg_sb_net || cur->gpu_enabled != cfg_sb_gpu ||
             cur->audio_enabled != cfg_sb_audio || cur->clipboard != cfg_sb_clip))) {
         mwm_workspace_set_sandbox(server, i, cfg_ws_sandbox[i],
                                   cfg_sb_net, cfg_sb_gpu, cfg_sb_audio, cfg_sb_clip);
       }
-    } else if (cfg_has_sandbox && cfg_ws_sandbox[i] != MWM_SANDBOX_OFF) {
+    } else if (!cfg_ws_sandbox_bad[i] && cfg_has_sandbox && cfg_ws_sandbox[i] != MWM_SANDBOX_OFF) {
       mwm_workspace_set_sandbox(server, i, cfg_ws_sandbox[i],
                                 cfg_sb_net, cfg_sb_gpu, cfg_sb_audio, cfg_sb_clip);
     }

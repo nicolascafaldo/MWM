@@ -208,30 +208,35 @@ static int cmd_passwd(void) {
   }
 
   WaykeyCtrlStatus ust = waykey_ctrl_unlock(getuid(), "login", oldpw, lold);
-  waykey_secure_zero(oldpw, sizeof(oldpw));
-  waykey_unlock_mem(oldpw, sizeof(oldpw));
   if (ust != WAYKEY_CTRL_OK) {
+    waykey_secure_zero(oldpw, sizeof(oldpw));
+    waykey_unlock_mem(oldpw, sizeof(oldpw));
     waykey_unlock_mem(pw1, sizeof(pw1));
     waykey_unlock_mem(pw2, sizeof(pw2));
     fprintf(stderr, "waykey: current password verification failed: %s\n", status_str(ust));
     return 1;
   }
+  /* Keep oldpw: the PASSWD request carries old||new and the daemon
+   * re-verifies the old password before re-keying. */
 
   bool ok = read_secret_line("New keyring password: ", false, pw1, sizeof(pw1), &l1) &&
             read_secret_line("Confirm new password: ", false, pw2, sizeof(pw2), &l2);
   if (!ok || l1 != l2 || memcmp(pw1, pw2, l1) != 0) {
+    waykey_secure_zero(oldpw, sizeof(oldpw));
     waykey_secure_zero(pw1, sizeof(pw1));
     waykey_secure_zero(pw2, sizeof(pw2));
+    waykey_unlock_mem(oldpw, sizeof(oldpw));
     waykey_unlock_mem(pw1, sizeof(pw1));
     waykey_unlock_mem(pw2, sizeof(pw2));
     fprintf(stderr, "waykey: passwords do not match or are empty\n");
     return 1;
   }
 
-  WaykeyCtrlStatus st = waykey_ctrl_request(getuid(), WAYKEY_CTRL_PASSWD,
-                                            pw1, l1, NULL, NULL, 5000);
+  WaykeyCtrlStatus st = waykey_ctrl_passwd(getuid(), oldpw, lold, pw1, l1);
+  waykey_secure_zero(oldpw, sizeof(oldpw));
   waykey_secure_zero(pw1, sizeof(pw1));
   waykey_secure_zero(pw2, sizeof(pw2));
+  waykey_unlock_mem(oldpw, sizeof(oldpw));
   waykey_unlock_mem(pw1, sizeof(pw1));
   waykey_unlock_mem(pw2, sizeof(pw2));
   if (st != WAYKEY_CTRL_OK) {

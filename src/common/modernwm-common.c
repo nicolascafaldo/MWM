@@ -131,7 +131,7 @@ bool modernwm_write_file_atomic(const char *path, const void *data, size_t len) 
   return true;
 }
 
-static bool resolve_home_dir(char *out, size_t cap) {
+bool resolve_home_dir(char *out, size_t cap) {
   if (!out || cap == 0) return false;
   out[0] = '\0';
   const char *home = getenv("HOME");

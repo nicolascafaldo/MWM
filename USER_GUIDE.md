@@ -27,7 +27,7 @@ Press `Alt+Shift+S` to enable sandboxing on the active workspace, or configure p
 workspace_5 = "ephemeral"
 workspace_6 = "persistent"
 net = false
-gpu = true
+gpu = false
 audio = true
 clipboard = "isolated"
 ```
