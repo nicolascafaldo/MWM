@@ -464,7 +464,7 @@ static void draw_box_card(cairo_t *cr, int x, int y, int w, int h, Rgb fill, Rgb
   draw_rounded_card(cr, x, y, w, h, 7.0, fill, border);
 }
 
-static Rgb hsv_to_rgb_tui(double h_deg, double s, double v) {
+static Rgb hsv_to_rgb(double h_deg, double s, double v) {
   while (h_deg < 0.0) h_deg += 360.0;
   while (h_deg >= 360.0) h_deg -= 360.0;
   s = mwm_cfg_clamp_d(s, 0.0, 1.0);
@@ -487,7 +487,7 @@ static Rgb hsv_to_rgb_tui(double h_deg, double s, double v) {
   return out;
 }
 
-static void rgb_to_hsv_tui(Rgb c, double *h, double *s, double *v) {
+static void rgb_to_hsv(Rgb c, double *h, double *s, double *v) {
   double r = c.r / 255.0, g = c.g / 255.0, b = c.b / 255.0;
   double mx = fmax(r, fmax(g, b));
   double mn = fmin(r, fmin(g, b));
@@ -679,7 +679,7 @@ static void ensure_wheel_surface(WaylandGui *app) {
       double sat = mwm_cfg_clamp_d(dist / rad, 0.0, 1.0);
       double hue = atan2(dy, dx) * (180.0 / M_PI);
       if (hue < 0.0) hue += 360.0;
-      Rgb c = hsv_to_rgb_tui(hue, sat, 1.0);
+      Rgb c = hsv_to_rgb(hue, sat, 1.0);
       uint32_t a = (uint32_t)lround(alpha * 255.0);
       uint32_t r = (uint32_t)lround(c.r * alpha);
       uint32_t g = (uint32_t)lround(c.g * alpha);
@@ -2353,7 +2353,7 @@ static void render_gui_frame(WaylandGui *app) {
                   wx + win_w * 0.5 + cos(ang) * win_w * 0.5,
                   wy + win_h * 0.5 + sin(ang) * win_h * 0.5);
               for (int st = 0; st <= 6; st++) {
-                Rgb hc = hsv_to_rgb_tui((double)app->state->border_angle + st * 60.0, 0.92, 1.0);
+                Rgb hc = hsv_to_rgb((double)app->state->border_angle + st * 60.0, 0.92, 1.0);
                 cairo_pattern_add_color_stop_rgb(pat, st / 6.0, hc.r / 255.0, hc.g / 255.0, hc.b / 255.0);
               }
               cairo_set_source(cr, pat);
@@ -2364,7 +2364,7 @@ static void render_gui_frame(WaylandGui *app) {
               cairo_pattern_t *pat = cairo_pattern_create_linear(
                   wx + win_w * 0.5 - dx, wy + win_h * 0.5 - dy,
                   wx + win_w * 0.5 + dx, wy + win_h * 0.5 + dy);
-              Rgb mid = hsv_to_rgb_tui(fmod((double)app->state->border_angle + 180.0, 360.0), 0.85, 0.98);
+              Rgb mid = hsv_to_rgb(fmod((double)app->state->border_angle + 180.0, 360.0), 0.85, 0.98);
               cairo_pattern_add_color_stop_rgb(pat, 0.0, ca.r / 255.0, ca.g / 255.0, ca.b / 255.0);
               cairo_pattern_add_color_stop_rgb(pat, 0.5, mid.r / 255.0, mid.g / 255.0, mid.b / 255.0);
               cairo_pattern_add_color_stop_rgb(pat, 1.0, cb.r / 255.0, cb.g / 255.0, cb.b / 255.0);
@@ -2735,7 +2735,7 @@ static void render_gui_frame(WaylandGui *app) {
 
     /* Vertical Brightness (V) bar */
     int vx = wx + wsz + 16, vy = wy, vw = 24, vh = wsz;
-    Rgb full_col = hsv_to_rgb_tui(app->picker_h, app->picker_s, 1.0);
+    Rgb full_col = hsv_to_rgb(app->picker_h, app->picker_s, 1.0);
     cairo_save(cr);
     cairo_rounded_rect_path(cr, vx, vy, vw, vh, 6.0);
     cairo_clip(cr);
@@ -2756,7 +2756,7 @@ static void render_gui_frame(WaylandGui *app) {
     /* Right panel: Live preview + readout + buttons */
     int rx = vx + vw + 18;
     int rw = mx + mw - rx - 18;
-    Rgb cur_rgb = hsv_to_rgb_tui(app->picker_h, app->picker_s, app->picker_v);
+    Rgb cur_rgb = hsv_to_rgb(app->picker_h, app->picker_s, app->picker_v);
     fill_rounded_rect(cr, rx, wy, rw, 58, 8.0, cur_rgb);
     stroke_rounded_box(cr, rx, wy, rw, 58, 8.0, pal->text, 1.0);
 
@@ -2965,7 +2965,7 @@ static void ensure_widget_visible(WaylandGui *app, const GuiWidget *wg, int body
 
 static void picker_commit_hsv(WaylandGui *app) {
   if (!app->picker_target || app->picker_cap < 8) return;
-  Rgb c = hsv_to_rgb_tui(app->picker_h, app->picker_s, app->picker_v);
+  Rgb c = hsv_to_rgb(app->picker_h, app->picker_s, app->picker_v);
   snprintf(app->picker_target, app->picker_cap, "#%02x%02x%02x", c.r, c.g, c.b);
   if (app->picker_is_palette) {
     const MwmPalette *cur_p = mwm_cfg_find_palette(app->state->palette_preset);
@@ -2991,7 +2991,7 @@ static void open_color_picker(WaylandGui *app, const GuiWidget *wg) {
 
   Rgb init_c = wg->swatch_fallback;
   if (wg->sptr[0]) mwm_cfg_parse_hex_rgb(wg->sptr, &init_c);
-  rgb_to_hsv_tui(init_c, &app->picker_h, &app->picker_s, &app->picker_v);
+  rgb_to_hsv(init_c, &app->picker_h, &app->picker_s, &app->picker_v);
   app->need_redraw = true;
 }
 
@@ -3266,7 +3266,7 @@ static void ptr_button(void *data, struct wl_pointer *pointer, uint32_t serial,
     if (my >= by + 272 && my <= by + 304 && mx >= bx + 20 && mx < bx + 20 + sw_step * 12) {
       int k = (mx - (bx + 20)) / sw_step;
       if (k >= 0 && k < 12) {
-        rgb_to_hsv_tui(quick_sw[k], &app->picker_h, &app->picker_s, &app->picker_v);
+        rgb_to_hsv(quick_sw[k], &app->picker_h, &app->picker_s, &app->picker_v);
         picker_commit_hsv(app);
         app->need_redraw = true;
       }
