@@ -103,15 +103,15 @@ Lightweight Wayland layer-shell overlay system menu for ModernWM supporting
 workspace switching, layout cycling, ModernWM Launcher, and ModernWM Configuration.
 
 %package -n mwm-config-cli
-Summary:        ModernWM Configuration — Native Wayland GUI & CLI configurator (v0.1.0)
+Summary:        ModernWM Configuration — Native Wayland GUI configurator (v0.1.0)
 Requires:       libwayland-client
 Requires:       pango
 Requires:       cairo
 Requires:       libxkbcommon
 
 %description -n mwm-config-cli
-Native Wayland PangoCairo GUI, terminal TUI configurator, and wallpaper setter
-CLI (mwm-config-cli) for ~/.config/modernwm/modernwm.config with live reload.
+Native Wayland PangoCairo GUI configurator and wallpaper setter CLI
+(mwm-config-cli) for ~/.config/modernwm/modernwm.config with live reload.
 
 %prep
 %autosetup -n %{name}-%{version}

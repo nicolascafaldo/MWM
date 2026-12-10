@@ -48,19 +48,18 @@ ALLOW_NO_DEVICES=0
 DIRECT_TTY=""
 XWAYLAND_BIN=""
 IPC_CMD=""
-CFG_CLI_FLAG=""
 WP_ARGS=()
 EXTRA_ARGS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --config|--tui)
+    --config)
       MODE="config"
       shift
       ;;
-    --cli)
-      CFG_CLI_FLAG="--cli"
-      shift
+    --cli|--tui|--terminal)
+      echo "modernwm: the terminal TUI has been removed; use --config for the Wayland GUI." >&2
+      exit 2
       ;;
     --wallpaper)
       MODE="wallpaper"
@@ -213,8 +212,7 @@ Options:
       --wallpaper PATH [MODE]  Set built-in wallpaper (MODE: fill|fit|stretch|center|tile|solid)
       --wallpaper-mode MODE    Change built-in wallpaper scaling mode
       --wallpaper-color HEX    Set wallpaper solid/letterbox hex color (or 'none')
-      --config             Open ModernWM Configuration (mwm-config-cli)
-      --cli                Force terminal TUI mode when launching --config
+      --config             Open ModernWM Configuration Wayland GUI (mwm-config-cli)
       --launcher           Open CLI Application Launcher (modernwm-launcher)
       --menu               Launch standalone Wayland system menu (mmenu)
       --lock               Lock the current Wayland session (mlock)
@@ -500,11 +498,7 @@ bootstrap_config_if_missing
 ensure_modernwm_fonts
 
 if [ "$MODE" = "config" ]; then
-  if [ -n "$CFG_CLI_FLAG" ]; then
-    run_helper_bin mwm-config-cli "$CFG_CLI_FLAG"
-  else
-    run_helper_bin mwm-config-cli
-  fi
+  run_helper_bin mwm-config-cli
 elif [ "$MODE" = "wallpaper" ]; then
   run_helper_bin mwm-config-cli "${WP_ARGS[@]}"
 elif [ "$MODE" = "launcher" ]; then
