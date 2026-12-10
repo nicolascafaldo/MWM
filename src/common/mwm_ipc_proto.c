@@ -16,8 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -509,4 +513,171 @@ MwmErr mwm_ipc_verify_authed_request(char *buf, size_t *len_io, const char *expe
   buf[rest] = '\0';
   *len_io = rest;
   return MWM_OK;
+}
+
+/* ---- Client-side IPC helpers (audit F4) ------------------------------- */
+
+static long long mwm_ipc_monotonic_ms(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+/* A candidate socket must be UID-owned AND accept a real connect(); a stale
+   socket from a dead compositor would otherwise break all client actions. */
+static bool ipc_socket_owned_and_live(const char *path) {
+  if (!path || !path[0]) return false;
+  struct stat st;
+  if (lstat(path, &st) != 0 || !S_ISSOCK(st.st_mode) || st.st_uid != getuid())
+    return false;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return false;
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%.107s", path);
+  bool ok = (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+  close(fd);
+  return ok;
+}
+
+MwmErr mwm_ipc_find_socket(char *out, size_t cap) {
+  if (!out || cap == 0) return MWM_ERR_INVALID_ARG;
+  out[0] = '\0';
+  const char *env = getenv("MODERNWM_IPC_SOCK");
+  if (env && env[0] && ipc_socket_owned_and_live(env)) {
+    if (strlen(env) >= cap) return MWM_ERR_BOUNDS;
+    memcpy(out, env, strlen(env) + 1);
+    return MWM_OK;
+  }
+  /* No /tmp fallback: only the per-user XDG runtime directory is trusted. */
+  const char *rt = getenv("XDG_RUNTIME_DIR");
+  if (!rt || !rt[0]) return MWM_ERR_NOT_FOUND;
+  DIR *d = opendir(rt);
+  if (!d) return MWM_ERR_IO;
+  struct dirent *ent;
+  MwmErr err = MWM_ERR_NOT_FOUND;
+  while ((ent = readdir(d)) != NULL) {
+    if (strncmp(ent->d_name, "modernwm-ipc-", 13) != 0 ||
+        !strstr(ent->d_name, ".sock"))
+      continue;
+    size_t rlen = strlen(rt);
+    size_t nlen = strlen(ent->d_name);
+    if (rlen + 1 + nlen >= cap || rlen + 1 + nlen >= 512) continue;
+    char cand[512];
+    memcpy(cand, rt, rlen);
+    cand[rlen] = '/';
+    memcpy(cand + rlen + 1, ent->d_name, nlen + 1);
+    if (ipc_socket_owned_and_live(cand)) {
+      memcpy(out, cand, rlen + 1 + nlen + 1);
+      err = MWM_OK;
+      break;
+    }
+  }
+  closedir(d);
+  return err;
+}
+
+MwmErr mwm_ipc_load_token(const char *sock, char *out, size_t cap) {
+  if (!sock || !out || cap < MWM_IPC_TOKEN_HEX_LEN + 1)
+    return MWM_ERR_INVALID_ARG;
+  char path[512];
+  const char *ov = getenv("MODERNWM_IPC_TOKEN_FILE");
+  if (ov && ov[0]) {
+    if (strlen(ov) >= sizeof(path)) return MWM_ERR_BOUNDS;
+    memcpy(path, ov, strlen(ov) + 1);
+  } else {
+    size_t slen = strlen(sock);
+    size_t base = slen;
+    if (slen > 5 && strcmp(sock + slen - 5, ".sock") == 0) base = slen - 5;
+    if (base + 7 > sizeof(path)) return MWM_ERR_BOUNDS;
+    memcpy(path, sock, base);
+    memcpy(path + base, ".token", 7);
+  }
+  struct stat st;
+  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+      (st.st_mode & 0077) != 0)
+    return MWM_ERR_PERM;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return MWM_ERR_IO;
+  char buf[80];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1);
+  close(fd);
+  if (n <= 0) return MWM_ERR_IO;
+  buf[n] = '\0';
+  size_t len = (size_t)n;
+  while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
+                     buf[len - 1] == ' ' || buf[len - 1] == '\t'))
+    buf[--len] = '\0';
+  if (len != MWM_IPC_TOKEN_HEX_LEN) return MWM_ERR_AUTH;
+  for (size_t i = 0; i < MWM_IPC_TOKEN_HEX_LEN; i++) {
+    char c = buf[i];
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+          (c >= 'A' && c <= 'F')))
+      return MWM_ERR_AUTH;
+  }
+  memcpy(out, buf, MWM_IPC_TOKEN_HEX_LEN + 1);
+  return MWM_OK;
+}
+
+MwmErr mwm_ipc_send_request(const char *cmd, char *reply, size_t reply_cap) {
+  if (!cmd || !cmd[0]) return MWM_ERR_INVALID_ARG;
+  if (reply && reply_cap > 0) reply[0] = '\0';
+  /* Reject control bytes that would split the request line or inject commands. */
+  for (const unsigned char *p = (const unsigned char *)cmd; *p; p++) {
+    if (*p < 0x20u || *p == 0x7Fu) return MWM_ERR_INVALID_ARG;
+  }
+  char sock[512];
+  MwmErr err = mwm_ipc_find_socket(sock, sizeof(sock));
+  if (err != MWM_OK) return err;
+  char token[MWM_IPC_TOKEN_HEX_LEN + 1];
+  err = mwm_ipc_load_token(sock, token, sizeof(token));
+  if (err != MWM_OK) return err;
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (fd < 0) return MWM_ERR_IO;
+  struct timeval tv = {.tv_sec = 0, .tv_usec = 300000};
+  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  if (strlen(sock) >= sizeof(addr.sun_path)) { close(fd); return MWM_ERR_BOUNDS; }
+  snprintf(addr.sun_path, sizeof(addr.sun_path), "%.107s", sock);
+  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    close(fd);
+    return MWM_ERR_IO;
+  }
+  char req[MWM_IPC_AUTH_PREFIX_LEN + MWM_IPC_TOKEN_HEX_LEN + 1 + MWM_IPC_MAX_MSG_BYTES + 1];
+  int nw = snprintf(req, sizeof(req), "%s%s %s\n", MWM_IPC_AUTH_PREFIX, token, cmd);
+  if (nw <= 0 || (size_t)nw >= sizeof(req)) { close(fd); return MWM_ERR_BOUNDS; }
+  size_t off = 0;
+  while (off < (size_t)nw) {
+    ssize_t wn = send(fd, req + off, (size_t)nw - off, MSG_NOSIGNAL);
+    if (wn < 0) { if (errno == EINTR) continue; close(fd); return MWM_ERR_IO; }
+    off += (size_t)wn;
+  }
+  bool got_reply = false;
+  if (reply && reply_cap > 1) {
+    long long deadline_ms = 0;
+    {
+      struct timespec ts;
+      if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        deadline_ms = (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL + 300LL;
+    }
+    size_t roff = 0;
+    while (roff + 1 < reply_cap) {
+      long long rem_ms = deadline_ms - mwm_ipc_monotonic_ms();
+      if (rem_ms <= 0) break;
+      struct timeval rtv = {.tv_sec = (time_t)(rem_ms / 1000),
+                            .tv_usec = (suseconds_t)((rem_ms % 1000) * 1000)};
+      (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+      ssize_t rn = recv(fd, reply + roff, reply_cap - 1 - roff, 0);
+      if (rn <= 0) break;
+      roff += (size_t)rn;
+      if (memchr(reply + roff - (size_t)rn, '\n', (size_t)rn)) { got_reply = true; break; }
+    }
+    reply[roff] = '\0';
+  }
+  close(fd);
+  return got_reply ? MWM_OK : MWM_ERR_IO;
 }

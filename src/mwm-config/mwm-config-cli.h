@@ -241,6 +241,11 @@ bool tui_send_ipc_command(const char *cmd);
 bool tui_wallpaper_path_ipc_safe(const char *path);
 int tui_find_tab_index(const char *name);
 bool tui_tab_name_valid(const char *name);
+
+/* Wallpaper getter/setter CLI subcommands (--set-wallpaper, --get-wallpaper,
+ * --list-wallpapers, ...). Implemented in mwm-config-cli.c; exposed so the
+ * Wayland GUI entry point (mwm-config-wayland.c) can route wallpaper flags to it. */
+int handle_wallpaper_cli(int argc, char **argv);
 size_t tui_utf8_decode_cp(const char *s, uint32_t *out_cp);
 int tui_utf8_char_count(const char *s);
 

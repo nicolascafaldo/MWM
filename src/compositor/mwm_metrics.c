@@ -386,6 +386,37 @@ void poll_system_metrics(struct modernwm_server *server) {
   }
   server->metrics.last_poll_ms = now_ms;
 
+  /* MPRIS2 media status for the built-in HUD media pill (rate-limited to ~2s). */
+  if (server->status_bar_show_media &&
+      now_ms - server->metrics.last_media_poll_ms >= 2000LL) {
+    server->metrics.last_media_poll_ms = now_ms;
+    char mtitle[128] = {0};
+    bool mplaying = false;
+    MwmErr merr = mwm_mpris_get_status(mtitle, sizeof(mtitle), &mplaying);
+    if (merr == MWM_OK) {
+      bool changed = strcmp(server->metrics.media_title, mtitle) != 0 ||
+                     server->metrics.media_playing != mplaying;
+      if (mtitle[0]) {
+        modernwm_safe_copy(server->metrics.media_title,
+                           sizeof(server->metrics.media_title), mtitle);
+      } else {
+        server->metrics.media_title[0] = '\0';
+      }
+      server->metrics.media_playing = mplaying;
+      if (changed) {
+        server->tooltip_dirty = true;
+        server->hud_last_render_sec = 0;
+        wake_compositor_loop(server);
+      }
+    } else if (server->metrics.media_title[0] || server->metrics.media_playing) {
+      server->metrics.media_title[0] = '\0';
+      server->metrics.media_playing = false;
+      server->tooltip_dirty = true;
+      server->hud_last_render_sec = 0;
+      wake_compositor_loop(server);
+    }
+  }
+
   /* /proc/stat aggregate CPU% and per-core CPU% */
   FILE *fp = fopen("/proc/stat", "r");
   if (fp) {

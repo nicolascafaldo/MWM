@@ -1336,7 +1336,8 @@ void server_cursor_button(struct wl_listener *listener, void *data) {
   /* Clicks in built-in HUD (unless external mbar owns the bar) */
   bool show_hud = server->status_bar_enabled && !server->external_mbar_mapped &&
                   !server->monocle_fullscreen;
-  if ((event->button == BTN_LEFT || event->button == BTN_RIGHT) && show_hud) {
+  if (show_hud && (event->button == BTN_LEFT || event->button == BTN_RIGHT ||
+                   event->button == BTN_MIDDLE)) {
     enum modernwm_hud_action hud_act = MODERNWM_HUD_ACT_NONE;
     int hud_ws = -1;
     if (modernwm_hud_hit_test(server, out_box.width, out_box.height,
@@ -1374,6 +1375,16 @@ void server_cursor_button(struct wl_listener *listener, void *data) {
         }
         return;
       }
+      if (event->button == BTN_MIDDLE) {
+        /* Middle click on the media pill stops playback. */
+        if (hud_act == MODERNWM_HUD_ACT_MEDIA) {
+          (void)mwm_mpris_send(MWM_MPRIS_STOP, NULL, 0);
+          server->hud_last_render_sec = 0;
+          server->tooltip_dirty = true;
+          wake_compositor_loop(server);
+        }
+        return;
+      }
       switch (hud_act) {
         case MODERNWM_HUD_ACT_START_MENU:
           toggle_sys_menu(server);
@@ -1404,6 +1415,12 @@ void server_cursor_button(struct wl_listener *listener, void *data) {
           break;
         case MODERNWM_HUD_ACT_BATTERY:
           launch_battery_monitor();
+          break;
+        case MODERNWM_HUD_ACT_MEDIA:
+          (void)mwm_mpris_send(MWM_MPRIS_PLAY_PAUSE, NULL, 0);
+          server->hud_last_render_sec = 0;
+          server->tooltip_dirty = true;
+          wake_compositor_loop(server);
           break;
         case MODERNWM_HUD_ACT_TUI:
           launch_config_tui();
@@ -1515,6 +1532,17 @@ void server_cursor_axis(struct wl_listener *listener, void *data) {
       if (hud_act == MODERNWM_HUD_ACT_VOLUME &&
           event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
         adjust_volume_step(server, event->delta < 0.0 ? 5 : -5);
+      } else if (hud_act == MODERNWM_HUD_ACT_MEDIA &&
+                 event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+        /* Wheel up = next track, wheel down = previous track. */
+        if (event->delta < 0.0) {
+          (void)mwm_mpris_send(MWM_MPRIS_NEXT, NULL, 0);
+        } else if (event->delta > 0.0) {
+          (void)mwm_mpris_send(MWM_MPRIS_PREVIOUS, NULL, 0);
+        }
+        server->hud_last_render_sec = 0;
+        server->tooltip_dirty = true;
+        wake_compositor_loop(server);
       }
       return;
     }

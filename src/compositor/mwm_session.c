@@ -1268,7 +1268,7 @@ void cleanup_ecosystem_session(struct modernwm_server *server) {
   if (!server->standalone_session && !server->session) return;
   run_blocking_sh(
       "UID_NUM=\"$(id -u)\"; "
-      "for proc in mnotify mclip mlock mmenu mbar swayosd-server kanshi gammastep udiskie; do "
+      "for proc in mnotify mclip mlock mmenu swayosd-server kanshi gammastep udiskie; do "
       "pkill -u \"$UID_NUM\" -x \"$proc\" >/dev/null 2>&1 || true; "
       "done; "
       "if command -v systemctl >/dev/null 2>&1; then "

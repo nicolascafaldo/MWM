@@ -72,7 +72,6 @@ Requires:       xdg-utils
 Requires:       desktop-file-utils
 Recommends:     mesa-vulkan-drivers
 Recommends:     modernwm-launcher = %{version}-%{release}
-Recommends:     mwm-bar = %{version}-%{release}
 Recommends:     mwm-menu = %{version}-%{release}
 Recommends:     mwm-config-cli = %{version}-%{release}
 
@@ -92,17 +91,6 @@ Summary:        ModernWM Launcher — CLI fuzzy application launcher for ModernW
 %description -n modernwm-launcher
 Zero-dependency C11 fuzzy application launcher scanning XDG .desktop entries
 and $PATH executables with interactive raw-termios UI and one-shot CLI mode.
-
-%package -n mwm-bar
-Summary:        mbar — Wayland layer-shell status bar & tray for ModernWM (v0.1.0)
-Requires:       libwayland-client
-Requires:       pango
-Requires:       cairo
-
-%description -n mwm-bar
-Lightweight Wayland layer-shell status bar (wlr-layer-shell-unstable-v1) with
-full-brightness chromatic borders, floating pill option, live workspace & sandbox
-indicators, and toggleable hardware telemetry modules.
 
 %package -n mwm-menu
 Summary:        mmenu — Wayland layer-shell system menu for ModernWM (v0.1.0)
@@ -181,11 +169,6 @@ if [ "$1" -eq 0 ]; then
   done
 fi
 
-%post -n mwm-bar
-if command -v restorecon >/dev/null 2>&1; then
-  restorecon -F %{_bindir}/mbar >/dev/null 2>&1 || :
-fi
-
 %post -n mwm-menu
 if command -v restorecon >/dev/null 2>&1; then
   restorecon -F %{_bindir}/mmenu >/dev/null 2>&1 || :
@@ -198,9 +181,6 @@ fi
 
 %files -n modernwm-launcher
 %{_bindir}/modernwm-launcher
-
-%files -n mwm-bar
-%{_bindir}/mbar
 
 %files -n mwm-menu
 %{_bindir}/mmenu

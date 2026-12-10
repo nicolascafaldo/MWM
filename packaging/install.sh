@@ -57,7 +57,7 @@ Usage: bash ./packaging/install.sh [OPTIONS]
 
 Cleans any previous ModernWM installations and stale build outputs,
 installs minimal native Fedora OS/build dependencies, compiles a fresh native C11 build
-(modernwm-compositor, modernwm-launcher, mbar, mmenu, mlock, mnotify, mshot, mclip, msandbox, waykeyd, waykey, pam_waykey.so, mwm-config-cli),
+(modernwm-compositor, modernwm-launcher, mmenu, mlock, mnotify, mshot, mclip, msandbox, waykeyd, waykey, pam_waykey.so, mwm-config-cli),
 and installs ModernWM v0.1.0.
 (User config in ~/.config/modernwm is preserved unless --purge-config is passed.)
 
@@ -197,7 +197,7 @@ clean_previous_install() {
 
   if command -v pkill >/dev/null 2>&1; then
     local proc_name
-    for proc_name in mwm-config-cli mbar mmenu mlock mnotify mclip mshot waykeyd modernwm-launcher; do
+    for proc_name in mwm-config-cli mmenu mlock mnotify mclip mshot waykeyd modernwm-launcher; do
       pkill -x "$proc_name" >/dev/null 2>&1 || true
     done
   fi
@@ -248,7 +248,6 @@ clean_previous_install() {
     modernwm-compositor
     modernwm-session
     modernwm-launcher
-    mbar
     mmenu
     mlock
     mnotify
@@ -449,7 +448,6 @@ configure_selinux_and_session() {
       /usr/bin/modernwm \
       /usr/bin/modernwm-session \
       /usr/bin/modernwm-launcher \
-      /usr/bin/mbar \
       /usr/bin/mmenu \
       /usr/bin/mlock \
       /usr/bin/mnotify \

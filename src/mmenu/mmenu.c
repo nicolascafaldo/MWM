@@ -47,6 +47,9 @@
 
 #include <xkbcommon/xkbcommon.h>
 
+#include "../common/modernwm-common.h"
+#include "../common/mwm_ipc_proto.h"
+
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
 
 #define MMENU_W 460
@@ -316,175 +319,8 @@ static void load_config(MmenuApp *app) {
   if (!app->has_bb) app->border_b = app->sec;
 }
 
-static bool is_owned_ipc_socket(const char *path) {
-  if (!path || !path[0]) return false;
-  struct stat st;
-  if (lstat(path, &st) != 0) return false;
-  return S_ISSOCK(st.st_mode) && st.st_uid == getuid();
-}
-
-/* IPC session token (audit F4; see src/common/mwm_ipc_proto.h): the compositor
- * writes a 128-bit token 0600 next to the IPC socket
- * (modernwm-ipc-<pid>.token), or at $MODERNWM_IPC_TOKEN_FILE. Fail closed if
- * the file is missing, is not a private regular file owned by us, or does not
- * contain exactly 32 hex chars. */
-static bool ipc_load_token(const char *sock, char *out, size_t cap) {
-  if (!sock || !out || cap < 33) return false;
-  char path[512];
-  const char *ov = getenv("MODERNWM_IPC_TOKEN_FILE");
-  if (ov && ov[0]) {
-    if (strlen(ov) >= sizeof(path)) return false;
-    memcpy(path, ov, strlen(ov) + 1);
-  } else {
-    size_t slen = strlen(sock);
-    size_t base = slen;
-    if (slen > 5 && strcmp(sock + slen - 5, ".sock") == 0) base = slen - 5;
-    if (base + 7 > sizeof(path)) return false;
-    memcpy(path, sock, base);
-    memcpy(path + base, ".token", 7);
-  }
-  struct stat st;
-  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-      (st.st_mode & 0077) != 0) return false;
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  char buf[80];
-  ssize_t n = read(fd, buf, sizeof(buf) - 1);
-  close(fd);
-  if (n <= 0) return false;
-  buf[n] = '\0';
-  size_t len = (size_t)n;
-  while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
-                     buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
-    buf[--len] = '\0';
-  }
-  if (len != 32) return false;
-  for (size_t i = 0; i < 32; i++) {
-    char c = buf[i];
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-      return false;
-    }
-  }
-  memcpy(out, buf, 33);
-  return true;
-}
-
-/* A candidate socket must be UID-owned AND accept a real connect(); a stale
-   socket from a dead compositor would otherwise break all menu actions. */
-static bool ipc_socket_live(const char *path) {
-  if (!is_owned_ipc_socket(path)) return false;
-  if (strlen(path) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return false;
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return false;
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  snprintf(addr.sun_path, sizeof(addr.sun_path), "%.107s", path);
-  bool ok = (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
-  close(fd);
-  return ok;
-}
-
-static bool find_ipc_socket(char *out, size_t cap) {
-  const char *env = getenv("MODERNWM_IPC_SOCK");
-  if (env && env[0] && ipc_socket_live(env)) {
-    safe_copy(out, cap, env);
-    return true;
-  }
-  /* no /tmp fallback: only the per-user XDG runtime directory is trusted */
-  const char *rt = getenv("XDG_RUNTIME_DIR");
-  if (!rt || !rt[0]) return false;
-  DIR *d = opendir(rt);
-  if (!d) return false;
-  struct dirent *ent;
-  bool ok = false;
-  while ((ent = readdir(d)) != NULL) {
-    if (strncmp(ent->d_name, "modernwm-ipc-", 13) == 0 &&
-        strstr(ent->d_name, ".sock")) {
-      size_t rlen = strlen(rt);
-      size_t nlen = strlen(ent->d_name);
-      if (rlen + 1 + nlen < cap) {
-        char cand[512];
-        if (rlen + 1 + nlen < sizeof(cand)) {
-          memcpy(cand, rt, rlen);
-          cand[rlen] = '/';
-          memcpy(cand + rlen + 1, ent->d_name, nlen + 1);
-          if (ipc_socket_live(cand)) {
-            safe_copy(out, cap, cand);
-            ok = true;
-            break;
-          }
-        }
-      }
-    }
-  }
-  closedir(d);
-  return ok;
-}
-
-static int64_t mmenu_monotonic_ms(void) {
-  struct timespec ts;
-  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-  return (int64_t)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-}
-
-static bool ipc_cmd(const char *cmd, char *reply, size_t cap) {
-  if (reply && cap > 0) reply[0] = '\0';
-  char sock[512];
-  if (!find_ipc_socket(sock, sizeof(sock))) return false;
-  char token[33];
-  if (!ipc_load_token(sock, token, sizeof(token))) return false;
-  if (strlen(sock) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return false;
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return false;
-  struct timeval tv = {.tv_sec = 0, .tv_usec = 300000};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  snprintf(addr.sun_path, sizeof(addr.sun_path), "%.107s", sock);
-  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-    close(fd);
-    return false;
-  }
-  char req[320];
-  int rlen = snprintf(req, sizeof(req), "MWM1 %s %s\n", token, cmd);
-  if (rlen <= 0 || (size_t)rlen >= sizeof(req)) {
-    close(fd);
-    return false;
-  }
-  ssize_t wn = send(fd, req, (size_t)rlen, MSG_NOSIGNAL);
-  if (wn < 0) {
-    close(fd);
-    return false;
-  }
-  if (reply && cap > 1) {
-    /* Overall 300 ms read deadline (not per-recv): a peer dripping one byte
-     * every <300 ms must not stall us indefinitely. Re-arm SO_RCVTIMEO with
-     * the remaining budget before each recv. */
-    size_t off = 0;
-    int64_t deadline = mmenu_monotonic_ms() + 300;
-    while (off + 1 < cap) {
-      int64_t rem = deadline - mmenu_monotonic_ms();
-      if (rem <= 0) break;
-      struct timeval rtv = {.tv_sec = (time_t)(rem / 1000),
-                            .tv_usec = (suseconds_t)((rem % 1000) * 1000)};
-      (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-      ssize_t rn = recv(fd, reply + off, cap - 1 - off, 0);
-      if (rn <= 0) break;
-      off += (size_t)rn;
-    }
-    reply[off] = '\0';
-  }
-  close(fd);
-  return true;
-}
-
-/* ---- Minimal JSON string/object-aware scanning (handles \\", \\\\, \\uXXXX, braces) ---- */
-
+/* p at opening quote; return pointer to closing quote (or NUL) */
 static const char *json_skip_string(const char *p) {
-  /* p at opening quote; return pointer to closing quote (or NUL) */
   if (*p == '"') p++;
   while (*p) {
     if (*p == '\\') { if (p[1]) p += 2; else return p; }
@@ -629,7 +465,7 @@ static bool json_get_string(const char *obj, const char *end, const char *key, c
 
 static void fetch_workspaces(MmenuApp *app) {
   char buf[8192];
-  if (!ipc_cmd("get_workspaces", buf, sizeof(buf))) return;
+  if (mwm_ipc_send_request("get_workspaces", buf, sizeof(buf)) != MWM_OK) return;
   app->ws_count = 0;
 
   /* locate "workspaces" array (or accept a bare top-level array) */
@@ -839,7 +675,7 @@ static bool ipc_exec_or_fallback(char *const exec_argv[]) {
    * by build_ipc_exec_cmd(), so $HOME/$TERMINAL values cannot break out
    * into shell syntax (audit F4). */
   if (build_ipc_exec_cmd(cmd, sizeof(cmd), exec_argv) &&
-      ipc_cmd(cmd, reply, sizeof(reply))) {
+      mwm_ipc_send_request(cmd, reply, sizeof(reply)) == MWM_OK) {
     if (strstr(reply, "\"ok\":true") != NULL || strstr(reply, "\"ok\": true") != NULL)
       return true;
   }
@@ -938,19 +774,19 @@ static void execute_zone(MmenuApp *app, const MmenuZone *z) {
     break;
   }
   case MMENU_ACT_CYCLE_LAYOUT:
-    ipc_cmd("cycle_layout", NULL, 0);
+    mwm_ipc_send_request("cycle_layout", NULL, 0);
     break;
   case MMENU_ACT_RELOAD:
-    ipc_cmd("reload", NULL, 0);
+    mwm_ipc_send_request("reload", NULL, 0);
     break;
   case MMENU_ACT_SWITCH_WS: {
     char cmd[48];
     snprintf(cmd, sizeof(cmd), "switch_workspace %d", z->arg);
-    ipc_cmd(cmd, NULL, 0);
+    mwm_ipc_send_request(cmd, NULL, 0);
     break;
   }
   case MMENU_ACT_EXIT:
-    ipc_cmd("exit", NULL, 0);
+    mwm_ipc_send_request("exit", NULL, 0);
     break;
   default:
     break;

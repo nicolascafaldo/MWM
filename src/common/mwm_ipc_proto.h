@@ -105,6 +105,32 @@ MwmErr mwm_ipc_token_file_for_socket(const char *sock_path, char *out, size_t ca
  * leaves the buffer untouched on any mismatch/malformed input. */
 MwmErr mwm_ipc_verify_authed_request(char *buf, size_t *len_io, const char *expected_token);
 
+/* -----------------------------------------------------------------------
+ * Client-side IPC helpers (audit F4).
+ *
+ * Centralize token loading, socket discovery, and request transmission
+ * that were previously copy-pasted into every helper client. Fail closed
+ * on any error; never fall back to world-writable paths.
+ * ----------------------------------------------------------------------- */
+
+/* Find the compositor IPC socket: $MODERNWM_IPC_SOCK if it is a live,
+ * UID-owned socket, otherwise scan XDG_RUNTIME_DIR for modernwm-ipc-*.sock
+ * entries owned by us that accept connect(). Returns MWM_ERR_NOT_FOUND if
+ * no live socket exists. */
+MwmErr mwm_ipc_find_socket(char *out, size_t cap);
+
+/* Load the session token for a socket path: $MODERNWM_IPC_TOKEN_FILE if set,
+ * otherwise the socket path with its ".sock" suffix replaced by ".token".
+ * Validates the file is a 0600 regular file owned by geteuid() containing
+ * exactly 32 lowercase hex chars. Copies 33 bytes (incl. NUL) to out. */
+MwmErr mwm_ipc_load_token(const char *sock, char *out, size_t cap);
+
+/* Send a single IPC request line "MWM1 <token> <cmd>\n" to the compositor
+ * and read the reply line. On success reply is NUL-terminated and MWM_OK
+ * is returned. Uses a 300 ms overall read deadline (re-armed before each
+ * recv) so a slow-dripping peer cannot stall indefinitely. */
+MwmErr mwm_ipc_send_request(const char *cmd, char *reply, size_t reply_cap);
+
 #ifdef __cplusplus
 }
 #endif

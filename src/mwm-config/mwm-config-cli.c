@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #include "modernwm-common.h"
+#include "mwm_ipc_proto.h"
 #include "mwm-config-cli.h"
 
 /*
@@ -1407,52 +1408,6 @@ const char *tui_scanned_wallpaper_path(int idx) {
   return g_scanned_wallpapers[idx];
 }
 
-/* IPC session token (audit F4; see src/common/mwm_ipc_proto.h): the compositor
- * writes a 128-bit token 0600 next to the IPC socket
- * (modernwm-ipc-<pid>.token), or at $MODERNWM_IPC_TOKEN_FILE. Fail closed if
- * the file is missing, is not a private regular file owned by us, or does not
- * contain exactly 32 hex chars. */
-static bool ipc_load_token(const char *sock, char *out, size_t cap) {
-  if (!sock || !out || cap < 33) return false;
-  char path[512];
-  const char *ov = getenv("MODERNWM_IPC_TOKEN_FILE");
-  if (ov && ov[0]) {
-    if (strlen(ov) >= sizeof(path)) return false;
-    memcpy(path, ov, strlen(ov) + 1);
-  } else {
-    size_t slen = strlen(sock);
-    size_t base = slen;
-    if (slen > 5 && strcmp(sock + slen - 5, ".sock") == 0) base = slen - 5;
-    if (base + 7 > sizeof(path)) return false;
-    memcpy(path, sock, base);
-    memcpy(path + base, ".token", 7);
-  }
-  struct stat st;
-  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-      (st.st_mode & 0077) != 0) return false;
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  char buf[80];
-  ssize_t n = read(fd, buf, sizeof(buf) - 1);
-  close(fd);
-  if (n <= 0) return false;
-  buf[n] = '\0';
-  size_t len = (size_t)n;
-  while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
-                     buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
-    buf[--len] = '\0';
-  }
-  if (len != 32) return false;
-  for (size_t i = 0; i < 32; i++) {
-    char c = buf[i];
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-      return false;
-    }
-  }
-  memcpy(out, buf, 33);
-  return true;
-}
-
 /* A wallpaper path is sent over one-line IPC inside double quotes, and
  * the compositor's quoted-path parser does no escape processing: reject
  * (never escape) control chars (incl. CR/LF, which would split the IPC
@@ -1466,92 +1421,13 @@ static bool wallpaper_path_ipc_safe(const char *path) {
 }
 
 static bool send_ipc_command(const char *cmd, char *reply, size_t reply_cap) {
+  if (!cmd || !cmd[0]) return false;
+  /* mwm_ipc_send_request rejects control bytes; fail closed on empty cmd. */
+  for (const unsigned char *p = (const unsigned char *)cmd; *p; p++) {
+    if (*p < 0x20u || *p == 0x7Fu) return false;
+  }
   if (reply && reply_cap > 0) reply[0] = '\0';
-  /* Line IPC: a CR/LF or other control byte in the command would split
-   * the request (or inject a second one). Refuse before connecting. */
-  if (cmd) {
-    for (const unsigned char *p = (const unsigned char *)cmd; *p; p++) {
-      if ((*p < 0x20u && *p != '\t') || *p == 0x7Fu) return false;
-    }
-  }
-  const char *env = getenv("MODERNWM_IPC_SOCK");
-  char sock_path[256] = "";
-  /* validate socket with lstat(): S_ISSOCK + st_uid==getuid(); no /tmp scan */
-  if (env && env[0]) {
-    struct stat stbuf;
-    if (lstat(env, &stbuf) == 0 && S_ISSOCK(stbuf.st_mode) && stbuf.st_uid == getuid() &&
-        strlen(env) < sizeof(sock_path)) {
-      safe_copy(sock_path, sizeof(sock_path), env);
-    }
-  }
-  if (!sock_path[0]) {
-    const char *rt = getenv("XDG_RUNTIME_DIR");
-    if (rt && rt[0]) {                          /* no world-writable /tmp fallback */
-      DIR *d = opendir(rt);
-      if (d) {
-        struct dirent *ent;
-        while ((ent = readdir(d)) != NULL) {
-          if (strncmp(ent->d_name, "modernwm-ipc-", 13) == 0 && strstr(ent->d_name, ".sock")) {
-            char cand[256];
-            int cn = snprintf(cand, sizeof(cand), "%.120s/%.120s", rt, ent->d_name);
-            if (cn <= 0 || (size_t)cn >= sizeof(cand)) continue;
-            struct stat stbuf;
-            if (lstat(cand, &stbuf) == 0 && S_ISSOCK(stbuf.st_mode) && stbuf.st_uid == getuid()) {
-              safe_copy(sock_path, sizeof(sock_path), cand);
-              break;
-            }
-          }
-        }
-        closedir(d);
-      }
-    }
-  }
-  if (!sock_path[0]) return false;
-  char token[33];
-  if (!ipc_load_token(sock_path, token, sizeof(token))) return false;
-  int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-  if (fd < 0) return false;
-  struct timeval tv = {.tv_sec = 0, .tv_usec = 250000};
-  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  if (strlen(sock_path) >= sizeof(addr.sun_path)) {
-    close(fd);
-    return false;
-  }
-  snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
-  bool ok = false;
-  if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-    char wire[832];
-    int nw_len = snprintf(wire, sizeof(wire), "MWM1 %s %s\n", token, cmd ? cmd : "");
-    if (nw_len > 0 && (size_t)nw_len < sizeof(wire)) {
-      ssize_t nw;
-      do {
-        nw = send(fd, wire, (size_t)nw_len, MSG_NOSIGNAL);
-      } while (nw < 0 && errno == EINTR);
-      if (nw == nw_len) {
-        ok = true;
-        if (reply && reply_cap > 1) {
-          struct pollfd pfd = {fd, POLLIN, 0};
-          int pr;
-          do {
-            pr = poll(&pfd, 1, 250);
-          } while (pr < 0 && errno == EINTR);
-          if (pr > 0 && (pfd.revents & POLLIN)) {
-            ssize_t nr;
-            do {
-              nr = read(fd, reply, reply_cap - 1);
-            } while (nr < 0 && errno == EINTR);
-            if (nr > 0) reply[nr] = '\0';
-          }
-        }
-      }
-    }
-  }
-  close(fd);
-  return ok;
+  return mwm_ipc_send_request(cmd, reply, reply_cap) == MWM_OK;
 }
 
 static bool send_ipc_reload(void) {
@@ -1603,7 +1479,6 @@ static int signal_compositor_usr2(void) {
       base = base ? base + 1 : exe;
       if (strcmp(base, "(deleted)") == 0) continue;
       if (strcmp(base, "modernwm-compositor") == 0 ||
-          strcmp(base, "mbar") == 0 ||
           strcmp(base, "mnotify") == 0) {
         if (kill(pid, SIGUSR2) == 0) sent++;
       }
@@ -1639,7 +1514,7 @@ int tui_find_tab_index(const char *name) {
   }
   if (ci_eq(name, "borders") || ci_eq(name, "fx")) return 1;
   if (ci_eq(name, "palette") || ci_eq(name, "theme")) return 3;
-  if (ci_eq(name, "bar") || ci_eq(name, "mbar")) return 4;
+  if (ci_eq(name, "bar")) return 4;
   if (ci_eq(name, "keys") || ci_eq(name, "binds")) return 5;
   if (ci_eq(name, "display") || ci_eq(name, "gpu")) return 6;
   if (ci_eq(name, "lock") || ci_eq(name, "idle") || ci_eq(name, "lockscreen") ||
@@ -1654,7 +1529,7 @@ bool tui_tab_name_valid(const char *name) {
     if (ci_eq(name, TABS[i]) || ci_eq(name, TAB_LABELS[i])) return true;
   if (ci_eq(name, "borders") || ci_eq(name, "fx")) return true;
   if (ci_eq(name, "palette") || ci_eq(name, "theme")) return true;
-  if (ci_eq(name, "bar") || ci_eq(name, "mbar")) return true;
+  if (ci_eq(name, "bar")) return true;
   if (ci_eq(name, "keys") || ci_eq(name, "binds")) return true;
   if (ci_eq(name, "display") || ci_eq(name, "gpu")) return true;
   if (ci_eq(name, "lock") || ci_eq(name, "idle") || ci_eq(name, "lockscreen") ||
@@ -2496,7 +2371,7 @@ static int build_tab_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     add_slider_dbl(arr, &cnt, col2_x1, y, col2_w2, "spiral_ratio (Fibonacci)", &s->spiral_ratio, 0.01, 0.35, 0.75, pal->panel_bg);
     y += 5;
   } else if (strcmp(tab, "status_bar") == 0) {
-    add_title(arr, &cnt, &y, pad, cw, "[status_bar] mbar, Built-in Bar & System Menu",
+    add_title(arr, &cnt, &y, pad, cw, "[status_bar] Built-in Bar & System Menu",
               "Toggle bar visibility, floating vs docked edge, live telemetry modules, and Start Menu backend.");
     add_toggle_card(arr, &cnt, pad, y, col2_w, "enabled", &s->bar_enabled, pal->panel_bg);
     add_toggle_card(arr, &cnt, col2_x1, y, col2_w2, "floating (gap & radius)", &s->bar_floating, pal->panel_bg);
@@ -3556,7 +3431,7 @@ static int find_spatial_next(const Widget *widgets, const int *focusables,
   return best >= 0 ? best : cur_fi;
 }
 
-static int handle_wallpaper_cli(int argc, char **argv) {
+int handle_wallpaper_cli(int argc, char **argv) {
   modernwm_get_config_dir(g_config_dir, sizeof(g_config_dir));
   modernwm_get_config_path(g_config_path, sizeof(g_config_path));
 
@@ -3697,6 +3572,7 @@ static int handle_wallpaper_cli(int argc, char **argv) {
   return rc;
 }
 
+#ifndef MWM_CONFIG_GUI_MAIN
 int main(int argc, char **argv) {
   modernwm_migrate_legacy_config_if_needed();
 
@@ -4349,6 +4225,7 @@ int main(int argc, char **argv) {
 
   return 0;
 }
+#endif /* !MWM_CONFIG_GUI_MAIN */
 
 /* ---- shared const tables (single definition; declared extern in header) ---- */
 const TuiPalette PALETTES[] = {

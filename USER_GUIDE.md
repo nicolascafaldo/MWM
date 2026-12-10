@@ -35,7 +35,7 @@ clipboard = "isolated"
 - **Ephemeral** (amber-gold border & `S:` bar badge): isolated user/mount/IPC/UTS (+ optional network) namespaces, Landlock filesystem allowlist, private vault `$HOME` & `/tmp` wiped automatically when the last window closes.
 - **Persistent** (jade-emerald border & `S:` bar badge): same kernel isolation backed by a per-workspace persistent vault under `~/.local/state/modernwm/sandboxes/vaults/ws-N/`.
 
-## Status Bar (`mbar`)
+## Built-in Status Bar (HUD)
 
 Toggle bar widgets in `~/.config/modernwm/modernwm.config` under `[status_bar]` (`show_workspaces`, `show_clock`, `show_volume`, `show_media`, ...), then reload with `Alt+R` (or `SIGUSR2`).
 
@@ -73,7 +73,7 @@ MWM1 <token> <request>\n
 ```
 
 Requests without a valid prefix are rejected (connection closed, nothing
-dispatched). In-tree clients (`mbar`, `mmenu`, `mclip`, `mshot`,
+dispatched). In-tree clients (`mmenu`, `mclip`, `mshot`,
 `modernwm-launcher`, `mwm-config-cli`) read the token automatically and fail
 closed if it cannot be read. External scripts that talk to the socket directly
 must do the same, e.g.:

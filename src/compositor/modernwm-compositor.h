@@ -210,10 +210,13 @@ struct modernwm_sys_metrics {
   int vol_pct;
   bool vol_muted;
   bool has_vol;
+  char media_title[64];
+  bool media_playing;
   double uptime_sec;
   char clock_str[16];
   long long last_poll_ms;
   long long last_vol_poll_ms;
+  long long last_media_poll_ms;
   long long last_gpu_poll_ms;
   long long last_net_probe_ms;
   unsigned long long gpu_sclk_min_hz;
@@ -686,6 +689,7 @@ struct modernwm_server {
   bool status_bar_show_network;
   bool status_bar_show_bluetooth;
   bool status_bar_show_volume;
+  bool status_bar_show_media;
 
   /* Window Decorations & Per-App Rules ([decoration]) */
   int deco_rounding;

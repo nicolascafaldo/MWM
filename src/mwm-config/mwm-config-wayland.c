@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -1487,7 +1488,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 54 + 10;
   } else if (strcmp(tab, "status_bar") == 0) {
     gw_title(arr, &cnt, &y, pad, cw, "Status Bar & Plugins",
-             "Configure mbar visibility, floating edge style, live hardware modules, and Start Menu.");
+             "Configure built-in bar visibility, floating edge style, live hardware modules, and Start Menu.");
     gw_toggle(arr, &cnt, pad, y, col2_w, "Status Bar Enabled", &s->bar_enabled, pal->panel_bg, true);
     gw_toggle(arr, &cnt, col2_x1, y, col2_w2, "Floating Bar", &s->bar_floating, pal->panel_bg, true);
     y += 36 + gap;
@@ -4312,3 +4313,85 @@ cleanup:
 
   return rc;
 }
+
+/* ---------- Primary GUI entry point (active when built with MWM_CONFIG_GUI_MAIN) ---------- */
+
+#if defined(MWM_CONFIG_GUI_MAIN)
+int main(int argc, char **argv) {
+  modernwm_migrate_legacy_config_if_needed();
+
+  bool force_cli = false;
+  int initial_tab = 0;
+
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--cli") == 0 || strcmp(argv[i], "--terminal") == 0 ||
+        strcmp(argv[i], "-t") == 0) {
+      force_cli = true;
+    } else if (strcmp(argv[i], "--tab") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "mwm-config-cli: --tab requires a tab name\n");
+        return 2;
+      }
+      const char *tabname = argv[++i];
+      if (!tui_tab_name_valid(tabname)) {
+        fprintf(stderr, "mwm-config-cli: unknown tab '%s'\n", tabname);
+        return 2;
+      }
+      initial_tab = tui_find_tab_index(tabname);
+    } else if (strcmp(argv[i], "--wallpaper-picker") == 0 ||
+               strcmp(argv[i], "--wallpaper") == 0) {
+      initial_tab = tui_find_tab_index("wallpaper");
+    } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
+      printf("mwm-config-cli %s (ModernWM Configuration)\n", MODERNWM_VERSION);
+      return 0;
+    } else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+      printf("Usage: mwm-config-cli [OPTIONS]\n"
+             "  (default)                             Opens native Wayland ModernWM Configuration GUI\n"
+             "  --tab <name>                          Open directly on tab (wallpaper|decoration|tiling|colors|status_bar|keybinds|session|renderer|lock_idle)\n"
+             "  --wallpaper-picker                    Open directly on the built-in Wallpaper Picker tab\n"
+             "  --cli                                 Force terminal TUI mode (GUI build: not available)\n"
+             "  --set-wallpaper <path|none> [mode]    Set built-in wallpaper (modes: fill|fit|stretch|center|tile|solid)\n"
+             "  --wallpaper-mode <mode>               Set wallpaper scaling mode\n"
+             "  --wallpaper-color <#RRGGBB|none>      Set solid/letterbox background hex color\n"
+             "  --get-wallpaper                       Print active wallpaper configuration JSON\n"
+             "  --list-wallpapers                     Scan ~/Pictures and /usr/share/backgrounds for wallpapers\n");
+      return 0;
+    } else if (strcmp(argv[i], "--set-wallpaper") == 0 ||
+               strcmp(argv[i], "--wallpaper-mode") == 0 ||
+               strcmp(argv[i], "--wallpaper-color") == 0 ||
+               strcmp(argv[i], "--get-wallpaper") == 0 ||
+               strcmp(argv[i], "--list-wallpapers") == 0) {
+      return handle_wallpaper_cli(argc - i, argv + i);
+    } else {
+      fprintf(stderr, "mwm-config-cli: unknown argument '%s'\n", argv[i]);
+      return 2;
+    }
+  }
+
+  char config_dir[PATH_MAX] = "";
+  char config_path[PATH_MAX] = "";
+  modernwm_get_config_dir(config_dir, sizeof(config_dir));
+  modernwm_get_config_path(config_path, sizeof(config_path));
+
+  ModernwmConfigState state;
+  bool existed = tui_load_config(&state, config_path);
+
+  if (force_cli) {
+    fprintf(stderr,
+            "mwm-config-cli: terminal TUI is not built into the GUI entry point.\n"
+            "  Build the terminal variant with:  make config-cli MWM_CONFIG_GUI_MAIN=\n");
+    return 2;
+  }
+
+  const char *wdisp = getenv("WAYLAND_DISPLAY");
+  if (!wdisp || !wdisp[0]) {
+    fprintf(stderr,
+            "mwm-config-cli: no Wayland display (WAYLAND_DISPLAY unset).\n"
+            "  Start ModernWM/Wayland, or build the terminal variant:\n"
+            "  make config-cli MWM_CONFIG_GUI_MAIN=\n");
+    return 1;
+  }
+
+  return tui_run_wayland_gui(&state, existed, config_dir, config_path, initial_tab);
+}
+#endif /* MWM_CONFIG_GUI_MAIN */

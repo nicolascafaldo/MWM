@@ -20,6 +20,7 @@
 #endif
 
 #include "../common/modernwm-common.h"
+#include "../common/mwm_ipc_proto.h"
 #include "wlr-data-control-unstable-v1-client-protocol.h"
 
 #include <errno.h>
@@ -90,104 +91,10 @@ typedef struct {
   MclipHistory hist;
 } MclipApp;
 
-/* IPC session token (audit F4; see src/common/mwm_ipc_proto.h): the compositor
- * writes a 128-bit token 0600 next to the IPC socket
- * (modernwm-ipc-<pid>.token), or at $MODERNWM_IPC_TOKEN_FILE. Fail closed if
- * the file is missing, is not a private regular file owned by us, or does not
- * contain exactly 32 hex chars. */
-static bool ipc_load_token(const char *sock, char *out, size_t cap) {
-  if (!sock || !out || cap < 33) return false;
-  char path[512];
-  const char *ov = getenv("MODERNWM_IPC_TOKEN_FILE");
-  if (ov && ov[0]) {
-    if (strlen(ov) >= sizeof(path)) return false;
-    memcpy(path, ov, strlen(ov) + 1);
-  } else {
-    size_t slen = strlen(sock);
-    size_t base = slen;
-    if (slen > 5 && strcmp(sock + slen - 5, ".sock") == 0) base = slen - 5;
-    if (base + 7 > sizeof(path)) return false;
-    memcpy(path, sock, base);
-    memcpy(path + base, ".token", 7);
-  }
-  struct stat st;
-  if (lstat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-      (st.st_mode & 0077) != 0) return false;
-  int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  char buf[80];
-  ssize_t n = read(fd, buf, sizeof(buf) - 1);
-  close(fd);
-  if (n <= 0) return false;
-  buf[n] = '\0';
-  size_t len = (size_t)n;
-  while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' ||
-                     buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
-    buf[--len] = '\0';
-  }
-  if (len != 32) return false;
-  for (size_t i = 0; i < 32; i++) {
-    char c = buf[i];
-    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) {
-      return false;
-    }
-  }
-  memcpy(out, buf, 33);
-  return true;
-}
-
 static bool ipc_query(const char *cmd, char *out, size_t cap) {
   if (!out || cap == 0) return false;
   out[0] = '\0';
-  const char *sock = getenv("MODERNWM_IPC_SOCK");
-  if (!sock || !sock[0]) return false;
-  /* verify socket type + UID ownership before connect() */
-  struct stat sst;
-  if (lstat(sock, &sst) != 0 || !S_ISSOCK(sst.st_mode) || sst.st_uid != getuid()) return false;
-  char token[33];
-  if (!ipc_load_token(sock, token, sizeof(token))) return false;
-  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd < 0) return false;
-  struct timeval tv = {.tv_sec = 0, .tv_usec = 300000};
-  (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-  struct sockaddr_un addr;
-  memset(&addr, 0, sizeof(addr));
-  addr.sun_family = AF_UNIX;
-  if (strlen(sock) >= sizeof(addr.sun_path) ||
-      (snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock),
-       connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0)) {
-    close(fd);
-    return false;
-  }
-
-  char req[320];
-  int nw = snprintf(req, sizeof(req), "MWM1 %s %s\n", token, cmd);
-  if (nw <= 0 || (size_t)nw >= sizeof(req) || send(fd, req, (size_t)nw, MSG_NOSIGNAL) != nw) {
-    close(fd);
-    return false;
-  }
-
-  /* Overall 300 ms read deadline (not per-recv): a peer dripping one byte
-   * every <300 ms must not stall us indefinitely. Re-arm SO_RCVTIMEO with
-   * the remaining budget before each recv. */
-  size_t total = 0;
-  int64_t deadline = monotonic_ms() + 300;
-  while (total + 1 < cap) {
-    int64_t rem = deadline - monotonic_ms();
-    if (rem <= 0) break;
-    struct timeval rtv = {.tv_sec = (time_t)(rem / 1000),
-                          .tv_usec = (suseconds_t)((rem % 1000) * 1000)};
-    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-    ssize_t n = recv(fd, out + total, cap - 1 - total, 0);
-    if (n > 0) total += (size_t)n;
-    else if (n < 0 && errno == EINTR) continue;
-    else break;
-  }
-  out[total] = '\0';
-  close(fd);
-  return total > 0;
+  return mwm_ipc_send_request(cmd, out, cap) == MWM_OK;
 }
 
 /* return pointer past a JSON string (opening quote at s), honoring backslash escapes */
@@ -223,7 +130,7 @@ static bool active_workspace_clipboard_is_isolated(void) {
   const char *p = buf;
   const char *end_all = buf + strlen(buf);
   /* Server wraps the list in {"workspaces":[...]}; seek the array inside the
-   * outer object (mirror mbar's parse_ipc_workspaces). Scanning from the
+   * outer object. Scanning from the
    * first '{' would match the whole outer object and conflate every
    * workspace's active/sandbox flags into one blob. */
   if (*p == '{') {

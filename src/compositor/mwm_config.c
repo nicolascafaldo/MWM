@@ -712,6 +712,7 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
   server->status_bar_show_network = false;
   server->status_bar_show_bluetooth = false;
   server->status_bar_show_volume = false;
+  server->status_bar_show_media = true;
   if (!server->renderer_backend[0]) {
     snprintf(server->renderer_backend, sizeof(server->renderer_backend), "auto");
   }
@@ -787,7 +788,8 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
         "show_battery = false\n"
         "show_network = false\n"
         "show_bluetooth = false\n"
-        "show_volume = false\n\n"
+        "show_volume = false\n"
+        "show_media = true\n\n"
         "[menu]\n"
         "# System menu: mmenu (layer-shell system menu), xp-tray, launcher, terminal, or custom command\n"
         "command = \"mmenu\"\n\n"
@@ -1145,6 +1147,7 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
         else if (strcmp(key, "show_network") == 0) server->status_bar_show_network = is_true;
         else if (strcmp(key, "show_bluetooth") == 0) server->status_bar_show_bluetooth = is_true;
         else if (strcmp(key, "show_volume") == 0) server->status_bar_show_volume = is_true;
+        else if (strcmp(key, "show_media") == 0) server->status_bar_show_media = is_true;
         continue;
       }
 

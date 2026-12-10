@@ -1942,6 +1942,7 @@ struct hud_layout {
   int right_bound;
   int clock_x, clock_w;
   int tui_x, tui_w;
+  int media_x, media_w;
   int bat_x, bat_w;
   int vol_x, vol_w;
   int bt_x, bt_w;
@@ -1950,6 +1951,7 @@ struct hud_layout {
   int sys_x, sys_w;
 
   char clock_lbl[20];
+  char media_lbl[80];
   char bat_lbl[20];
   char vol_lbl[20];
   char bt_lbl[16];
@@ -1981,6 +1983,23 @@ static void compute_hud_layout(struct modernwm_server *server, int out_w,
     rx -= l->clock_w;
     l->clock_x = rx;
     rx -= 6;
+  }
+
+  if (server->status_bar_show_media) {
+    if (server->metrics.media_title[0]) {
+      snprintf(l->media_lbl, sizeof(l->media_lbl), "%s %.28s",
+               server->metrics.media_playing ? "▶" : "❚❚", server->metrics.media_title);
+    } else {
+      snprintf(l->media_lbl, sizeof(l->media_lbl), "No media playing");
+    }
+    l->media_w = text_width_px(l->media_lbl, 1) + 26;
+    if (rx - l->media_w > 300) {
+      rx -= l->media_w;
+      l->media_x = rx;
+      rx -= 6;
+    } else {
+      l->media_w = 0;
+    }
   }
 
   if (server->status_bar_show_cfg) {
@@ -2411,6 +2430,22 @@ void modernwm_render_hud_frame(struct modernwm_server *server, int out_w) {
                      ICON_TUI, c_sec, c_accent, 0.98, true);
     draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT, l.tui_x + 22, ico_cy, "CFG", 1,
                         c_sec, 0.96, false, false, true, true, true);
+  }
+  if (l.media_w > 0) {
+    bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_MEDIA);
+    bool has_track = server->metrics.media_title[0] != '\0';
+    uint32_t mcol = (has_track && server->metrics.media_playing) ? c_accent : c_muted;
+    draw_styled_rounded_rect(px, bar_w, MODERNWM_HUD_HEIGHT,
+                             l.media_x, sy_pill, l.media_w, 24, pill_r,
+                             hov ? mix_argb(c_panel, mcol, 0.16) : mod_idle_fill,
+                             hov ? 0.84 : 0.58, 1,
+                             bstyle, hov,
+                             hov ? mcol : inact_col_a,
+                             hov ? bar_col_b : inact_col_b,
+                             hov ? 0.88 : 0.38, true);
+    draw_text_vcentered(px, bar_w, MODERNWM_HUD_HEIGHT,
+                        l.media_x + l.media_w / 2, ico_cy, l.media_lbl, 1,
+                        mcol, 0.94, false, true, true, true, true);
   }
   if (l.clock_w > 0) {
     bool hov = (server->hud_hover_action == MODERNWM_HUD_ACT_CLOCK || server->clock_popup_pinned);
@@ -2972,6 +3007,10 @@ bool modernwm_hud_hit_test(struct modernwm_server *server, int out_w, int out_h,
   }
   if (l.tui_w > 0 && lx >= l.tui_x && lx <= l.tui_x + l.tui_w) {
     *out_action = MODERNWM_HUD_ACT_TUI;
+    return true;
+  }
+  if (l.media_w > 0 && lx >= l.media_x && lx <= l.media_x + l.media_w) {
+    *out_action = MODERNWM_HUD_ACT_MEDIA;
     return true;
   }
   if (l.clock_w > 0 && lx >= l.clock_x && lx <= l.clock_x + l.clock_w) {

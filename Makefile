@@ -41,22 +41,24 @@ COMP_SRC := \
 	$(COMMON_SRC)
 
 LAUNCHER_BIN := build/modernwm-launcher
-LAUNCHER_SRC := src/launcher/modernwm-launcher.c
-MBAR_BIN     := build/mbar
-MBAR_SRC     := src/mbar/mbar.c src/common/modernwm-common.c src/common/mwm_backlight.c src/common/mwm_mpris.c
+LAUNCHER_SRC := src/launcher/modernwm-launcher.c src/common/modernwm-common.c src/common/mwm_ipc_proto.c
 MMENU_BIN    := build/mmenu
-MMENU_SRC    := src/mmenu/mmenu.c
+MMENU_SRC    := src/mmenu/mmenu.c src/common/modernwm-common.c src/common/mwm_ipc_proto.c
 MLOCK_BIN    := build/mlock
 MLOCK_SRC    := src/mlock/mlock.c src/common/modernwm-common.c src/common/modernwm-img.c src/waykey/waykey_common.c
 MNOTIFY_BIN  := build/mnotify
 MNOTIFY_SRC  := src/mnotify/mnotify.c src/common/modernwm-common.c
 CFG_BIN      := build/mwm-config-cli
-CFG_SRC      := src/mwm-config/mwm-config-cli.c src/common/modernwm-common.c
+CFG_SRC      := src/mwm-config/mwm-config-cli.c src/common/modernwm-common.c src/common/mwm_ipc_proto.c
 CFG_GUI_SRC  := src/mwm-config/mwm-config-wayland.c src/common/modernwm-img.c
+# mwm-config-cli entry point: GUI primary by default (MWM_CONFIG_GUI_MAIN=1).
+# Set MWM_CONFIG_GUI_MAIN= (empty) to build the terminal CLI/TUI entry point instead.
+# Both entry points link into one build/mwm-config-cli binary (exactly one main()).
+MWM_CONFIG_GUI_MAIN ?= 1
 MSHOT_BIN    := build/mshot
-MSHOT_SRC    := src/mshot/mshot.c src/common/modernwm-common.c
+MSHOT_SRC    := src/mshot/mshot.c src/common/modernwm-common.c src/common/mwm_ipc_proto.c
 MCLIP_BIN    := build/mclip
-MCLIP_SRC    := src/mclip/mclip.c src/common/modernwm-common.c
+MCLIP_SRC    := src/mclip/mclip.c src/common/modernwm-common.c src/common/mwm_ipc_proto.c
 MSANDBOX_BIN := build/msandbox
 MSANDBOX_SRC := src/msandbox/msandbox.c src/common/mwm_sandbox_policy.c src/common/modernwm-common.c
 WAYKEYD_BIN  := build/waykeyd
@@ -148,7 +150,7 @@ $(DATACTRL_PROTO_C):
 	@test -f "$(DATACTRL_XML)" || { echo "[modernwm:error] wlr-data-control-unstable-v1.xml not found."; exit 1; }
 	@t="$@.tmp.$$$$"; "$(WAYLAND_SCANNER)" private-code "$(DATACTRL_XML)" "$$t" && mv -f "$$t" "$@"
 
-.PHONY: all build native compositor launcher mbar mmenu mlock mnotify mshot mclip msandbox waykeyd waykey-cli pam-waykey waykey config-cli tui deps build-check \
+.PHONY: all build native compositor launcher mmenu mlock mnotify mshot mclip msandbox waykeyd waykey-cli pam-waykey waykey config-cli tui deps build-check \
         install install-native uninstall clean-install fresh \
         run config-run tui-run test mutate tarball rpm clean help
 
@@ -161,7 +163,6 @@ help:
 	@echo "Packages / Modules:"
 	@echo "  modernwm-main (v0.1.0)       Native Wayland compositor + wallpaper, backlight, MPRIS & idle engine (build/modernwm-compositor)"
 	@echo "  modernwm-launcher (v0.1.0)   CLI fuzzy app launcher (build/modernwm-launcher)"
-	@echo "  mwm-bar (v0.1.0)             Layer-shell status bar & tray (build/mbar)"
 	@echo "  mwm-menu (v0.1.0)            Layer-shell system menu (build/mmenu)"
 	@echo "  mlock (v0.1.0)               Native ext-session-lock-v1 + PAM screen locker (build/mlock)"
 	@echo "  mnotify (v0.1.0)             Native Wayland layer-shell + sd-bus notification daemon & --send CLI (build/mnotify)"
@@ -169,7 +170,8 @@ help:
 	@echo "  mclip (v0.1.0)               Native wlr-data-control clipboard daemon & history manager (build/mclip)"
 	@echo "  msandbox (v0.1.0)            Zero-dependency Linux namespaces + Landlock LSM workspace sandbox runner (build/msandbox)"
 	@echo "  waykey (v0.1.0)              Unified Polkit agent + Secret Service daemon, CLI & PAM module (build/waykeyd, build/waykey, build/pam_waykey.so)"
-	@echo "  mwm-config-cli (v0.1.0)      ModernWM Configuration Wayland GUI + terminal CLI + wallpaper setter (build/mwm-config-cli)"
+	@echo "  mwm-config-cli (v0.1.0)      ModernWM Configuration Wayland GUI (primary entry point) + terminal CLI + wallpaper setter (build/mwm-config-cli)"
+	@echo "                               GUI entry point by default (MWM_CONFIG_GUI_MAIN=1); terminal CLI/TUI via: make config-cli MWM_CONFIG_GUI_MAIN="
 	@echo ""
 	@echo "Targets:"
 	@echo "  make deps            Install minimal Fedora native OS packages (wlroots-devel, wayland-protocols, etc.)"
@@ -177,7 +179,6 @@ help:
 	@echo "  make native          Compile all native C11 binaries"
 	@echo "  make compositor      Compile only $(COMP_BIN)"
 	@echo "  make launcher        Compile only $(LAUNCHER_BIN)"
-	@echo "  make mbar            Compile only $(MBAR_BIN)"
 	@echo "  make mmenu           Compile only $(MMENU_BIN)"
 	@echo "  make mlock           Compile only $(MLOCK_BIN)"
 	@echo "  make mnotify         Compile only $(MNOTIFY_BIN)"
@@ -268,37 +269,6 @@ $(LAUNCHER_BIN): $(LAUNCHER_SRC)
 	mkdir -p build
 	@echo "[modernwm] Compiling CLI application launcher (modernwm-launcher)..."
 	"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -Isrc/compositor -o "$(LAUNCHER_BIN)" $(LAUNCHER_SRC) $(HARDEN_LDFLAGS) -lm
-
-mbar: $(MBAR_BIN)
-
-$(MBAR_BIN): $(MBAR_SRC) $(PROTO_C) $(LAYER_CLIENT_PROTO_H) $(LAYER_PROTO_C)
-	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
-	@command -v "$(PKG_CONFIG)" >/dev/null 2>&1 || { echo "[modernwm:error] $(PKG_CONFIG) not found. Run 'make deps' first."; exit 1; }
-	@command -v "$(WAYLAND_SCANNER)" >/dev/null 2>&1 || { echo "[modernwm:error] $(WAYLAND_SCANNER) not found. Run 'make deps' first."; exit 1; }
-	@if ! "$(PKG_CONFIG)" --exists wayland-client pangocairo cairo 2>/dev/null; then \
-		echo "[modernwm:error] wayland-client, pangocairo, and cairo are required for mbar. Run 'make deps' first."; \
-		exit 1; \
-	fi; \
-	PROTO_DIR="$$("$(PKG_CONFIG)" --variable=pkgdatadir wayland-protocols 2>/dev/null || true)"; \
-	XDG_XML="$$PROTO_DIR/stable/xdg-shell/xdg-shell.xml"; \
-	if [ ! -f "$$XDG_XML" ]; then \
-		echo "[modernwm:error] wayland-protocols xdg-shell.xml not found. Run 'make deps' first."; \
-		exit 1; \
-	fi; \
-	WLR_PROTO_DIR="$$("$(PKG_CONFIG)" --variable=pkgdatadir wlr-protocols 2>/dev/null || true)"; \
-	LAYER_XML="$$WLR_PROTO_DIR/unstable/wlr-layer-shell-unstable-v1.xml"; \
-	if [ ! -f "$$LAYER_XML" ]; then \
-		LAYER_XML="src/compositor/protocols/wlr-layer-shell-unstable-v1.xml"; \
-	fi; \
-	mkdir -p build; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo)"; \
-	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo) -lm"; \
-	if "$(PKG_CONFIG)" --exists libsystemd 2>/dev/null; then \
-		BUILD_CFLAGS="$$BUILD_CFLAGS -DMODERNWM_HAS_SYSTEMD=1 $$("$(PKG_CONFIG)" --cflags libsystemd)"; \
-		LIBS="$$LIBS $$("$(PKG_CONFIG)" --libs libsystemd)"; \
-	fi; \
-	echo "[modernwm] Compiling Wayland layer-shell status bar (mbar)..."; \
-	"$(CC)" $$BUILD_CFLAGS -o "$(MBAR_BIN)" $(MBAR_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
 
 mmenu: $(MMENU_BIN)
 
@@ -503,7 +473,7 @@ $(CFG_BIN): $(CFG_SRC) $(CFG_GUI_SRC)
 	   [ -f "$$XDG_XML" ] && \
 	   "$(PKG_CONFIG)" --exists wayland-client pangocairo cairo xkbcommon 2>/dev/null; then \
 		$(MAKE) "$(CLIENT_PROTO_H)" "$(PROTO_C)"; \
-		GUI_CFLAGS="-DMODERNWM_HAS_WAYLAND_GUI=1 -DMODERNWM_HAS_CAIRO_PANGO=1 -Isrc/compositor -Isrc/common -Isrc/mwm-config $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon)"; \
+		GUI_CFLAGS="-DMODERNWM_HAS_WAYLAND_GUI=1 -DMODERNWM_HAS_CAIRO_PANGO=1 $(if $(filter 1,$(MWM_CONFIG_GUI_MAIN)),-DMWM_CONFIG_GUI_MAIN=1) -Isrc/compositor -Isrc/common -Isrc/mwm-config $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon)"; \
 		GUI_LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo xkbcommon) -lm"; \
 		if "$(PKG_CONFIG)" --exists libjpeg 2>/dev/null; then \
 			GUI_CFLAGS="$$GUI_CFLAGS -DMODERNWM_HAS_LIBJPEG=1 $$("$(PKG_CONFIG)" --cflags libjpeg)"; \
@@ -518,7 +488,7 @@ $(CFG_BIN): $(CFG_SRC) $(CFG_GUI_SRC)
 
 tui: config-cli
 
-native: compositor launcher mbar mmenu mlock mnotify mshot mclip msandbox waykey config-cli
+native: compositor launcher mmenu mlock mnotify mshot mclip msandbox waykey config-cli
 	@mkdir -p build && touch build/.native-stamp
 
 build: native
@@ -529,7 +499,6 @@ deps:
 install-native: native
 	install -Dm755 "$(COMP_BIN)" "$(DESTDIR)$(PREFIX)/bin/modernwm-compositor"
 	install -Dm755 "$(LAUNCHER_BIN)" "$(DESTDIR)$(PREFIX)/bin/modernwm-launcher"
-	install -Dm755 "$(MBAR_BIN)" "$(DESTDIR)$(PREFIX)/bin/mbar"
 	install -Dm755 "$(MMENU_BIN)" "$(DESTDIR)$(PREFIX)/bin/mmenu"
 	install -Dm755 "$(MLOCK_BIN)" "$(DESTDIR)$(PREFIX)/bin/mlock"
 	install -Dm755 "$(MNOTIFY_BIN)" "$(DESTDIR)$(PREFIX)/bin/mnotify"
@@ -573,7 +542,6 @@ install-native: native
 			"$(PREFIX)/bin/modernwm" \
 			"$(PREFIX)/bin/modernwm-session" \
 			"$(PREFIX)/bin/modernwm-launcher" \
-			"$(PREFIX)/bin/mbar" \
 			"$(PREFIX)/bin/mmenu" \
 			"$(PREFIX)/bin/mlock" \
 			"$(PREFIX)/bin/mnotify" \
@@ -603,7 +571,6 @@ uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/modernwm"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/modernwm-session"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/modernwm-launcher"
-	rm -f "$(DESTDIR)$(PREFIX)/bin/mbar"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/mmenu"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/mlock"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/mnotify"

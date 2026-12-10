@@ -17,6 +17,7 @@ enum modernwm_hud_action {
   MODERNWM_HUD_ACT_BATTERY,
   MODERNWM_HUD_ACT_TUI,
   MODERNWM_HUD_ACT_CLOCK,
+  MODERNWM_HUD_ACT_MEDIA,
 };
 
 enum modernwm_xp_menu_action {

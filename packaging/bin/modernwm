@@ -85,10 +85,6 @@ while [ $# -gt 0 ]; do
       MODE="launcher"
       shift
       ;;
-    --bar)
-      MODE="bar"
-      shift
-      ;;
     --menu)
       MODE="menu"
       shift
@@ -220,7 +216,6 @@ Options:
       --config             Open ModernWM Configuration (mwm-config-cli)
       --cli                Force terminal TUI mode when launching --config
       --launcher           Open CLI Application Launcher (modernwm-launcher)
-      --bar                Launch standalone Wayland status bar (mbar)
       --menu               Launch standalone Wayland system menu (mmenu)
       --lock               Lock the current Wayland session (mlock)
       --notify [ARGS]      Run native Wayland notification daemon or --send CLI (mnotify)
@@ -514,8 +509,6 @@ elif [ "$MODE" = "wallpaper" ]; then
   run_helper_bin mwm-config-cli "${WP_ARGS[@]}"
 elif [ "$MODE" = "launcher" ]; then
   run_helper_bin modernwm-launcher
-elif [ "$MODE" = "bar" ]; then
-  run_helper_bin mbar
 elif [ "$MODE" = "menu" ]; then
   run_helper_bin mmenu
 elif [ "$MODE" = "lock" ]; then
