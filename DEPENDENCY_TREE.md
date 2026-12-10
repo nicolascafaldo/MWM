@@ -70,8 +70,8 @@ MWM/
 │   ├── mclip/mclip.c                # wlr-data-control clipboard daemon/history
 │   ├── msandbox/msandbox.c          # namespace + Landlock sandbox runner
 │   ├── mwm-config/
-│   │   ├── mwm-config-cli.{c,h}      # config CLI + shared config types
-│   │   └── mwm-config-wayland.c      # optional Wayland GUI configurator
+│   │   ├── mwm-config-engine.{c,h}   # shared config engine + types
+│   │   └── mwm-config-wayland.c      # Wayland GUI configurator (entry point)
 │   └── waykey/                     # Polkit agent + Secret Service suite
 │       ├── waykeyd.c               # daemon
 │       ├── waykey_common.{c,h}      # control socket, protocol, peer checks
@@ -110,7 +110,7 @@ all
         │   ├── waykeyd     ──► build/waykeyd
         │   ├── waykey-cli  ──► build/waykey
         │   └── pam-waykey  ──► build/pam_waykey.so
-        └── config-cli ──► build/mwm-config-cli   (alias: tui)
+        └── config-cli ──► build/mwm-config-cli
 ```
 
 ### Per-binary source dependencies
@@ -153,10 +153,9 @@ waykey (CLI)       ── waykey_cli.c + waykey_common.c + waykey_policy.c
 
 pam_waykey.so      ── pam_waykey.c + waykey_common.c        (shared object, links libpam)
 
-mwm-config-cli     ── mwm-config-cli.c + mwm-config-wayland.c + modernwm-common.c
-                   ── GUI path (if wayland-client + pangocairo + cairo + xkbcommon):
+mwm-config-cli     ── mwm-config-engine.c + mwm-config-wayland.c + modernwm-common.c
+                   ── requires wayland-client + pangocairo + cairo + xkbcommon:
                         adds modernwm-img.c + xdg-shell code
-                   ── otherwise: terminal-only fallback
 ```
 
 ### Generated protocol code

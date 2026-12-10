@@ -8,7 +8,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "mwm-config-cli.h"
+#include "mwm-config-engine.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -295,7 +295,7 @@ static void build_display_path(const char *path, char *out, size_t cap) {
       return;
     }
   }
-  tui_safe_copy(out, cap, path);
+  mwm_cfg_safe_copy(out, cap, path);
 }
 
 /* ---------- Shared Memory Buffer Management ---------- */
@@ -467,8 +467,8 @@ static void draw_box_card(cairo_t *cr, int x, int y, int w, int h, Rgb fill, Rgb
 static Rgb hsv_to_rgb_tui(double h_deg, double s, double v) {
   while (h_deg < 0.0) h_deg += 360.0;
   while (h_deg >= 360.0) h_deg -= 360.0;
-  s = tui_clamp_d(s, 0.0, 1.0);
-  v = tui_clamp_d(v, 0.0, 1.0);
+  s = mwm_cfg_clamp_d(s, 0.0, 1.0);
+  v = mwm_cfg_clamp_d(v, 0.0, 1.0);
   double c = v * s;
   double hp = h_deg / 60.0;
   double x = c * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
@@ -481,9 +481,9 @@ static Rgb hsv_to_rgb_tui(double h_deg, double s, double v) {
   else if (hp < 5.0) { r = x; b = c; }
   else { r = c; b = x; }
   Rgb out;
-  out.r = tui_clamp_i((int)lround((r + m) * 255.0), 0, 255);
-  out.g = tui_clamp_i((int)lround((g + m) * 255.0), 0, 255);
-  out.b = tui_clamp_i((int)lround((b + m) * 255.0), 0, 255);
+  out.r = mwm_cfg_clamp_i((int)lround((r + m) * 255.0), 0, 255);
+  out.g = mwm_cfg_clamp_i((int)lround((g + m) * 255.0), 0, 255);
+  out.b = mwm_cfg_clamp_i((int)lround((b + m) * 255.0), 0, 255);
   return out;
 }
 
@@ -551,9 +551,9 @@ static void draw_styled_box_card(cairo_t *cr, int x, int y, int w, int h,
   cairo_restore(cr);
 }
 
-static void draw_toggle_pill(cairo_t *cr, double x, double y, bool on, const TuiPalette *pal) {
+static void draw_toggle_pill(cairo_t *cr, double x, double y, bool on, const MwmPalette *pal) {
   double pw = 34.0, ph = 18.0, pr = 9.0;
-  Rgb track = on ? pal->accent : tui_mix_rgb(pal->border, pal->void_bg, 0.35);
+  Rgb track = on ? pal->accent : mwm_cfg_mix_rgb(pal->border, pal->void_bg, 0.35);
   fill_rounded_rect(cr, x, y, pw, ph, pr, track);
   if (!on) {
     stroke_rounded_box(cr, x, y, pw, ph, pr, pal->border, 1.0);
@@ -568,7 +568,7 @@ static void draw_toggle_pill(cairo_t *cr, double x, double y, bool on, const Tui
   cairo_restore(cr);
 }
 
-static void draw_modern_emblem(cairo_t *cr, double x, double y, double sz, const TuiPalette *pal) {
+static void draw_modern_emblem(cairo_t *cr, double x, double y, double sz, const MwmPalette *pal) {
   fill_rounded_rect(cr, x, y, sz, sz, 7.0, pal->surface_bg);
   cairo_save(cr);
   cairo_pattern_t *pat = cairo_pattern_create_linear(x, y, x + sz, y + sz);
@@ -615,7 +615,7 @@ static cairo_surface_t *get_wp_thumb(WaylandGui *app, int idx, const char *path)
     cairo_surface_destroy(slot->surf);
     slot->surf = NULL;
   }
-  tui_safe_copy(slot->path, sizeof(slot->path), path);
+  mwm_cfg_safe_copy(slot->path, sizeof(slot->path), path);
   slot->attempted = true;
 
   const int tw = 176, th = 104;
@@ -675,8 +675,8 @@ static void ensure_wheel_surface(WaylandGui *app) {
         row[x] = 0;
         continue;
       }
-      double alpha = (dist <= rad - 0.8) ? 1.0 : tui_clamp_d((rad + 0.8 - dist) / 1.6, 0.0, 1.0);
-      double sat = tui_clamp_d(dist / rad, 0.0, 1.0);
+      double alpha = (dist <= rad - 0.8) ? 1.0 : mwm_cfg_clamp_d((rad + 0.8 - dist) / 1.6, 0.0, 1.0);
+      double sat = mwm_cfg_clamp_d(dist / rad, 0.0, 1.0);
       double hue = atan2(dy, dx) * (180.0 / M_PI);
       if (hue < 0.0) hue += 360.0;
       Rgb c = hsv_to_rgb_tui(hue, sat, 1.0);
@@ -931,8 +931,8 @@ static void compute_geom(const WaylandGui *app, GuiGeom *g) {
 
   g->header_h = 52;
   g->footer_h = 28;
-  g->side_w = tui_clamp_i(w / 4, 152, 204);
-  if (w < 640) g->side_w = tui_clamp_i(w / 4, 142, 168);
+  g->side_w = mwm_cfg_clamp_i(w / 4, 152, 204);
+  if (w < 640) g->side_w = mwm_cfg_clamp_i(w / 4, 142, 168);
 
   g->body_y = g->header_h;
   g->body_h = h - g->header_h - g->footer_h;
@@ -980,8 +980,8 @@ static void gw_title(GuiWidget *arr, int *cnt, int *y_io, int x, int w,
   int h = subtitle ? 40 : 22;
   GuiWidget *wg = gw_add(arr, cnt, GW_LABEL, false, x, *y_io, w, h);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), title);
-  if (subtitle) tui_safe_copy(wg->sublabel, sizeof(wg->sublabel), subtitle);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), title);
+  if (subtitle) mwm_cfg_safe_copy(wg->sublabel, sizeof(wg->sublabel), subtitle);
   *y_io += h + 10;
 }
 
@@ -989,7 +989,7 @@ static void gw_toggle(GuiWidget *arr, int *cnt, int x, int y, int w,
                       const char *label, bool *bptr, Rgb bg, bool use_on_off) {
   GuiWidget *wg = gw_add(arr, cnt, GW_TOGGLE_CARD, true, x, y, w, 36);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->bptr = bptr;
   wg->card_bg = bg;
   wg->use_on_off = use_on_off;
@@ -1000,7 +1000,7 @@ static void gw_slider_i(GuiWidget *arr, int *cnt, int x, int y, int w,
                         double minv, double maxv, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_SLIDER_CARD, true, x, y, w, 54);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->iptr = iptr;
   wg->is_int = true;
   wg->step = step;
@@ -1014,7 +1014,7 @@ static void gw_slider_d(GuiWidget *arr, int *cnt, int x, int y, int w,
                         double minv, double maxv, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_SLIDER_CARD, true, x, y, w, 54);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->dptr = dptr;
   wg->is_int = false;
   wg->step = step;
@@ -1028,7 +1028,7 @@ static void gw_seg_str(GuiWidget *arr, int *cnt, int x, int y, int w,
                        const char *val, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_SEGMENT_BTN, true, x, y, w, 34);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->sptr = sptr;
   wg->scap = scap;
   wg->seg_val = val;
@@ -1039,7 +1039,7 @@ static void gw_seg_int(GuiWidget *arr, int *cnt, int x, int y, int w,
                        const char *label, int *iptr, int choice, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_SEGMENT_BTN, true, x, y, w, 30);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->iptr = iptr;
   wg->int_choice = choice;
   wg->card_bg = bg;
@@ -1050,8 +1050,8 @@ static void gw_input(GuiWidget *arr, int *cnt, int x, int y, int w,
                      char *sptr, size_t scap, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_INPUT_BOX, true, x, y, w, 34);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label ? label : "");
-  tui_safe_copy(wg->placeholder, sizeof(wg->placeholder), placeholder ? placeholder : "");
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label ? label : "");
+  mwm_cfg_safe_copy(wg->placeholder, sizeof(wg->placeholder), placeholder ? placeholder : "");
   wg->sptr = sptr;
   wg->scap = scap;
   wg->card_bg = bg;
@@ -1061,7 +1061,7 @@ static void gw_tristate(GuiWidget *arr, int *cnt, int x, int y, int w,
                         const char *label, TriState *tptr, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_TRISTATE_BTN, true, x, y, w, 32);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->tptr = tptr;
   wg->card_bg = bg;
 }
@@ -1071,7 +1071,7 @@ static void gw_opt_i(GuiWidget *arr, int *cnt, int x, int y, int w,
                      double step, double minv, double maxv, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_OPTNUM_BOX, true, x, y, w, 32);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->has_ptr = has_ptr;
   wg->iptr = iptr;
   wg->is_int = true;
@@ -1086,7 +1086,7 @@ static void gw_opt_d(GuiWidget *arr, int *cnt, int x, int y, int w,
                      double step, double minv, double maxv, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_OPTNUM_BOX, true, x, y, w, 32);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->has_ptr = has_ptr;
   wg->dptr = dptr;
   wg->is_int = false;
@@ -1102,7 +1102,7 @@ static void gw_color_swatch(GuiWidget *arr, int *cnt, int x, int y, int w,
                             Rgb fallback, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_COLOR_SWATCH, true, x, y, w, 46);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->sptr = sptr;
   wg->scap = scap;
   wg->swatch_allow_empty = allow_empty;
@@ -1115,13 +1115,13 @@ static void gw_action_btn(GuiWidget *arr, int *cnt, int x, int y, int w,
                           const char *label, GuiActionId act, Rgb bg) {
   GuiWidget *wg = gw_add(arr, cnt, GW_ACTION_BTN, true, x, y, w, 34);
   if (!wg) return;
-  tui_safe_copy(wg->label, sizeof(wg->label), label);
+  mwm_cfg_safe_copy(wg->label, sizeof(wg->label), label);
   wg->action_id = act;
   wg->card_bg = bg;
 }
 
 static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
-                            const TuiPalette *pal, GuiWidget *arr, int *out_canvas_h) {
+                            const MwmPalette *pal, GuiWidget *arr, int *out_canvas_h) {
   int cnt = 0;
   int pad = 16;
   int cw = pane_w - pad * 2 - 8;
@@ -1157,7 +1157,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 34 + 12;
 
     GuiWidget *mlbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (mlbl) tui_safe_copy(mlbl->sublabel, sizeof(mlbl->sublabel), "Scaling Mode");
+    if (mlbl) mwm_cfg_safe_copy(mlbl->sublabel, sizeof(mlbl->sublabel), "Scaling Mode");
     y += 20;
     static const char *wmodes[6] = {"fill", "fit", "stretch", "center", "tile", "solid"};
     int mw6 = (cw - gap * 5) / 6;
@@ -1168,7 +1168,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     }
     y += 34 + 14;
 
-    int wp_n = tui_scanned_wallpaper_count();
+    int wp_n = mwm_cfg_scanned_wallpaper_count();
     GuiWidget *glbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 18);
     if (glbl) {
       snprintf(glbl->sublabel, sizeof(glbl->sublabel),
@@ -1179,9 +1179,9 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     if (wp_n == 0) {
       GuiWidget *empty = gw_add(arr, &cnt, GW_INFO_BOX, false, pad, y, cw, 62);
       if (empty) {
-        tui_safe_copy(empty->label, sizeof(empty->label),
+        mwm_cfg_safe_copy(empty->label, sizeof(empty->label),
                       "No wallpapers discovered yet in ~/Pictures/Wallpapers or /usr/share/backgrounds.");
-        tui_safe_copy(empty->sublabel, sizeof(empty->sublabel),
+        mwm_cfg_safe_copy(empty->sublabel, sizeof(empty->sublabel),
                       "Drop PNG/JPG/WebP files into ~/Pictures/Wallpapers and click Rescan Folders.");
         empty->card_bg = pal->panel_bg;
       }
@@ -1195,12 +1195,12 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
         int col = i % gcols;
         int cx = pad + col * (card_w + gap);
         int cur_w = (col == gcols - 1) ? (cw - col * (card_w + gap)) : card_w;
-        const char *p = tui_scanned_wallpaper_path(i);
+        const char *p = mwm_cfg_scanned_wallpaper_path(i);
         const char *base = strrchr(p, '/');
         base = base ? base + 1 : p;
         GuiWidget *wc = gw_add(arr, &cnt, GW_WALLPAPER_CARD, true, cx, y, cur_w, card_h);
         if (wc) {
-          tui_safe_copy(wc->label, sizeof(wc->label), base);
+          mwm_cfg_safe_copy(wc->label, sizeof(wc->label), base);
           wc->wp_idx = i;
           wc->seg_val = p;
           wc->sptr = s->wallpaper_path;
@@ -1213,7 +1213,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     }
 
     GuiWidget *wslbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (wslbl) tui_safe_copy(wslbl->sublabel, sizeof(wslbl->sublabel),
+    if (wslbl) mwm_cfg_safe_copy(wslbl->sublabel, sizeof(wslbl->sublabel),
                              "Workspaces (Alt+1..9 switch, Alt+Shift+1..9 move window)");
     y += 22;
     int bw = (cw - gap * 8) / 9;
@@ -1238,7 +1238,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
       int cur_pw = (col == pcols - 1) ? (cw - col * (pw + gap)) : pw;
       GuiWidget *wg = gw_add(arr, &cnt, GW_PALETTE_CARD, true, px, y, cur_pw, 38);
       if (wg) {
-        tui_safe_copy(wg->label, sizeof(wg->label), i < PALETTE_COUNT ? PALETTES[i].name : "Custom");
+        mwm_cfg_safe_copy(wg->label, sizeof(wg->label), i < PALETTE_COUNT ? PALETTES[i].name : "Custom");
         wg->palette_idx = i;
         wg->card_bg = pal->panel_bg;
       }
@@ -1247,7 +1247,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 12;
 
     GuiWidget *srf_lbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (srf_lbl) tui_safe_copy(srf_lbl->sublabel, sizeof(srf_lbl->sublabel),
+    if (srf_lbl) mwm_cfg_safe_copy(srf_lbl->sublabel, sizeof(srf_lbl->sublabel),
                                "Desktop Surfaces & Typography");
     y += 22;
     struct { const char *lbl; char *ptr; size_t cap; bool opt; bool is_pal; Rgb fb; } surf_cols[] = {
@@ -1271,7 +1271,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 10;
 
     GuiWidget *acc_lbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (acc_lbl) tui_safe_copy(acc_lbl->sublabel, sizeof(acc_lbl->sublabel),
+    if (acc_lbl) mwm_cfg_safe_copy(acc_lbl->sublabel, sizeof(acc_lbl->sublabel),
                                "Accents, Window Borders & Wallpaper Backdrop");
     y += 22;
     struct { const char *lbl; char *ptr; size_t cap; bool opt; bool is_pal; Rgb fb; } acc_cols[] = {
@@ -1303,8 +1303,8 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     int gd_y = y;
     GuiWidget *gd_frame = gw_add(arr, &cnt, GW_FRAME, false, pad, gd_y, cw, 220);
     if (gd_frame) {
-      tui_safe_copy(gd_frame->label, sizeof(gd_frame->label), "Border Style, Geometry & Blur");
-      tui_safe_copy(gd_frame->sublabel, sizeof(gd_frame->sublabel), "Customize border shape, rounding, opacity, and frosted glass blur");
+      mwm_cfg_safe_copy(gd_frame->label, sizeof(gd_frame->label), "Border Style, Geometry & Blur");
+      mwm_cfg_safe_copy(gd_frame->sublabel, sizeof(gd_frame->sublabel), "Customize border shape, rounding, opacity, and frosted glass blur");
       gd_frame->card_bg = pal->panel_bg;
     }
 
@@ -1322,7 +1322,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     int gy = gd_y + 54;
 
     GuiWidget *bslbl = gw_add(arr, &cnt, GW_LABEL, false, inner_x, gy, inner_w, 16);
-    if (bslbl) tui_safe_copy(bslbl->sublabel, sizeof(bslbl->sublabel), "Border Style");
+    if (bslbl) mwm_cfg_safe_copy(bslbl->sublabel, sizeof(bslbl->sublabel), "Border Style");
     gy += 20;
     int bcols = inner_w >= 430 ? 4 : 2;
     int bcol_w = (inner_w - gap * (bcols - 1)) / bcols;
@@ -1378,11 +1378,11 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     GuiWidget *whdr = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw - btn_w - 12, 34);
     if (whdr) {
       snprintf(whdr->label, sizeof(whdr->label), "Per-App Window Rules (%d)", s->rule_count);
-      tui_safe_copy(whdr->sublabel, sizeof(whdr->sublabel), "Override blur, glassmorph, opacity, or rounding per app_id or /^regex$/.");
+      mwm_cfg_safe_copy(whdr->sublabel, sizeof(whdr->sublabel), "Override blur, glassmorph, opacity, or rounding per app_id or /^regex$/.");
     }
     GuiWidget *add_btn = gw_add(arr, &cnt, GW_ACCENT_BTN, true, pad + cw - btn_w, y + 2, btn_w, 30);
     if (add_btn) {
-      tui_safe_copy(add_btn->label, sizeof(add_btn->label), "Add Rule");
+      mwm_cfg_safe_copy(add_btn->label, sizeof(add_btn->label), "Add Rule");
       add_btn->is_add_rule = true;
     }
     y += 42;
@@ -1390,9 +1390,9 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     if (s->rule_count == 0) {
       GuiWidget *empty = gw_add(arr, &cnt, GW_INFO_BOX, false, pad, y, cw, 64);
       if (empty) {
-        tui_safe_copy(empty->label, sizeof(empty->label),
+        mwm_cfg_safe_copy(empty->label, sizeof(empty->label),
                       "No window rule entries configured (all windows inherit defaults above).");
-        tui_safe_copy(empty->sublabel, sizeof(empty->sublabel),
+        mwm_cfg_safe_copy(empty->sublabel, sizeof(empty->sublabel),
                       "Click + Add Entry to add a rule for foot, firefox, nvim, or *.");
         empty->card_bg = pal->panel_bg;
       }
@@ -1459,7 +1459,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 36 + 10;
 
     GuiWidget *llbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (llbl) tui_safe_copy(llbl->sublabel, sizeof(llbl->sublabel), "Layout Engine");
+    if (llbl) mwm_cfg_safe_copy(llbl->sublabel, sizeof(llbl->sublabel), "Layout Engine");
     y += 20;
 
     static const struct { const char *lbl; const char *id; } lrow1[4] = {
@@ -1515,7 +1515,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 36 + 12;
 
     GuiWidget *mlbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (mlbl) tui_safe_copy(mlbl->sublabel, sizeof(mlbl->sublabel), "Start Menu Backend (Alt+M / Bar Start button)");
+    if (mlbl) mwm_cfg_safe_copy(mlbl->sublabel, sizeof(mlbl->sublabel), "Start Menu Backend (Alt+M / Bar Start button)");
     y += 22;
     static const char *mopts[4] = {"mmenu", "xp-tray", "launcher", "terminal"};
     for (int i = 0; i < 4; i++) {
@@ -1565,12 +1565,12 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     GuiWidget *khdr = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw - kbtn_w - 12, 34);
     if (khdr) {
       snprintf(khdr->label, sizeof(khdr->label), "Custom Keybinds (%d)", s->custom_keybind_count);
-      tui_safe_copy(khdr->sublabel, sizeof(khdr->sublabel),
+      mwm_cfg_safe_copy(khdr->sublabel, sizeof(khdr->sublabel),
                     "Add custom shortcuts (e.g. Super+S, Alt+B) to run any shell command.");
     }
     GuiWidget *kadd_btn = gw_add(arr, &cnt, GW_ACCENT_BTN, true, pad + cw - kbtn_w, y + 2, kbtn_w, 30);
     if (kadd_btn) {
-      tui_safe_copy(kadd_btn->label, sizeof(kadd_btn->label), "Add Keybind");
+      mwm_cfg_safe_copy(kadd_btn->label, sizeof(kadd_btn->label), "Add Keybind");
       kadd_btn->is_add_keybind = true;
     }
     y += 42;
@@ -1578,9 +1578,9 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     if (s->custom_keybind_count == 0) {
       GuiWidget *kempty = gw_add(arr, &cnt, GW_INFO_BOX, false, pad, y, cw, 64);
       if (kempty) {
-        tui_safe_copy(kempty->label, sizeof(kempty->label),
+        mwm_cfg_safe_copy(kempty->label, sizeof(kempty->label),
                       "No custom keybinds added yet.");
-        tui_safe_copy(kempty->sublabel, sizeof(kempty->sublabel),
+        mwm_cfg_safe_copy(kempty->sublabel, sizeof(kempty->sublabel),
                       "Click + Add Keybind or press [A] to bind any shortcut (e.g. Super+S -> mshot --region).");
         kempty->card_bg = pal->panel_bg;
       }
@@ -1650,7 +1650,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
              "GPU backend selection, KMS/libinput options, ICC color profiles, and XCursor theme.");
 
     GuiWidget *blbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (blbl) tui_safe_copy(blbl->sublabel, sizeof(blbl->sublabel), "Renderer Backend (WLR_RENDERER)");
+    if (blbl) mwm_cfg_safe_copy(blbl->sublabel, sizeof(blbl->sublabel), "Renderer Backend (WLR_RENDERER)");
     y += 22;
 
     static const char *bopts[4] = {"auto", "gles2", "vulkan", "pixman"};
@@ -1685,7 +1685,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 192 + 12;
 
     GuiWidget *tlbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (tlbl) tui_safe_copy(tlbl->sublabel, sizeof(tlbl->sublabel), "Idle Auto-Lock Timeout Presets (0 disables automatic locking)");
+    if (tlbl) mwm_cfg_safe_copy(tlbl->sublabel, sizeof(tlbl->sublabel), "Idle Auto-Lock Timeout Presets (0 disables automatic locking)");
     y += 22;
 
     static const char *tlabels[6] = {"Off", "1m", "5m", "10m", "15m", "30m"};
@@ -1707,7 +1707,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 36 + 12;
 
     GuiWidget *clbl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (clbl) tui_safe_copy(clbl->sublabel, sizeof(clbl->sublabel), "Screen Locker Backend & Trigger");
+    if (clbl) mwm_cfg_safe_copy(clbl->sublabel, sizeof(clbl->sublabel), "Screen Locker Backend & Trigger");
     y += 22;
 
     gw_seg_str(arr, &cnt, pad, y, col3_w, "mlock (Native)", s->lock_command, sizeof(s->lock_command), "mlock", pal->panel_bg);
@@ -1721,7 +1721,7 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
     y += 34 + 14;
 
     GuiWidget *albl = gw_add(arr, &cnt, GW_LABEL, false, pad, y, cw, 16);
-    if (albl) tui_safe_copy(albl->sublabel, sizeof(albl->sublabel), "Native mlock Appearance ([lock])");
+    if (albl) mwm_cfg_safe_copy(albl->sublabel, sizeof(albl->sublabel), "Native mlock Appearance ([lock])");
     y += 22;
 
     int clr_w = 136;
@@ -1752,17 +1752,17 @@ static void render_gui_frame(WaylandGui *app) {
   if (!app->configured || !app->shm) return;
   int w = app->win_w > 0 ? app->win_w : 1040;
   int h = app->win_h > 0 ? app->win_h : 720;
-  int scale = tui_clamp_i(app->output_scale, 1, 4);
+  int scale = mwm_cfg_clamp_i(app->output_scale, 1, 4);
 
   ShmBuf *buf = acquire_free_buf(app, w * scale, h * scale);
   if (!buf) return;
 
-  TuiPalette eff_pal;
-  tui_resolve_active_palette(app->state, &eff_pal);
-  const TuiPalette *pal = &eff_pal;
+  MwmPalette eff_pal;
+  mwm_cfg_resolve_active_palette(app->state, &eff_pal);
+  const MwmPalette *pal = &eff_pal;
   Rgb bdr_a, bdr_b, ibdr_a, ibdr_b;
-  tui_resolve_border_rgbs(app->state, pal, true, &bdr_a, &bdr_b);
-  tui_resolve_border_rgbs(app->state, pal, false, &ibdr_a, &ibdr_b);
+  mwm_cfg_resolve_border_rgbs(app->state, pal, true, &bdr_a, &bdr_b);
+  mwm_cfg_resolve_border_rgbs(app->state, pal, false, &ibdr_a, &ibdr_b);
   const char *bstyle = app->state->border_style;
   GuiGeom g;
   compute_geom(app, &g);
@@ -1785,7 +1785,7 @@ static void render_gui_frame(WaylandGui *app) {
     app->scroll_y = max_scroll;
     app->scroll_to_bottom_pending = 0;
   }
-  app->scroll_y = tui_clamp_i(app->scroll_y, 0, max_scroll);
+  app->scroll_y = mwm_cfg_clamp_i(app->scroll_y, 0, max_scroll);
 
   cairo_surface_t *cs = cairo_image_surface_create_for_data(
       (unsigned char *)buf->data, CAIRO_FORMAT_ARGB32, w * scale, h * scale, w * scale * 4);
@@ -1822,17 +1822,17 @@ static void render_gui_frame(WaylandGui *app) {
   if (app->reloaded_flash && !app->dirty) {
     int bx = g.save_x - 98;
     int by = (g.header_h - 24) / 2;
-    fill_rounded_rect(cr, bx, by, 88, 24, 12.0, tui_mix_rgb(pal->panel_bg, pal->ok, 0.16));
+    fill_rounded_rect(cr, bx, by, 88, 24, 12.0, mwm_cfg_mix_rgb(pal->panel_bg, pal->ok, 0.16));
     draw_icon_check(cr, bx + 9, by + 6, pal->ok);
     draw_text_line(cr, bx + 24, by, 58, 24, "Reloaded", 8.0, true, pal->ok, 0);
   } else if (app->dirty) {
     int bx = g.save_x - 86;
     int by = (g.header_h - 24) / 2;
-    fill_rounded_rect(cr, bx, by, 76, 24, 12.0, tui_mix_rgb(pal->panel_bg, pal->accent, 0.16));
+    fill_rounded_rect(cr, bx, by, 76, 24, 12.0, mwm_cfg_mix_rgb(pal->panel_bg, pal->accent, 0.16));
     draw_text_line(cr, bx + 8, by, 60, 24, "Unsaved", 8.0, true, pal->accent, 1);
   }
 
-  Rgb save_bg = app->hover_save ? tui_mix_rgb(pal->accent, pal->text, 0.16) : pal->accent;
+  Rgb save_bg = app->hover_save ? mwm_cfg_mix_rgb(pal->accent, pal->text, 0.16) : pal->accent;
   fill_rounded_rect(cr, g.save_x, g.save_y, g.save_w, g.save_h, 7.0, save_bg);
   draw_icon_refresh(cr, g.save_x + 17.0, g.save_y + g.save_h * 0.5, pal->void_bg);
   draw_text_line(cr, g.save_x + 28, g.save_y, g.save_w - 36, g.save_h,
@@ -1854,7 +1854,7 @@ static void render_gui_frame(WaylandGui *app) {
   int total_tabs_h = TAB_COUNT * (g.side_tab_h + g.side_tab_gap);
   int max_side_scroll = total_tabs_h - g.side_tabs_h;
   if (max_side_scroll < 0) max_side_scroll = 0;
-  app->side_scroll = tui_clamp_i(app->side_scroll, 0, max_side_scroll);
+  app->side_scroll = mwm_cfg_clamp_i(app->side_scroll, 0, max_side_scroll);
 
   cairo_save(cr);
   cairo_rectangle(cr, 0, g.side_tabs_y, g.side_w - 1, g.side_tabs_h);
@@ -1868,11 +1868,11 @@ static void render_gui_frame(WaylandGui *app) {
     bool hov = (i == app->hover_tab);
 
     if (active) {
-      Rgb tbg = tui_mix_rgb(pal->surface_bg, pal->accent, 0.13);
+      Rgb tbg = mwm_cfg_mix_rgb(pal->surface_bg, pal->accent, 0.13);
       draw_styled_box_card(cr, tx, ty, tw, g.side_tab_h, tbg, bstyle, bdr_a, bdr_b);
       fill_rounded_rect(cr, tx + 4, ty + 7, 3, g.side_tab_h - 14, 1.5, pal->accent);
     } else if (hov) {
-      Rgb tbg = tui_mix_rgb(pal->panel_bg, pal->surface_bg, 0.85);
+      Rgb tbg = mwm_cfg_mix_rgb(pal->panel_bg, pal->surface_bg, 0.85);
       draw_rounded_card(cr, tx, ty, tw, g.side_tab_h, 7.0, tbg, pal->border);
     }
 
@@ -1910,12 +1910,12 @@ static void render_gui_frame(WaylandGui *app) {
     bool is_hov = (wg->id == app->hover_widget_id);
     Rgb bg = wg->card_bg;
     if (wg->focusable && wg->kind != GW_ACCENT_BTN) {
-      if (is_foc) bg = tui_mix_rgb(bg, pal->accent, 0.11);
-      else if (is_hov) bg = tui_mix_rgb(bg, pal->sec, 0.08);
+      if (is_foc) bg = mwm_cfg_mix_rgb(bg, pal->accent, 0.11);
+      else if (is_hov) bg = mwm_cfg_mix_rgb(bg, pal->sec, 0.08);
     }
     Rgb bdr = pal->border;
     if (is_foc) bdr = pal->accent;
-    else if (is_hov && wg->focusable) bdr = tui_mix_rgb(pal->border, pal->accent, 0.55);
+    else if (is_hov && wg->focusable) bdr = mwm_cfg_mix_rgb(pal->border, pal->accent, 0.55);
 
     switch (wg->kind) {
       case GW_LABEL: {
@@ -1935,15 +1935,15 @@ static void render_gui_frame(WaylandGui *app) {
         bool rule_active = false;
         if (wg->rule_idx >= 0) {
           char mtmp[128];
-          tui_safe_copy(mtmp, sizeof(mtmp), app->state->rules[wg->rule_idx].match);
-          if (tui_trim_inplace(mtmp)[0] != '\0') rule_active = true;
+          mwm_cfg_safe_copy(mtmp, sizeof(mtmp), app->state->rules[wg->rule_idx].match);
+          if (mwm_cfg_trim_inplace(mtmp)[0] != '\0') rule_active = true;
         } else if (wg->keybind_idx >= 0) {
           char ctmp[64], xtmp[256];
-          tui_safe_copy(ctmp, sizeof(ctmp), app->state->custom_keybinds[wg->keybind_idx].combo);
-          tui_safe_copy(xtmp, sizeof(xtmp), app->state->custom_keybinds[wg->keybind_idx].command);
-          if (tui_trim_inplace(ctmp)[0] != '\0' && tui_trim_inplace(xtmp)[0] != '\0') rule_active = true;
+          mwm_cfg_safe_copy(ctmp, sizeof(ctmp), app->state->custom_keybinds[wg->keybind_idx].combo);
+          mwm_cfg_safe_copy(xtmp, sizeof(xtmp), app->state->custom_keybinds[wg->keybind_idx].command);
+          if (mwm_cfg_trim_inplace(ctmp)[0] != '\0' && mwm_cfg_trim_inplace(xtmp)[0] != '\0') rule_active = true;
         }
-        Rgb fbdr = rule_active ? tui_mix_rgb(pal->border, pal->accent, 0.55) : pal->border;
+        Rgb fbdr = rule_active ? mwm_cfg_mix_rgb(pal->border, pal->accent, 0.55) : pal->border;
         draw_rounded_card(cr, sx, sy, wg->w, wg->h, 10.0, bg, fbdr);
         if (wg->label[0]) {
           draw_text_line(cr, sx + 14, sy + 10, wg->w - 28, 19,
@@ -1973,11 +1973,11 @@ static void render_gui_frame(WaylandGui *app) {
 
       case GW_PALETTE_CARD: {
         bool is_custom = (wg->palette_idx >= PALETTE_COUNT);
-        const TuiPalette *pp = is_custom ? pal : &PALETTES[wg->palette_idx];
+        const MwmPalette *pp = is_custom ? pal : &PALETTES[wg->palette_idx];
         bool selected = is_custom
             ? (strcmp(app->state->palette_preset, "custom") == 0)
             : (strcmp(app->state->palette_preset, pp->id) == 0);
-        Rgb pbg = selected ? tui_mix_rgb(pal->surface_bg, pp->accent, 0.12) : bg;
+        Rgb pbg = selected ? mwm_cfg_mix_rgb(pal->surface_bg, pp->accent, 0.12) : bg;
         if (selected || is_foc) {
           draw_styled_box_card(cr, sx, sy, wg->w, wg->h, pbg, bstyle, pp->accent, pp->sec);
         } else {
@@ -2002,8 +2002,8 @@ static void render_gui_frame(WaylandGui *app) {
 
       case GW_TOGGLE_CARD: {
         bool on = wg->bptr ? *wg->bptr : false;
-        Rgb tbg = on ? tui_mix_rgb(bg, pal->accent, 0.06) : bg;
-        Rgb tbdr = is_foc ? pal->accent : (is_hov ? pal->sec : (on ? tui_mix_rgb(pal->border, pal->accent, 0.38) : pal->border));
+        Rgb tbg = on ? mwm_cfg_mix_rgb(bg, pal->accent, 0.06) : bg;
+        Rgb tbdr = is_foc ? pal->accent : (is_hov ? pal->sec : (on ? mwm_cfg_mix_rgb(pal->border, pal->accent, 0.38) : pal->border));
         draw_box_card(cr, sx, sy, wg->w, wg->h, tbg, tbdr);
 
         int pill_x = sx + wg->w - 44;
@@ -2019,8 +2019,8 @@ static void render_gui_frame(WaylandGui *app) {
         if (wg->sptr && wg->seg_val) selected = (strcmp(wg->sptr, wg->seg_val) == 0);
         else if (wg->iptr) selected = (*wg->iptr == wg->int_choice);
 
-        Rgb sbg = selected ? tui_mix_rgb(pal->surface_bg, pal->accent, 0.16) : bg;
-        if (selected && (is_foc || is_hov)) sbg = tui_mix_rgb(pal->surface_bg, pal->accent, 0.22);
+        Rgb sbg = selected ? mwm_cfg_mix_rgb(pal->surface_bg, pal->accent, 0.16) : bg;
+        if (selected && (is_foc || is_hov)) sbg = mwm_cfg_mix_rgb(pal->surface_bg, pal->accent, 0.22);
         if (selected) {
           draw_styled_box_card(cr, sx, sy, wg->w, wg->h, sbg, bstyle, bdr_a, bdr_b);
         } else {
@@ -2059,7 +2059,7 @@ static void render_gui_frame(WaylandGui *app) {
         int tw = wg->w - 24;
         int ty = sy + 37;
         if (tw >= 20) {
-          double ratio = tui_clamp_d((cur - wg->minv) / fmax(1e-6, wg->maxv - wg->minv), 0.0, 1.0);
+          double ratio = mwm_cfg_clamp_d((cur - wg->minv) / fmax(1e-6, wg->maxv - wg->minv), 0.0, 1.0);
           double fill_w = ratio * (double)tw;
           double thumb_x = (double)tx + fill_w;
 
@@ -2084,7 +2084,7 @@ static void render_gui_frame(WaylandGui *app) {
       case GW_INPUT_BOX: {
         bool is_editing = (app->editing_str && is_foc);
         Rgb ibdr = is_editing ? pal->accent : bdr;
-        Rgb ibg = is_editing ? tui_mix_rgb(pal->void_bg, pal->accent, 0.08) : bg;
+        Rgb ibg = is_editing ? mwm_cfg_mix_rgb(pal->void_bg, pal->accent, 0.08) : bg;
         draw_box_card(cr, sx, sy, wg->w, wg->h, ibg, ibdr);
 
         int val_x = sx + 10;
@@ -2101,7 +2101,7 @@ static void render_gui_frame(WaylandGui *app) {
         if (val_w > 12) {
           if (is_editing) {
             PangoLayout *layout = make_pango_layout(cr, app->edit_buf, 8.8, false, 0, PANGO_ELLIPSIZE_NONE);
-            int cur_b = tui_clamp_i(app->edit_cursor, 0, (int)strlen(app->edit_buf));
+            int cur_b = mwm_cfg_clamp_i(app->edit_cursor, 0, (int)strlen(app->edit_buf));
             PangoRectangle strong_pos = {0};
             pango_layout_get_cursor_pos(layout, cur_b, &strong_pos, NULL);
             int caret_px = strong_pos.x / PANGO_SCALE;
@@ -2142,16 +2142,16 @@ static void render_gui_frame(WaylandGui *app) {
 
       case GW_TRISTATE_BTN: {
         TriState tv = wg->tptr ? *wg->tptr : TRI_INHERIT;
-        const char *tstr = tui_tristate_str(tv);
-        Rgb tbdr = is_foc ? pal->accent : (tv != TRI_INHERIT ? tui_mix_rgb(pal->border, pal->accent, 0.55) : pal->border);
+        const char *tstr = mwm_cfg_tristate_str(tv);
+        Rgb tbdr = is_foc ? pal->accent : (tv != TRI_INHERIT ? mwm_cfg_mix_rgb(pal->border, pal->accent, 0.55) : pal->border);
         if (is_hov && !is_foc) tbdr = pal->sec;
         draw_box_card(cr, sx, sy, wg->w, wg->h, bg, tbdr);
 
         int tw = measure_text_w_ex(cr, tstr, 8.0, true, true) + 14;
         draw_text_line(cr, sx + 10, sy, wg->w - tw - 20, wg->h, wg->label, 8.4, is_foc, pal->text, 0);
-        Rgb pbg = tv == TRI_ON ? tui_mix_rgb(bg, pal->ok, 0.18)
-                : (tv == TRI_OFF ? tui_mix_rgb(bg, pal->danger, 0.18)
-                : tui_mix_rgb(bg, pal->border, 0.35));
+        Rgb pbg = tv == TRI_ON ? mwm_cfg_mix_rgb(bg, pal->ok, 0.18)
+                : (tv == TRI_OFF ? mwm_cfg_mix_rgb(bg, pal->danger, 0.18)
+                : mwm_cfg_mix_rgb(bg, pal->border, 0.35));
         Rgb vfg = tv == TRI_ON ? pal->ok : (tv == TRI_OFF ? pal->danger : pal->muted);
         fill_rounded_rect(cr, sx + wg->w - tw - 8, sy + 6, tw, wg->h - 12, 5.0, pbg);
         draw_text_mono(cr, sx + wg->w - tw - 8, sy, tw, wg->h, tstr, 7.8, tv != TRI_INHERIT, vfg, 1);
@@ -2161,7 +2161,7 @@ static void render_gui_frame(WaylandGui *app) {
       case GW_OPTNUM_BOX: {
         bool hasv = wg->has_ptr ? *wg->has_ptr : false;
         bool is_editing = (app->editing_str && is_foc);
-        Rgb obdr = is_editing ? pal->accent : (is_foc ? pal->accent : (hasv ? tui_mix_rgb(pal->border, pal->accent, 0.55) : pal->border));
+        Rgb obdr = is_editing ? pal->accent : (is_foc ? pal->accent : (hasv ? mwm_cfg_mix_rgb(pal->border, pal->accent, 0.55) : pal->border));
         if (is_hov && !is_foc) obdr = pal->sec;
         draw_box_card(cr, sx, sy, wg->w, wg->h, bg, obdr);
 
@@ -2189,7 +2189,7 @@ static void render_gui_frame(WaylandGui *app) {
       }
 
       case GW_ACCENT_BTN: {
-        Rgb abg = is_hov ? tui_mix_rgb(pal->accent, pal->text, 0.16) : pal->accent;
+        Rgb abg = is_hov ? mwm_cfg_mix_rgb(pal->accent, pal->text, 0.16) : pal->accent;
         fill_rounded_rect(cr, sx, sy, wg->w, wg->h, 7.0, abg);
         if (is_foc) stroke_rounded_box(cr, sx, sy, wg->w, wg->h, 7.0, pal->text, 1.2);
         draw_icon_plus(cr, sx + 16.0, sy + wg->h * 0.5, pal->void_bg);
@@ -2198,7 +2198,7 @@ static void render_gui_frame(WaylandGui *app) {
       }
 
       case GW_DANGER_ICON_BTN: {
-        Rgb dbg = is_hov ? tui_mix_rgb(bg, pal->danger, 0.22) : bg;
+        Rgb dbg = is_hov ? mwm_cfg_mix_rgb(bg, pal->danger, 0.22) : bg;
         Rgb dbdr = is_foc ? pal->accent : (is_hov ? pal->danger : pal->border);
         draw_box_card(cr, sx, sy, wg->w, wg->h, dbg, dbdr);
         draw_icon_trash(cr, sx + wg->w * 0.5, sy + wg->h * 0.5,
@@ -2207,7 +2207,7 @@ static void render_gui_frame(WaylandGui *app) {
       }
 
       case GW_ACTION_BTN: {
-        Rgb abg = is_hov ? tui_mix_rgb(bg, pal->accent, 0.14) : bg;
+        Rgb abg = is_hov ? mwm_cfg_mix_rgb(bg, pal->accent, 0.14) : bg;
         Rgb abdr = is_foc ? pal->accent : (is_hov ? pal->accent : pal->border);
         draw_box_card(cr, sx, sy, wg->w, wg->h, abg, abdr);
         draw_text_line(cr, sx + 8, sy, wg->w - 16, wg->h, wg->label, 8.6, true,
@@ -2219,7 +2219,7 @@ static void render_gui_frame(WaylandGui *app) {
         draw_box_card(cr, sx, sy, wg->w, wg->h, bg, bdr);
         Rgb sw_col = wg->swatch_fallback;
         bool has_val = (wg->sptr && wg->sptr[0] != '\0');
-        if (has_val) tui_parse_hex_rgb(wg->sptr, &sw_col);
+        if (has_val) mwm_cfg_parse_hex_rgb(wg->sptr, &sw_col);
 
         /* Rounded color swatch chip on the left */
         int chip_sz = 26;
@@ -2240,7 +2240,7 @@ static void render_gui_frame(WaylandGui *app) {
 
       case GW_WALLPAPER_CARD: {
         bool selected = (wg->sptr && wg->seg_val && strcmp(wg->sptr, wg->seg_val) == 0);
-        Rgb cbg = selected ? tui_mix_rgb(pal->surface_bg, pal->accent, 0.10) : bg;
+        Rgb cbg = selected ? mwm_cfg_mix_rgb(pal->surface_bg, pal->accent, 0.10) : bg;
         if (selected) {
           draw_styled_box_card(cr, sx, sy, wg->w, wg->h, cbg, bstyle, bdr_a, bdr_b);
         } else {
@@ -2267,8 +2267,8 @@ static void render_gui_frame(WaylandGui *app) {
           }
         } else {
           cairo_pattern_t *gp = cairo_pattern_create_linear(tx, ty, tx + tw, ty + th);
-          Rgb g1 = tui_mix_rgb(pal->surface_bg, pal->accent, 0.25);
-          Rgb g2 = tui_mix_rgb(pal->void_bg, pal->sec, 0.22);
+          Rgb g1 = mwm_cfg_mix_rgb(pal->surface_bg, pal->accent, 0.25);
+          Rgb g2 = mwm_cfg_mix_rgb(pal->void_bg, pal->sec, 0.22);
           cairo_pattern_add_color_stop_rgb(gp, 0.0, g1.r / 255.0, g1.g / 255.0, g1.b / 255.0);
           cairo_pattern_add_color_stop_rgb(gp, 1.0, g2.r / 255.0, g2.g / 255.0, g2.b / 255.0);
           cairo_set_source(cr, gp);
@@ -2294,8 +2294,8 @@ static void render_gui_frame(WaylandGui *app) {
         cairo_rounded_rect_path(cr, sx, sy, wg->w, wg->h, 10.0);
         cairo_clip(cr);
         cairo_pattern_t *bgpat = cairo_pattern_create_linear(sx, sy, sx + wg->w, sy + wg->h);
-        Rgb b0 = tui_mix_rgb(pal->void_bg, pal->accent, 0.16);
-        Rgb b1 = tui_mix_rgb(pal->void_bg, pal->sec, 0.18);
+        Rgb b0 = mwm_cfg_mix_rgb(pal->void_bg, pal->accent, 0.16);
+        Rgb b1 = mwm_cfg_mix_rgb(pal->void_bg, pal->sec, 0.18);
         cairo_pattern_add_color_stop_rgb(bgpat, 0.0, b0.r / 255.0, b0.g / 255.0, b0.b / 255.0);
         cairo_pattern_add_color_stop_rgb(bgpat, 0.55, pal->void_bg.r / 255.0, pal->void_bg.g / 255.0, pal->void_bg.b / 255.0);
         cairo_pattern_add_color_stop_rgb(bgpat, 1.0, b1.r / 255.0, b1.g / 255.0, b1.b / 255.0);
@@ -2310,8 +2310,8 @@ static void render_gui_frame(WaylandGui *app) {
         int win_h = wg->h - 26;
         int win_w = (wg->w - pad_x * 2 - 16) / 2;
         int wy = sy + 13;
-        double rad = (double)tui_clamp_i(app->state->rounding, 0, 22);
-        double bw = (double)tui_clamp_i(app->state->border_size, 0, 8);
+        double rad = (double)mwm_cfg_clamp_i(app->state->rounding, 0, 22);
+        double bw = (double)mwm_cfg_clamp_i(app->state->border_size, 0, 8);
         double ang = (double)app->state->border_angle * (M_PI / 180.0);
 
         for (int wi = 0; wi < 2; wi++) {
@@ -2335,7 +2335,7 @@ static void render_gui_frame(WaylandGui *app) {
             }
           }
           cairo_rounded_rect_path(cr, wx, wy, win_w, win_h, rad);
-          Rgb fill_c = is_act ? pal->surface_bg : tui_mix_rgb(pal->surface_bg, pal->void_bg, app->state->dim_inactive ? 0.45 : 0.15);
+          Rgb fill_c = is_act ? pal->surface_bg : mwm_cfg_mix_rgb(pal->surface_bg, pal->void_bg, app->state->dim_inactive ? 0.45 : 0.15);
           double fill_alpha = is_act ? (app->state->blur ? fmin(app->state->active_opacity, 0.80) : app->state->active_opacity) : 0.88;
           set_rgba(cr, fill_c, fill_alpha);
           cairo_fill(cr);
@@ -2414,8 +2414,8 @@ static void render_gui_frame(WaylandGui *app) {
 
       case GW_LAYOUT_PREVIEW: {
         draw_box_card(cr, sx, sy, wg->w, wg->h, pal->void_bg, pal->border);
-        int go = tui_clamp_i(app->state->gaps_out / 3, 2, 16);
-        int gi = tui_clamp_i(app->state->gaps_in / 3, 1, 12);
+        int go = mwm_cfg_clamp_i(app->state->gaps_out / 3, 2, 16);
+        int gi = mwm_cfg_clamp_i(app->state->gaps_in / 3, 1, 12);
         int ax = sx + go, ay = sy + go;
         int aw = wg->w - go * 2, ah = wg->h - go * 2;
         if (aw < 40) aw = 40;
@@ -2435,7 +2435,7 @@ static void render_gui_frame(WaylandGui *app) {
             rs[k] = (Rect4){ax + k * (cw4 + gi), ay, (k == 3) ? (ax + aw - (ax + k * (cw4 + gi))) : cw4, ah};
           }
         } else if (strcmp(ly, "master") == 0) {
-          int mw = (int)(aw * tui_clamp_d(app->state->master_ratio, 0.25, 0.80)) - gi / 2;
+          int mw = (int)(aw * mwm_cfg_clamp_d(app->state->master_ratio, 0.25, 0.80)) - gi / 2;
           int sw = aw - mw - gi;
           int sh = (ah - gi * 2) / 3;
           rs[0] = (Rect4){ax, ay, mw, ah};
@@ -2443,7 +2443,7 @@ static void render_gui_frame(WaylandGui *app) {
             rs[k + 1] = (Rect4){ax + mw + gi, ay + k * (sh + gi), sw, (k == 2) ? (ay + ah - (ay + k * (sh + gi))) : sh};
           }
         } else if (strcmp(ly, "centered-master") == 0) {
-          int mw = (int)(aw * tui_clamp_d(app->state->master_ratio, 0.35, 0.70));
+          int mw = (int)(aw * mwm_cfg_clamp_d(app->state->master_ratio, 0.35, 0.70));
           int side_w = (aw - mw - gi * 2) / 2;
           int sh2 = (ah - gi) / 2;
           rs[0] = (Rect4){ax + side_w + gi, ay, mw, ah};
@@ -2451,7 +2451,7 @@ static void render_gui_frame(WaylandGui *app) {
           rs[2] = (Rect4){ax + side_w + gi + mw + gi, ay, aw - side_w - mw - gi * 2, sh2};
           rs[3] = (Rect4){ax + side_w + gi + mw + gi, ay + sh2 + gi, aw - side_w - mw - gi * 2, ah - sh2 - gi};
         } else if (strcmp(ly, "fibonacci") == 0) {
-          double sr = tui_clamp_d(app->state->spiral_ratio, 0.35, 0.75);
+          double sr = mwm_cfg_clamp_d(app->state->spiral_ratio, 0.35, 0.75);
           int rx = ax, ry = ay, rw = aw, rh = ah;
           for (int k = 0; k < 4; k++) {
             if (k == 3) { rs[k] = (Rect4){rx, ry, rw, rh}; break; }
@@ -2498,8 +2498,8 @@ static void render_gui_frame(WaylandGui *app) {
           if (is_act) {
             draw_styled_box_card(cr, rs[k].x, rs[k].y, rs[k].w, rs[k].h, wbg, bstyle, bdr_a, bdr_b);
           } else {
-            Rgb rest_a = tui_mix_rgb(bdr_a, pal->border, 0.55);
-            Rgb rest_b = tui_mix_rgb(bdr_b, pal->border, 0.55);
+            Rgb rest_a = mwm_cfg_mix_rgb(bdr_a, pal->border, 0.55);
+            Rgb rest_b = mwm_cfg_mix_rgb(bdr_b, pal->border, 0.55);
             draw_styled_box_card(cr, rs[k].x, rs[k].y, rs[k].w, rs[k].h, wbg, bstyle, rest_a, rest_b);
           }
           char nbuf[8];
@@ -2517,8 +2517,8 @@ static void render_gui_frame(WaylandGui *app) {
 
         /* Miniature backdrop simulating blurred wallpaper + dim scrim */
         cairo_pattern_t *bgpat = cairo_pattern_create_linear(sx, sy, sx + wg->w, sy + wg->h);
-        Rgb b0 = tui_mix_rgb(pal->void_bg, pal->accent, 0.24);
-        Rgb b1 = tui_mix_rgb(pal->void_bg, pal->sec, 0.26);
+        Rgb b0 = mwm_cfg_mix_rgb(pal->void_bg, pal->accent, 0.24);
+        Rgb b1 = mwm_cfg_mix_rgb(pal->void_bg, pal->sec, 0.26);
         cairo_pattern_add_color_stop_rgb(bgpat, 0.0, b0.r / 255.0, b0.g / 255.0, b0.b / 255.0);
         cairo_pattern_add_color_stop_rgb(bgpat, 0.52, pal->surface_bg.r / 255.0, pal->surface_bg.g / 255.0, pal->surface_bg.b / 255.0);
         cairo_pattern_add_color_stop_rgb(bgpat, 1.0, b1.r / 255.0, b1.g / 255.0, b1.b / 255.0);
@@ -2528,7 +2528,7 @@ static void render_gui_frame(WaylandGui *app) {
         cairo_pattern_destroy(bgpat);
 
         /* Ambient backdrop horizon accents that soften with blur_radius */
-        double blur_t = tui_clamp_d((double)app->state->lock_blur_radius / 20.0, 0.0, 1.0);
+        double blur_t = mwm_cfg_clamp_d((double)app->state->lock_blur_radius / 20.0, 0.0, 1.0);
         double orb_r = 46.0 + blur_t * 64.0;
         cairo_pattern_t *orb1 = cairo_pattern_create_radial(
             sx + wg->w * 0.22, sy + wg->h * 0.34, 4.0,
@@ -2551,7 +2551,7 @@ static void render_gui_frame(WaylandGui *app) {
         cairo_pattern_destroy(orb2);
 
         /* Apply configured dim scrim opacity */
-        double dim_a = tui_clamp_d(app->state->lock_dim_opacity, 0.0, 0.90);
+        double dim_a = mwm_cfg_clamp_d(app->state->lock_dim_opacity, 0.0, 0.90);
         if (dim_a > 0.001) {
           cairo_set_source_rgba(cr, (pal->void_bg.r / 255.0) * 0.6,
                                 (pal->void_bg.g / 255.0) * 0.6,
@@ -2581,7 +2581,7 @@ static void render_gui_frame(WaylandGui *app) {
         int card_h = 98;
         int card_x = sx + (wg->w - card_w) / 2;
         int card_y = sy + 68;
-        double crad = (double)tui_clamp_i(app->state->rounding > 0 ? app->state->rounding : 10, 0, 16);
+        double crad = (double)mwm_cfg_clamp_i(app->state->rounding > 0 ? app->state->rounding : 10, 0, 16);
 
         cairo_rounded_rect_path(cr, card_x - 1, card_y + 4, card_w + 2, card_h + 2, crad + 1.0);
         cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.38);
@@ -2596,7 +2596,7 @@ static void render_gui_frame(WaylandGui *app) {
         cairo_pattern_add_color_stop_rgba(cgrad, 1.0, pal->sec.r / 255.0, pal->sec.g / 255.0, pal->sec.b / 255.0, 0.92);
         cairo_rounded_rect_path(cr, card_x + 0.75, card_y + 0.75, card_w - 1.5, card_h - 1.5, crad);
         cairo_set_source(cr, cgrad);
-        cairo_set_line_width(cr, (double)tui_clamp_i(app->state->border_size > 0 ? app->state->border_size : 2, 1, 4));
+        cairo_set_line_width(cr, (double)mwm_cfg_clamp_i(app->state->border_size > 0 ? app->state->border_size : 2, 1, 4));
         cairo_stroke(cr);
         cairo_pattern_destroy(cgrad);
 
@@ -2636,7 +2636,7 @@ static void render_gui_frame(WaylandGui *app) {
 
   /* Scrollbar when content exceeds viewport */
   if (max_scroll > 0 && g.sb_h > 20) {
-    fill_rect(cr, g.sb_x, g.sb_y, g.sb_w, g.sb_h, tui_mix_rgb(pal->void_bg, pal->panel_bg, 0.45));
+    fill_rect(cr, g.sb_x, g.sb_y, g.sb_w, g.sb_h, mwm_cfg_mix_rgb(pal->void_bg, pal->panel_bg, 0.45));
     double thumb_h = ((double)g.body_h / (double)app->canvas_h) * (double)g.sb_h;
     if (thumb_h < 28.0) thumb_h = 28.0;
     if (thumb_h > (double)g.sb_h) thumb_h = (double)g.sb_h;
@@ -2809,11 +2809,11 @@ static void render_gui_frame(WaylandGui *app) {
 /* ---------- Editing & Widget Value Manipulation ---------- */
 
 static void set_slider_ratio(WaylandGui *app, GuiWidget *wg, double ratio) {
-  ratio = tui_clamp_d(ratio, 0.0, 1.0);
+  ratio = mwm_cfg_clamp_d(ratio, 0.0, 1.0);
   if (wg->step <= 0.0) return;                 /* guard divide-by-zero on step */
   double raw = wg->minv + ratio * (wg->maxv - wg->minv);
   double snapped = round(raw / wg->step) * wg->step;
-  snapped = tui_clamp_d(snapped, wg->minv, wg->maxv);
+  snapped = mwm_cfg_clamp_d(snapped, wg->minv, wg->maxv);
   snapped = round(snapped * 100.0) / 100.0;
   if (wg->is_int && wg->iptr) {
     *wg->iptr = (int)lround(snapped);
@@ -2832,7 +2832,7 @@ static void step_numeric_widget(WaylandGui *app, GuiWidget *wg, int dir) {
     /* NULL-check iptr/dptr before dereferencing */
     if (wg->is_int ? !wg->iptr : !wg->dptr) return;
     double cur = wg->is_int ? (double)(*wg->iptr) : *wg->dptr;
-    double nxt = round(tui_clamp_d(cur + dir * wg->step, wg->minv, wg->maxv) * 100.0) / 100.0;
+    double nxt = round(mwm_cfg_clamp_d(cur + dir * wg->step, wg->minv, wg->maxv) * 100.0) / 100.0;
     if (wg->is_int && wg->iptr) {
       *wg->iptr = (int)lround(nxt);
       snprintf(app->status_msg, sizeof(app->status_msg), "%s = %d", wg->label, *wg->iptr);
@@ -2855,7 +2855,7 @@ static void step_numeric_widget(WaylandGui *app, GuiWidget *wg, int dir) {
       if (raw_next < wg->minv - 1e-6 || raw_next > wg->maxv + 1e-6) {
         *wg->has_ptr = false;
       } else {
-        double nxt = round(tui_clamp_d(raw_next, wg->minv, wg->maxv) * 100.0) / 100.0;
+        double nxt = round(mwm_cfg_clamp_d(raw_next, wg->minv, wg->maxv) * 100.0) / 100.0;
         if (wg->is_int && wg->iptr) *wg->iptr = (int)lround(nxt);
         else if (wg->dptr) *wg->dptr = nxt;
       }
@@ -2872,7 +2872,7 @@ static GuiWidget *get_focused_widget(WaylandGui *app) {
     if (app->widgets[i].focusable) focusables[fcount++] = i;
   }
   if (fcount == 0) return NULL;
-  int fi = tui_clamp_i(app->focus_idx, 0, fcount - 1);
+  int fi = mwm_cfg_clamp_i(app->focus_idx, 0, fcount - 1);
   return &app->widgets[focusables[fi]];
 }
 
@@ -2884,16 +2884,16 @@ static void commit_inline_edit(WaylandGui *app) {
 
   if (wg->kind == GW_INPUT_BOX && wg->sptr) {
     if (wg->is_palette_hex) {
-      tui_normalize_hex_opt(app->edit_buf, wg->sptr, wg->scap, false);
-      const TuiPalette *cur_p = tui_find_palette(app->state->palette_preset);
+      mwm_cfg_normalize_hex_opt(app->edit_buf, wg->sptr, wg->scap, false);
+      const MwmPalette *cur_p = mwm_cfg_find_palette(app->state->palette_preset);
       if (strcmp(app->state->palette_preset, "custom") != 0 &&
-          !tui_palette_matches_preset(app->state, cur_p)) {
-        tui_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset), "custom");
+          !mwm_cfg_palette_matches_preset(app->state, cur_p)) {
+        mwm_cfg_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset), "custom");
       }
     } else if (wg->is_hex_opt) {
-      tui_normalize_hex_opt(app->edit_buf, wg->sptr, wg->scap, true);
+      mwm_cfg_normalize_hex_opt(app->edit_buf, wg->sptr, wg->scap, true);
     } else {
-      tui_safe_copy(wg->sptr, wg->scap, app->edit_buf);
+      mwm_cfg_safe_copy(wg->sptr, wg->scap, app->edit_buf);
     }
     app->dirty = true;
     app->reloaded_flash = false;
@@ -2901,9 +2901,9 @@ static void commit_inline_edit(WaylandGui *app) {
              wg->label[0] ? wg->label : "match pattern");
   } else if (wg->kind == GW_OPTNUM_BOX && wg->has_ptr) {
     char tmp[64];
-    tui_safe_copy(tmp, sizeof(tmp), app->edit_buf);
-    char *t = tui_trim_inplace(tmp);
-    if (!t[0] || tui_ci_eq(t, "inherit")) {
+    mwm_cfg_safe_copy(tmp, sizeof(tmp), app->edit_buf);
+    char *t = mwm_cfg_trim_inplace(tmp);
+    if (!t[0] || mwm_cfg_ci_eq(t, "inherit")) {
       *wg->has_ptr = false;
       snprintf(app->status_msg, sizeof(app->status_msg), "%s = inherit", wg->label);
     } else {
@@ -2911,7 +2911,7 @@ static void commit_inline_edit(WaylandGui *app) {
       double n = strtod(t, &end);
       if (end != t) {
         *wg->has_ptr = true;
-        n = tui_clamp_d(n, wg->minv, wg->maxv);
+        n = mwm_cfg_clamp_d(n, wg->minv, wg->maxv);
         if (wg->is_int && wg->iptr) *wg->iptr = (int)lround(n);
         else if (wg->dptr) *wg->dptr = round(n * 100.0) / 100.0;
         snprintf(app->status_msg, sizeof(app->status_msg), "%s updated", wg->label);
@@ -2925,7 +2925,7 @@ static void commit_inline_edit(WaylandGui *app) {
 static void start_inline_edit(WaylandGui *app, GuiWidget *wg) {
   if (!wg) return;
   if (wg->kind == GW_INPUT_BOX && wg->sptr) {
-    tui_safe_copy(app->edit_buf, sizeof(app->edit_buf), wg->sptr);
+    mwm_cfg_safe_copy(app->edit_buf, sizeof(app->edit_buf), wg->sptr);
     app->edit_cursor = (int)strlen(app->edit_buf);
     app->editing_str = true;
     snprintf(app->status_msg, sizeof(app->status_msg),
@@ -2947,7 +2947,7 @@ static void start_inline_edit(WaylandGui *app, GuiWidget *wg) {
 
 static void trigger_save_reload(WaylandGui *app) {
   commit_inline_edit(app);
-  bool saved = tui_save_and_reload(app->state, app->config_dir, app->config_path,
+  bool saved = mwm_cfg_save_and_reload(app->state, app->config_dir, app->config_path,
                       &app->reloaded_flash, app->status_msg, sizeof(app->status_msg));
   if (saved) app->dirty = false;   /* clear dirty only on successful save */
   app->flash_expire_ms = now_ms() + 2000;
@@ -2968,10 +2968,10 @@ static void picker_commit_hsv(WaylandGui *app) {
   Rgb c = hsv_to_rgb_tui(app->picker_h, app->picker_s, app->picker_v);
   snprintf(app->picker_target, app->picker_cap, "#%02x%02x%02x", c.r, c.g, c.b);
   if (app->picker_is_palette) {
-    const TuiPalette *cur_p = tui_find_palette(app->state->palette_preset);
+    const MwmPalette *cur_p = mwm_cfg_find_palette(app->state->palette_preset);
     if (strcmp(app->state->palette_preset, "custom") != 0 &&
-        !tui_palette_matches_preset(app->state, cur_p)) {
-      tui_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset), "custom");
+        !mwm_cfg_palette_matches_preset(app->state, cur_p)) {
+      mwm_cfg_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset), "custom");
     }
   }
   app->dirty = true;
@@ -2987,10 +2987,10 @@ static void open_color_picker(WaylandGui *app, const GuiWidget *wg) {
   app->picker_allow_empty = wg->swatch_allow_empty;
   app->picker_is_palette = wg->is_palette_hex;
   app->picker_drag_mode = 0;
-  tui_safe_copy(app->picker_title, sizeof(app->picker_title), wg->label);
+  mwm_cfg_safe_copy(app->picker_title, sizeof(app->picker_title), wg->label);
 
   Rgb init_c = wg->swatch_fallback;
-  if (wg->sptr[0]) tui_parse_hex_rgb(wg->sptr, &init_c);
+  if (wg->sptr[0]) mwm_cfg_parse_hex_rgb(wg->sptr, &init_c);
   rgb_to_hsv_tui(init_c, &app->picker_h, &app->picker_s, &app->picker_v);
   app->need_redraw = true;
 }
@@ -3008,7 +3008,7 @@ static void picker_handle_drag(WaylandGui *app, double px, double py) {
     double cx = wx + wsz * 0.5, cy = wy + wsz * 0.5, rad = wsz * 0.5 - 2.0;
     double dx = px - cx, dy = py - cy;
     double dist = hypot(dx, dy);
-    double sat = tui_clamp_d(dist / rad, 0.0, 1.0);
+    double sat = mwm_cfg_clamp_d(dist / rad, 0.0, 1.0);
     double hue = atan2(dy, dx) * (180.0 / M_PI);
     if (hue < 0.0) hue += 360.0;
     app->picker_h = hue;
@@ -3017,7 +3017,7 @@ static void picker_handle_drag(WaylandGui *app, double px, double py) {
     picker_commit_hsv(app);
     app->need_redraw = true;
   } else if (app->picker_drag_mode == 2) {
-    double r = tui_clamp_d((py - (double)vy) / (double)vh, 0.0, 1.0);
+    double r = mwm_cfg_clamp_d((py - (double)vy) / (double)vh, 0.0, 1.0);
     app->picker_v = 1.0 - r;
     picker_commit_hsv(app);
     app->need_redraw = true;
@@ -3031,7 +3031,7 @@ static void apply_wallpaper_live(WaylandGui *app) {
     /* Paths with controls (incl. CR/LF) or '"' cannot be represented in
      * the quoted IPC form: skip the live send (Save & Reload still
      * applies the saved config) instead of corrupting the request. */
-    path_ipc_ok = tui_wallpaper_path_ipc_safe(app->state->wallpaper_path);
+    path_ipc_ok = mwm_cfg_wallpaper_path_ipc_safe(app->state->wallpaper_path);
     if (path_ipc_ok) {
       /* match compositor order: set_wallpaper "<path>" <mode> */
       snprintf(cmd, sizeof(cmd), "set_wallpaper \"%s\" %s",
@@ -3045,11 +3045,11 @@ static void apply_wallpaper_live(WaylandGui *app) {
     /* clearing: set_wallpaper none solid */
     snprintf(cmd, sizeof(cmd), "set_wallpaper none solid");
   }
-  bool live = path_ipc_ok && tui_send_ipc_command(cmd);
+  bool live = path_ipc_ok && mwm_cfg_send_ipc_command(cmd);
   if (app->state->wallpaper_color[0]) {
     char ccmd[64];
     snprintf(ccmd, sizeof(ccmd), "set_wallpaper_color %s", app->state->wallpaper_color);
-    tui_send_ipc_command(ccmd);
+    mwm_cfg_send_ipc_command(ccmd);
   }
   if (live) {
     snprintf(app->status_msg, sizeof(app->status_msg), "Applied wallpaper live via IPC");
@@ -3167,7 +3167,7 @@ static void ptr_motion(void *data, struct wl_pointer *pointer, uint32_t time,
       double span = (double)g.sb_h - thumb_h;
       if (span > 1.0) {
         double r = (app->ptr_y - (double)g.sb_y - (double)app->drag_sb_offset) / span;
-        app->scroll_y = (int)lround(tui_clamp_d(r, 0.0, 1.0) * (double)max_sc);
+        app->scroll_y = (int)lround(mwm_cfg_clamp_d(r, 0.0, 1.0) * (double)max_sc);
         app->need_redraw = true;
       }
     }
@@ -3316,7 +3316,7 @@ static void ptr_button(void *data, struct wl_pointer *pointer, uint32_t serial,
       double span = (double)g.sb_h - thumb_h;
       if (span > 1.0) {
         double r = (app->ptr_y - (double)g.sb_y - (double)app->drag_sb_offset) / span;
-        app->scroll_y = (int)lround(tui_clamp_d(r, 0.0, 1.0) * (double)max_sc);
+        app->scroll_y = (int)lround(mwm_cfg_clamp_d(r, 0.0, 1.0) * (double)max_sc);
       }
     }
     app->need_redraw = true;
@@ -3355,12 +3355,12 @@ static void ptr_button(void *data, struct wl_pointer *pointer, uint32_t serial,
 
     if (hit->kind == GW_PALETTE_CARD && hit->palette_idx >= 0) {
       if (hit->palette_idx >= PALETTE_COUNT) {
-        tui_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset), "custom");
+        mwm_cfg_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset), "custom");
         snprintf(app->status_msg, sizeof(app->status_msg), "Palette: Custom");
       } else {
-        tui_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset),
+        mwm_cfg_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset),
                       PALETTES[hit->palette_idx].id);
-        tui_sync_palette_hex_from_preset(app->state, PALETTES[hit->palette_idx].id);
+        mwm_cfg_sync_palette_hex_from_preset(app->state, PALETTES[hit->palette_idx].id);
         snprintf(app->status_msg, sizeof(app->status_msg), "Palette: %s", PALETTES[hit->palette_idx].name);
       }
       app->dirty = true;
@@ -3373,7 +3373,7 @@ static void ptr_button(void *data, struct wl_pointer *pointer, uint32_t serial,
                hit->label, *hit->bptr ? "true" : "false");
     } else if (hit->kind == GW_SEGMENT_BTN) {
       if (hit->sptr && hit->seg_val) {
-        tui_safe_copy(hit->sptr, hit->scap, hit->seg_val);
+        mwm_cfg_safe_copy(hit->sptr, hit->scap, hit->seg_val);
         /* unify with keyboard; only enable tiling for non-"float" layouts */
         if (strcmp(TABS[app->tab_idx], "tiling") == 0 && hit->sptr == app->state->tiling_layout) {
           app->state->tiling_enabled = (strcmp(hit->seg_val, "float") != 0);
@@ -3399,7 +3399,7 @@ static void ptr_button(void *data, struct wl_pointer *pointer, uint32_t serial,
       app->dirty = true;
       app->reloaded_flash = false;
       snprintf(app->status_msg, sizeof(app->status_msg), "%s = %s",
-               hit->label, tui_tristate_str(*hit->tptr));
+               hit->label, mwm_cfg_tristate_str(*hit->tptr));
     } else if (hit->kind == GW_INPUT_BOX) {
       if (!app->editing_str) {
         start_inline_edit(app, hit);
@@ -3415,7 +3415,7 @@ static void ptr_button(void *data, struct wl_pointer *pointer, uint32_t serial,
       }
     } else if (hit->kind == GW_ACCENT_BTN && hit->is_add_rule) {
       if (app->state->rule_count < MAX_RULES) {
-        tui_rule_init_empty(&app->state->rules[app->state->rule_count++]);
+        mwm_cfg_rule_init_empty(&app->state->rules[app->state->rule_count++]);
         app->dirty = true;
         app->reloaded_flash = false;
         app->scroll_to_bottom_pending = 1;
@@ -3438,7 +3438,7 @@ static void ptr_button(void *data, struct wl_pointer *pointer, uint32_t serial,
       }
     } else if (hit->kind == GW_ACCENT_BTN && hit->is_add_keybind) {
       if (app->state->custom_keybind_count < MAX_CUSTOM_KEYBINDS) {
-        tui_keybind_init_empty(&app->state->custom_keybinds[app->state->custom_keybind_count++]);
+        mwm_cfg_keybind_init_empty(&app->state->custom_keybinds[app->state->custom_keybind_count++]);
         app->dirty = true;
         app->reloaded_flash = false;
         app->scroll_to_bottom_pending = 1;
@@ -3462,26 +3462,26 @@ static void ptr_button(void *data, struct wl_pointer *pointer, uint32_t serial,
     } else if (hit->kind == GW_COLOR_SWATCH) {
       open_color_picker(app, hit);
     } else if (hit->kind == GW_WALLPAPER_CARD && hit->sptr && hit->seg_val) {
-      tui_safe_copy(hit->sptr, hit->scap, hit->seg_val);
+      mwm_cfg_safe_copy(hit->sptr, hit->scap, hit->seg_val);
       app->dirty = true;
       app->reloaded_flash = false;
       apply_wallpaper_live(app);
     } else if (hit->kind == GW_ACTION_BTN) {
       if (hit->action_id == ACT_WP_RESCAN) {
         clear_wp_thumbs(app);
-        tui_rescan_wallpapers();
+        mwm_cfg_rescan_wallpapers();
         snprintf(app->status_msg, sizeof(app->status_msg),
-                 "Rescanned folders: %d wallpapers found", tui_scanned_wallpaper_count());
+                 "Rescanned folders: %d wallpapers found", mwm_cfg_scanned_wallpaper_count());
       } else if (hit->action_id == ACT_WP_APPLY) {
         apply_wallpaper_live(app);
       } else if (hit->action_id == ACT_WP_CLEAR) {
         app->state->wallpaper_path[0] = '\0';
-        tui_safe_copy(app->state->wallpaper_mode, sizeof(app->state->wallpaper_mode), "solid");
+        mwm_cfg_safe_copy(app->state->wallpaper_mode, sizeof(app->state->wallpaper_mode), "solid");
         app->dirty = true;
         app->reloaded_flash = false;
         apply_wallpaper_live(app);
       } else if (hit->action_id == ACT_LOCK_NOW) {
-        if (tui_send_ipc_command("lock_session")) {
+        if (mwm_cfg_send_ipc_command("lock_session")) {
           snprintf(app->status_msg, sizeof(app->status_msg), "Triggered ModernWM session lock");
         } else {
           snprintf(app->status_msg, sizeof(app->status_msg), "ModernWM IPC socket not active (start session to test lock)");
@@ -3658,7 +3658,7 @@ static void process_key_press(WaylandGui *app, uint32_t keycode) {
   }
   if ((sym == XKB_KEY_a || sym == XKB_KEY_A) && strcmp(TABS[app->tab_idx], "decoration") == 0) {
     if (app->state->rule_count < MAX_RULES) {
-      tui_rule_init_empty(&app->state->rules[app->state->rule_count++]);
+      mwm_cfg_rule_init_empty(&app->state->rules[app->state->rule_count++]);
       app->dirty = true;
       app->reloaded_flash = false;
       app->scroll_to_bottom_pending = 1;
@@ -3669,7 +3669,7 @@ static void process_key_press(WaylandGui *app, uint32_t keycode) {
   }
   if ((sym == XKB_KEY_a || sym == XKB_KEY_A) && strcmp(TABS[app->tab_idx], "keybinds") == 0) {
     if (app->state->custom_keybind_count < MAX_CUSTOM_KEYBINDS) {
-      tui_keybind_init_empty(&app->state->custom_keybinds[app->state->custom_keybind_count++]);
+      mwm_cfg_keybind_init_empty(&app->state->custom_keybinds[app->state->custom_keybind_count++]);
       app->dirty = true;
       app->reloaded_flash = false;
       app->scroll_to_bottom_pending = 1;
@@ -3736,12 +3736,12 @@ static void process_key_press(WaylandGui *app, uint32_t keycode) {
   } else if (f && (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space)) {
     if (f->kind == GW_PALETTE_CARD && f->palette_idx >= 0) {
       if (f->palette_idx >= PALETTE_COUNT) {
-        tui_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset), "custom");
+        mwm_cfg_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset), "custom");
         snprintf(app->status_msg, sizeof(app->status_msg), "Palette: Custom");
       } else {
-        tui_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset),
+        mwm_cfg_safe_copy(app->state->palette_preset, sizeof(app->state->palette_preset),
                       PALETTES[f->palette_idx].id);
-        tui_sync_palette_hex_from_preset(app->state, PALETTES[f->palette_idx].id);
+        mwm_cfg_sync_palette_hex_from_preset(app->state, PALETTES[f->palette_idx].id);
         snprintf(app->status_msg, sizeof(app->status_msg), "Palette: %s", PALETTES[f->palette_idx].name);
       }
       app->dirty = true;
@@ -3752,7 +3752,7 @@ static void process_key_press(WaylandGui *app, uint32_t keycode) {
       app->reloaded_flash = false;
     } else if (f->kind == GW_SEGMENT_BTN) {
       if (f->sptr && f->seg_val) {
-        tui_safe_copy(f->sptr, f->scap, f->seg_val);
+        mwm_cfg_safe_copy(f->sptr, f->scap, f->seg_val);
         if (strcmp(TABS[app->tab_idx], "tiling") == 0 && f->sptr == app->state->tiling_layout) {
           app->state->tiling_enabled = (strcmp(f->seg_val, "float") != 0);
         }
@@ -3767,7 +3767,7 @@ static void process_key_press(WaylandGui *app, uint32_t keycode) {
       start_inline_edit(app, f);
     } else if (f->kind == GW_ACCENT_BTN && f->is_add_rule) {
       if (app->state->rule_count < MAX_RULES) {
-        tui_rule_init_empty(&app->state->rules[app->state->rule_count++]);
+        mwm_cfg_rule_init_empty(&app->state->rules[app->state->rule_count++]);
         app->dirty = true;
         app->reloaded_flash = false;
         app->scroll_to_bottom_pending = 1;
@@ -3784,7 +3784,7 @@ static void process_key_press(WaylandGui *app, uint32_t keycode) {
       }
     } else if (f->kind == GW_ACCENT_BTN && f->is_add_keybind) {
       if (app->state->custom_keybind_count < MAX_CUSTOM_KEYBINDS) {
-        tui_keybind_init_empty(&app->state->custom_keybinds[app->state->custom_keybind_count++]);
+        mwm_cfg_keybind_init_empty(&app->state->custom_keybinds[app->state->custom_keybind_count++]);
         app->dirty = true;
         app->reloaded_flash = false;
         app->scroll_to_bottom_pending = 1;
@@ -3804,26 +3804,26 @@ static void process_key_press(WaylandGui *app, uint32_t keycode) {
     } else if (f->kind == GW_COLOR_SWATCH) {
       open_color_picker(app, f);
     } else if (f->kind == GW_WALLPAPER_CARD && f->sptr && f->seg_val) {
-      tui_safe_copy(f->sptr, f->scap, f->seg_val);
+      mwm_cfg_safe_copy(f->sptr, f->scap, f->seg_val);
       app->dirty = true;
       app->reloaded_flash = false;
       apply_wallpaper_live(app);
     } else if (f->kind == GW_ACTION_BTN) {
       if (f->action_id == ACT_WP_RESCAN) {
         clear_wp_thumbs(app);
-        tui_rescan_wallpapers();
+        mwm_cfg_rescan_wallpapers();
         snprintf(app->status_msg, sizeof(app->status_msg),
-                 "Rescanned folders: %d wallpapers found", tui_scanned_wallpaper_count());
+                 "Rescanned folders: %d wallpapers found", mwm_cfg_scanned_wallpaper_count());
       } else if (f->action_id == ACT_WP_APPLY) {
         apply_wallpaper_live(app);
       } else if (f->action_id == ACT_WP_CLEAR) {
         app->state->wallpaper_path[0] = '\0';
-        tui_safe_copy(app->state->wallpaper_mode, sizeof(app->state->wallpaper_mode), "solid");
+        mwm_cfg_safe_copy(app->state->wallpaper_mode, sizeof(app->state->wallpaper_mode), "solid");
         app->dirty = true;
         app->reloaded_flash = false;
         apply_wallpaper_live(app);
       } else if (f->action_id == ACT_LOCK_NOW) {
-        if (tui_send_ipc_command("lock_session")) {
+        if (mwm_cfg_send_ipc_command("lock_session")) {
           snprintf(app->status_msg, sizeof(app->status_msg), "Triggered ModernWM session lock");
         } else {
           snprintf(app->status_msg, sizeof(app->status_msg), "ModernWM IPC socket not active (start session to test lock)");
@@ -3976,7 +3976,7 @@ static WOutput *find_output(WaylandGui *app, struct wl_output *o);
 
 static void output_scale(void *data, struct wl_output *output, int32_t factor) {
   WaylandGui *app = (WaylandGui *)data;
-  int sc = tui_clamp_i(factor, 1, 4);
+  int sc = mwm_cfg_clamp_i(factor, 1, 4);
   WOutput *wo = find_output(app, output);
   if (wo) wo->scale = sc;
   recompute_output_scale(app);   /* derive output_scale from surface's active outputs */
@@ -4051,7 +4051,7 @@ static void recompute_output_scale(WaylandGui *app) {
     for (int j = 0; j < app->output_count; j++)
       if (app->outputs[j].scale > sc) sc = app->outputs[j].scale;
   }
-  sc = tui_clamp_i(sc, 1, 4);
+  sc = mwm_cfg_clamp_i(sc, 1, 4);
   if (sc != app->output_scale) { app->output_scale = sc; app->need_redraw = true; }
 }
 
@@ -4159,7 +4159,7 @@ static const struct wl_registry_listener registry_listener = {
 
 /* ---------- Entry Point ---------- */
 
-int tui_run_wayland_gui(ModernwmConfigState *state, bool existed,
+int mwm_cfg_run_wayland_gui(ModernwmConfigState *state, bool existed,
                         const char *config_dir, const char *config_path,
                         int initial_tab) {
   WaylandGui app;
@@ -4168,7 +4168,7 @@ int tui_run_wayland_gui(ModernwmConfigState *state, bool existed,
   app.config_dir = config_dir;
   app.config_path = config_path;
   build_display_path(config_path, app.display_path, sizeof(app.display_path));
-  app.tab_idx = tui_clamp_i(initial_tab, 0, TAB_COUNT - 1);
+  app.tab_idx = mwm_cfg_clamp_i(initial_tab, 0, TAB_COUNT - 1);
   app.output_scale = 1;
   app.win_w = 1040;
   app.win_h = 720;
@@ -4181,10 +4181,10 @@ int tui_run_wayland_gui(ModernwmConfigState *state, bool existed,
   int rc = 0;
 
   if (existed) {
-    tui_safe_copy(app.status_msg, sizeof(app.status_msg),
+    mwm_cfg_safe_copy(app.status_msg, sizeof(app.status_msg),
                   "Saves directly to modernwm.config & live-reloads ModernWM");
   } else {
-    tui_safe_copy(app.status_msg, sizeof(app.status_msg),
+    mwm_cfg_safe_copy(app.status_msg, sizeof(app.status_msg),
                   "Using defaults — click Save & Reload [S] to write");
   }
 
@@ -4314,33 +4314,33 @@ cleanup:
   return rc;
 }
 
-/* ---------- Primary GUI entry point (active when built with MWM_CONFIG_GUI_MAIN) ---------- */
+/* ---------- Primary GUI entry point ---------- */
 
-#if defined(MWM_CONFIG_GUI_MAIN)
 int main(int argc, char **argv) {
   modernwm_migrate_legacy_config_if_needed();
 
-  bool force_cli = false;
   int initial_tab = 0;
 
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--cli") == 0 || strcmp(argv[i], "--terminal") == 0 ||
         strcmp(argv[i], "-t") == 0) {
-      force_cli = true;
+      fprintf(stderr,
+              "mwm-config-cli: terminal TUI has been removed; use the Wayland GUI.\n");
+      return 2;
     } else if (strcmp(argv[i], "--tab") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "mwm-config-cli: --tab requires a tab name\n");
         return 2;
       }
       const char *tabname = argv[++i];
-      if (!tui_tab_name_valid(tabname)) {
+      if (!mwm_cfg_tab_name_valid(tabname)) {
         fprintf(stderr, "mwm-config-cli: unknown tab '%s'\n", tabname);
         return 2;
       }
-      initial_tab = tui_find_tab_index(tabname);
+      initial_tab = mwm_cfg_find_tab_index(tabname);
     } else if (strcmp(argv[i], "--wallpaper-picker") == 0 ||
                strcmp(argv[i], "--wallpaper") == 0) {
-      initial_tab = tui_find_tab_index("wallpaper");
+      initial_tab = mwm_cfg_find_tab_index("wallpaper");
     } else if (strcmp(argv[i], "--version") == 0 || strcmp(argv[i], "-v") == 0) {
       printf("mwm-config-cli %s (ModernWM Configuration)\n", MODERNWM_VERSION);
       return 0;
@@ -4349,7 +4349,7 @@ int main(int argc, char **argv) {
              "  (default)                             Opens native Wayland ModernWM Configuration GUI\n"
              "  --tab <name>                          Open directly on tab (wallpaper|decoration|tiling|colors|status_bar|keybinds|session|renderer|lock_idle)\n"
              "  --wallpaper-picker                    Open directly on the built-in Wallpaper Picker tab\n"
-             "  --cli                                 Force terminal TUI mode (GUI build: not available)\n"
+
              "  --set-wallpaper <path|none> [mode]    Set built-in wallpaper (modes: fill|fit|stretch|center|tile|solid)\n"
              "  --wallpaper-mode <mode>               Set wallpaper scaling mode\n"
              "  --wallpaper-color <#RRGGBB|none>      Set solid/letterbox background hex color\n"
@@ -4361,7 +4361,7 @@ int main(int argc, char **argv) {
                strcmp(argv[i], "--wallpaper-color") == 0 ||
                strcmp(argv[i], "--get-wallpaper") == 0 ||
                strcmp(argv[i], "--list-wallpapers") == 0) {
-      return handle_wallpaper_cli(argc - i, argv + i);
+      return mwm_cfg_handle_wallpaper_cli(argc - i, argv + i);
     } else {
       fprintf(stderr, "mwm-config-cli: unknown argument '%s'\n", argv[i]);
       return 2;
@@ -4374,24 +4374,15 @@ int main(int argc, char **argv) {
   modernwm_get_config_path(config_path, sizeof(config_path));
 
   ModernwmConfigState state;
-  bool existed = tui_load_config(&state, config_path);
-
-  if (force_cli) {
-    fprintf(stderr,
-            "mwm-config-cli: terminal TUI is not built into the GUI entry point.\n"
-            "  Build the terminal variant with:  make config-cli MWM_CONFIG_GUI_MAIN=\n");
-    return 2;
-  }
+  bool existed = mwm_cfg_load_config(&state, config_path);
 
   const char *wdisp = getenv("WAYLAND_DISPLAY");
   if (!wdisp || !wdisp[0]) {
     fprintf(stderr,
             "mwm-config-cli: no Wayland display (WAYLAND_DISPLAY unset).\n"
-            "  Start ModernWM/Wayland, or build the terminal variant:\n"
-            "  make config-cli MWM_CONFIG_GUI_MAIN=\n");
+            "  Start ModernWM/Wayland, then try again.\n");
     return 1;
   }
 
-  return tui_run_wayland_gui(&state, existed, config_dir, config_path, initial_tab);
+  return mwm_cfg_run_wayland_gui(&state, existed, config_dir, config_path, initial_tab);
 }
-#endif /* MWM_CONFIG_GUI_MAIN */

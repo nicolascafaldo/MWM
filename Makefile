@@ -49,12 +49,10 @@ MLOCK_SRC    := src/mlock/mlock.c src/common/modernwm-common.c src/common/modern
 MNOTIFY_BIN  := build/mnotify
 MNOTIFY_SRC  := src/mnotify/mnotify.c src/common/modernwm-common.c
 CFG_BIN      := build/mwm-config-cli
-CFG_SRC      := src/mwm-config/mwm-config-cli.c src/common/modernwm-common.c src/common/mwm_ipc_proto.c
+CFG_SRC      := src/mwm-config/mwm-config-engine.c src/common/modernwm-common.c src/common/mwm_ipc_proto.c
 CFG_GUI_SRC  := src/mwm-config/mwm-config-wayland.c src/common/modernwm-img.c
-# mwm-config-cli entry point: GUI primary by default (MWM_CONFIG_GUI_MAIN=1).
-# Set MWM_CONFIG_GUI_MAIN= (empty) to build the terminal CLI/TUI entry point instead.
-# Both entry points link into one build/mwm-config-cli binary (exactly one main()).
-MWM_CONFIG_GUI_MAIN ?= 1
+# mwm-config-cli is a single Wayland GUI entry point (the legacy terminal
+# CLI/TUI has been removed); the same binary also carries the wallpaper flags.
 MSHOT_BIN    := build/mshot
 MSHOT_SRC    := src/mshot/mshot.c src/common/modernwm-common.c src/common/mwm_ipc_proto.c
 MCLIP_BIN    := build/mclip
@@ -150,9 +148,9 @@ $(DATACTRL_PROTO_C):
 	@test -f "$(DATACTRL_XML)" || { echo "[modernwm:error] wlr-data-control-unstable-v1.xml not found."; exit 1; }
 	@t="$@.tmp.$$$$"; "$(WAYLAND_SCANNER)" private-code "$(DATACTRL_XML)" "$$t" && mv -f "$$t" "$@"
 
-.PHONY: all build native compositor launcher mmenu mlock mnotify mshot mclip msandbox waykeyd waykey-cli pam-waykey waykey config-cli tui deps build-check \
+.PHONY: all build native compositor launcher mmenu mlock mnotify mshot mclip msandbox waykeyd waykey-cli pam-waykey waykey config-cli deps build-check \
         install install-native uninstall clean-install fresh \
-        run config-run tui-run test mutate tarball rpm clean help
+        run config-run test mutate tarball rpm clean help
 
 all: build
 
@@ -170,8 +168,7 @@ help:
 	@echo "  mclip (v0.1.0)               Native wlr-data-control clipboard daemon & history manager (build/mclip)"
 	@echo "  msandbox (v0.1.0)            Zero-dependency Linux namespaces + Landlock LSM workspace sandbox runner (build/msandbox)"
 	@echo "  waykey (v0.1.0)              Unified Polkit agent + Secret Service daemon, CLI & PAM module (build/waykeyd, build/waykey, build/pam_waykey.so)"
-	@echo "  mwm-config-cli (v0.1.0)      ModernWM Configuration Wayland GUI (primary entry point) + terminal CLI + wallpaper setter (build/mwm-config-cli)"
-	@echo "                               GUI entry point by default (MWM_CONFIG_GUI_MAIN=1); terminal CLI/TUI via: make config-cli MWM_CONFIG_GUI_MAIN="
+	@echo "  mwm-config-cli (v0.1.0)      ModernWM Configuration Wayland GUI + wallpaper setter (build/mwm-config-cli)"
 	@echo ""
 	@echo "Targets:"
 	@echo "  make deps            Install minimal Fedora native OS packages (wlroots-devel, wayland-protocols, etc.)"
@@ -186,7 +183,7 @@ help:
 	@echo "  make mclip           Compile only $(MCLIP_BIN)"
 	@echo "  make msandbox        Compile only $(MSANDBOX_BIN)"
 	@echo "  make waykey          Compile unified Polkit & Secret Service suite ($(WAYKEYD_BIN), $(WAYKEY_BIN), $(PAM_WAYKEY_SO))"
-	@echo "  make config-cli      Compile only $(CFG_BIN) (alias: make tui)"
+	@echo "  make config-cli      Compile only $(CFG_BIN)"
 	@echo "  make install         Install native C11 binaries, PAM config, fonts, portals, and desktop sessions"
 	@echo "  make install-native  Alias for make install"
 	@echo "  make clean-install   Remove previous ModernWM installs & build cache"
@@ -473,20 +470,19 @@ $(CFG_BIN): $(CFG_SRC) $(CFG_GUI_SRC)
 	   [ -f "$$XDG_XML" ] && \
 	   "$(PKG_CONFIG)" --exists wayland-client pangocairo cairo xkbcommon 2>/dev/null; then \
 		$(MAKE) "$(CLIENT_PROTO_H)" "$(PROTO_C)"; \
-		GUI_CFLAGS="-DMODERNWM_HAS_WAYLAND_GUI=1 -DMODERNWM_HAS_CAIRO_PANGO=1 $(if $(filter 1,$(MWM_CONFIG_GUI_MAIN)),-DMWM_CONFIG_GUI_MAIN=1) -Isrc/compositor -Isrc/common -Isrc/mwm-config $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon)"; \
+		GUI_CFLAGS="-DMODERNWM_HAS_WAYLAND_GUI=1 -DMODERNWM_HAS_CAIRO_PANGO=1 -Isrc/compositor -Isrc/common -Isrc/mwm-config $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon)"; \
 		GUI_LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo xkbcommon) -lm"; \
 		if "$(PKG_CONFIG)" --exists libjpeg 2>/dev/null; then \
 			GUI_CFLAGS="$$GUI_CFLAGS -DMODERNWM_HAS_LIBJPEG=1 $$("$(PKG_CONFIG)" --cflags libjpeg)"; \
 			GUI_LIBS="$$GUI_LIBS $$("$(PKG_CONFIG)" --libs libjpeg)"; \
 		fi; \
-		echo "[modernwm] Compiling native Wayland + CLI configurator (mwm-config-cli)..."; \
+		echo "[modernwm] Compiling native Wayland configurator (mwm-config-cli)..."; \
 		"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter $$GUI_CFLAGS -o "$(CFG_BIN)" $(CFG_SRC) $(CFG_GUI_SRC) "$(PROTO_C)" $(HARDEN_LDFLAGS) $$GUI_LIBS; \
 	else \
-		echo "[modernwm] Compiling native C11 terminal configuration CLI fallback (mwm-config-cli)..."; \
-		"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -Isrc/mwm-config -o "$(CFG_BIN)" $(CFG_SRC) $(HARDEN_LDFLAGS) -lm; \
+		echo "[modernwm:error] mwm-config-cli requires Wayland GUI dependencies."; \
+		echo "  Install wayland-client, wayland-protocols, pangocairo, cairo, xkbcommon (try 'make deps')."; \
+		exit 1; \
 	fi
-
-tui: config-cli
 
 native: compositor launcher mmenu mlock mnotify mshot mclip msandbox waykey config-cli
 	@mkdir -p build && touch build/.native-stamp
@@ -613,8 +609,6 @@ run: native
 
 config-run: config-cli
 	./$(CFG_BIN)
-
-tui-run: config-run
 
 test:
 	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found."; exit 1; }

@@ -13,7 +13,7 @@ ModernWM is a foundation-free, pure-C11 Wayland tiling compositor (wlroots 0.20)
 - `src/mclip/` — Native `wlr-data-control-unstable-v1` clipboard daemon & history manager (`mclip`).
 - `src/msandbox/` — Zero-dependency Linux namespaces + Landlock LSM workspace sandbox runner (`msandbox`).
 - `src/launcher/` — Zero-dependency CLI fuzzy application launcher (`modernwm-launcher`).
-- `src/mwm-config/` — Native Wayland GUI & terminal CLI configurator (`mwm-config-cli`).
+- `src/mwm-config/` — Native Wayland GUI configurator (`mwm-config-cli`).
 
 ## Build, Test & Install (Fedora 44 / 45 via `dnf` + `make`)
 

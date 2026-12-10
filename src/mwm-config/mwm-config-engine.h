@@ -1,5 +1,5 @@
-#ifndef MWM_CONFIG_CLI_H
-#define MWM_CONFIG_CLI_H
+#ifndef MWM_CONFIG_ENGINE_H
+#define MWM_CONFIG_ENGINE_H
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -28,15 +28,9 @@ typedef struct {
   Rgb star_core;
   Rgb ok;
   Rgb danger;
-} TuiPalette;
+} MwmPalette;
 
-
-
-/* ModernWM configuration section tabs */
-
-
-
-extern const TuiPalette PALETTES[];
+extern const MwmPalette PALETTES[];
 extern const int PALETTE_COUNT;
 
 /* ModernWM configuration section tabs */
@@ -208,53 +202,53 @@ typedef struct {
   size_t preserved_extra_cap;
 } ModernwmConfigState;
 
-/* Shared utility & config API (implemented in mwm-config-cli.c) */
-void tui_safe_copy(char *dst, size_t cap, const char *src);
-char *tui_trim_inplace(char *s);
-int tui_ci_eq(const char *a, const char *b);
-double tui_clamp_d(double v, double lo, double hi);
-int tui_clamp_i(int v, int lo, int hi);
-Rgb tui_mix_rgb(Rgb a, Rgb b, double t);
-void tui_rule_init_empty(DecoRule *r);
-void tui_keybind_init_empty(CustomKeybind *kb);
-const char *tui_tristate_str(TriState t);
-const TuiPalette *tui_find_palette(const char *id);
-bool tui_parse_hex_rgb(const char *raw, Rgb *out);
-void tui_normalize_hex_opt(const char *raw, char *out, size_t cap, bool allow_empty);
-void tui_sync_palette_hex_from_preset(ModernwmConfigState *s, const char *preset_id);
-bool tui_palette_matches_preset(const ModernwmConfigState *s, const TuiPalette *p);
-void tui_resolve_active_palette(const ModernwmConfigState *s, TuiPalette *out);
-void tui_resolve_border_rgbs(const ModernwmConfigState *s, const TuiPalette *pal,
-                             bool active, Rgb *out_a, Rgb *out_b);
-bool tui_load_config(ModernwmConfigState *s, const char *config_path);
-void tui_free_config(ModernwmConfigState *s);
-void tui_write_full_config(FILE *fp, const ModernwmConfigState *s);
-bool tui_save_and_reload(const ModernwmConfigState *s, const char *config_dir,
-                         const char *config_path, bool *reloaded_flag,
-                         char *status, size_t status_cap);
-int tui_scanned_wallpaper_count(void);
-const char *tui_scanned_wallpaper_path(int idx);
-void tui_rescan_wallpapers(void);
-bool tui_send_ipc_command(const char *cmd);
+/* Shared utility & config API (implemented in mwm-config-engine.c) */
+void mwm_cfg_safe_copy(char *dst, size_t cap, const char *src);
+char *mwm_cfg_trim_inplace(char *s);
+int mwm_cfg_ci_eq(const char *a, const char *b);
+double mwm_cfg_clamp_d(double v, double lo, double hi);
+int mwm_cfg_clamp_i(int v, int lo, int hi);
+Rgb mwm_cfg_mix_rgb(Rgb a, Rgb b, double t);
+void mwm_cfg_rule_init_empty(DecoRule *r);
+void mwm_cfg_keybind_init_empty(CustomKeybind *kb);
+const char *mwm_cfg_tristate_str(TriState t);
+const MwmPalette *mwm_cfg_find_palette(const char *id);
+bool mwm_cfg_parse_hex_rgb(const char *raw, Rgb *out);
+void mwm_cfg_normalize_hex_opt(const char *raw, char *out, size_t cap, bool allow_empty);
+void mwm_cfg_sync_palette_hex_from_preset(ModernwmConfigState *s, const char *preset_id);
+bool mwm_cfg_palette_matches_preset(const ModernwmConfigState *s, const MwmPalette *p);
+void mwm_cfg_resolve_active_palette(const ModernwmConfigState *s, MwmPalette *out);
+void mwm_cfg_resolve_border_rgbs(const ModernwmConfigState *s, const MwmPalette *pal,
+                                 bool active, Rgb *out_a, Rgb *out_b);
+bool mwm_cfg_load_config(ModernwmConfigState *s, const char *config_path);
+void mwm_cfg_free_config(ModernwmConfigState *s);
+void mwm_cfg_write_full_config(FILE *fp, const ModernwmConfigState *s);
+bool mwm_cfg_save_and_reload(const ModernwmConfigState *s, const char *config_dir,
+                             const char *config_path, bool *reloaded_flag,
+                             char *status, size_t status_cap);
+int mwm_cfg_scanned_wallpaper_count(void);
+const char *mwm_cfg_scanned_wallpaper_path(int idx);
+void mwm_cfg_rescan_wallpapers(void);
+bool mwm_cfg_send_ipc_command(const char *cmd);
 /* false if the path contains controls (incl CR/LF) or '"' and so cannot be
  * represented in the quoted set_wallpaper IPC form */
-bool tui_wallpaper_path_ipc_safe(const char *path);
-int tui_find_tab_index(const char *name);
-bool tui_tab_name_valid(const char *name);
+bool mwm_cfg_wallpaper_path_ipc_safe(const char *path);
+int mwm_cfg_find_tab_index(const char *name);
+bool mwm_cfg_tab_name_valid(const char *name);
 
 /* Wallpaper getter/setter CLI subcommands (--set-wallpaper, --get-wallpaper,
- * --list-wallpapers, ...). Implemented in mwm-config-cli.c; exposed so the
+ * --list-wallpapers, ...). Implemented in mwm-config-engine.c; exposed so the
  * Wayland GUI entry point (mwm-config-wayland.c) can route wallpaper flags to it. */
-int handle_wallpaper_cli(int argc, char **argv);
-size_t tui_utf8_decode_cp(const char *s, uint32_t *out_cp);
-int tui_utf8_char_count(const char *s);
+int mwm_cfg_handle_wallpaper_cli(int argc, char **argv);
+size_t mwm_cfg_utf8_decode_cp(const char *s, uint32_t *out_cp);
+int mwm_cfg_utf8_char_count(const char *s);
 
 #ifdef MODERNWM_HAS_WAYLAND_GUI
 /* Runs the native Wayland + PangoCairo ModernWM Configuration GUI window.
  * Returns 0 on clean exit, or -1 if Wayland display connection fails. */
-int tui_run_wayland_gui(ModernwmConfigState *state, bool existed,
-                        const char *config_dir, const char *config_path,
-                        int initial_tab);
+int mwm_cfg_run_wayland_gui(ModernwmConfigState *state, bool existed,
+                            const char *config_dir, const char *config_path,
+                            int initial_tab);
 #endif
 
-#endif /* MWM_CONFIG_CLI_H */
+#endif /* MWM_CONFIG_ENGINE_H */

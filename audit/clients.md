@@ -41,7 +41,7 @@ Headline: **no critical/high auth bypass in `mlock`'s PAM path** (fail-closed
 
 ## F5 — Low — mwm-config sends wallpaper paths over line IPC without CR/LF escaping
 
-- Locations: `src/mwm-config/mwm-config-wayland.c:3026-3037`; `src/mwm-config/mwm-config-cli.c:1409-1466, 3522-3530`
+- Locations: `src/mwm-config/mwm-config-wayland.c`; `src/mwm-config/mwm-config-engine.c` (wallpaper IPC)
 - A wallpaper file named with embedded newline+quotes corrupts the request.
   Current compositor reads one request per connection (verified), so
   impact is truncation today; latent injection hazard. Launcher already
@@ -70,13 +70,13 @@ Headline: **no critical/high auth bypass in `mlock`'s PAM path** (fail-closed
 
 ## F9 — Low — Config TUI writes config strings to terminal unsanitised
 
-- Locations: `src/mwm-config/mwm-config-cli.c:1788-1807, 1917`
-- `flush_canvas` emits cell bytes raw — ESC/OSC sequences in config values
-  (paths, rules, binds) inject terminal escapes (e.g. OSC 52) on open.
+- Resolved: the terminal TUI has been removed from `mwm-config-cli`.
+- Previously `flush_canvas` emitted cell bytes raw — ESC/OSC sequences in config
+  values (paths, rules, binds) could inject terminal escapes (e.g. OSC 52) on open.
 
 ## F10 — Low — Config-save SIGUSR2 fallback can signal the wrong process
 
-- Locations: `src/mwm-config/mwm-config-cli.c:1499-1535`
+- Locations: `src/mwm-config/mwm-config-engine.c` (`signal_compositor_usr2`)
 - `/proc` scan matches argv[0] basename; spoofable argv[0] or PID-reuse race
   → SIGUSR2 to an innocent same-uid process on every save.
 
