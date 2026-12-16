@@ -98,16 +98,21 @@ bool waykey_ensure_private_dir(const char *path, uid_t expected_uid) {
   return true;
 }
 
+/* Return true if `path` lives at or under `prefix` (prefix itself or prefix/...).
+ * Neither argument may be NULL or empty. Rejects traversal: "under" means a
+ * literal string prefix followed by '/' or NUL, so /run/user/1000/evil does
+ * not match prefix /run/user/100. */
+static bool waykey_path_under_prefix(const char *path, const char *prefix) {
+  if (!path || !path[0] || !prefix || !prefix[0]) return false;
+  size_t plen = strlen(prefix);
+  if (strncmp(path, prefix, plen) != 0) return false;
+  return path[plen] == '\0' || path[plen] == '/';
+}
+
 bool waykey_get_control_socket_path(uid_t uid, char *out, size_t out_sz) {
   if (!out || out_sz < 64) return false;
-  const char *env_sock = getenv("WAYKEY_CONTROL_SOCK");
-  if (env_sock && env_sock[0] == '/' && getuid() == uid && geteuid() == uid) {
-    if (strlen(env_sock) < out_sz) {
-      snprintf(out, out_sz, "%s", env_sock);
-      return true;
-    }
-  }
 
+  /* Build the trusted runtime-dir prefix first (never from attacker env). */
   const char *xrd = NULL;
   if (getuid() == uid && geteuid() == uid) {
     xrd = getenv("XDG_RUNTIME_DIR");
@@ -116,7 +121,25 @@ bool waykey_get_control_socket_path(uid_t uid, char *out, size_t out_sz) {
   if (xrd && xrd[0] == '/') {
     snprintf(base, sizeof(base), "%s", xrd);
   } else {
-    snprintf(base, sizeof(base), "/run/user/%lu", (unsigned long)uid);
+    int n = snprintf(base, sizeof(base), "/run/user/%lu", (unsigned long)uid);
+    if (n <= 0 || (size_t)n >= sizeof(base)) return false;
+  }
+  char sock_prefix[320];
+  int np = snprintf(sock_prefix, sizeof(sock_prefix), "%s/waykey", base);
+  if (np <= 0 || (size_t)np >= sizeof(sock_prefix)) return false;
+
+  /* Env override is allowed only inside the trusted $XDG_RUNTIME_DIR/waykey
+   * tree. Merely starting with '/' is insufficient: an attacker who controls
+   * the environment can point the socket at any path they own. */
+  const char *env_sock = getenv("WAYKEY_CONTROL_SOCK");
+  if (env_sock && env_sock[0] == '/' && getuid() == uid && geteuid() == uid) {
+    if (waykey_path_under_prefix(env_sock, sock_prefix)) {
+      if (strlen(env_sock) < out_sz) {
+        snprintf(out, out_sz, "%s", env_sock);
+        return true;
+      }
+    }
+    /* Override rejected: fall through to the trusted default. */
   }
 
   int n = snprintf(out, out_sz, "%s/waykey/control.sock", base);
@@ -162,44 +185,87 @@ static bool mkdir_p_private(const char *path, mode_t mode) {
   return ok;
 }
 
-bool waykey_get_vault_dir(char *out, size_t out_sz) {
-  if (!out || out_sz < 64) return false;
-  const char *override = getenv("WAYKEY_VAULT_DIR");
-  if (override && override[0] == '/') {
-    if (strlen(override) >= out_sz) return false;
-    snprintf(out, out_sz, "%s", override);
-    return mkdir_p_private(out, 0700);
-  }
-
+/* Resolve the default vault dir and return its trusted parent prefix in `prefix_out`.
+ * Returns false if no trusted default can be determined. */
+static bool waykey_default_vault_prefix(char *prefix_out, size_t prefix_sz,
+                                        char *default_out, size_t default_sz) {
   const char *xdg_data = getenv("XDG_DATA_HOME");
   const char *home = getenv("HOME");
   if (!home || !home[0]) {
     struct passwd *pw = getpwuid(getuid());
     if (pw) home = pw->pw_dir;
   }
-
-  int n = 0;
   if (xdg_data && xdg_data[0] == '/') {
-    n = snprintf(out, out_sz, "%s/modernwm/keyring", xdg_data);
+    int n = snprintf(default_out, default_sz, "%s/modernwm/keyring", xdg_data);
+    if (n <= 0 || (size_t)n >= default_sz) return false;
+    int pn = snprintf(prefix_out, prefix_sz, "%s/modernwm", xdg_data);
+    return pn > 0 && (size_t)pn < prefix_sz;
   } else if (home && home[0] == '/') {
-    n = snprintf(out, out_sz, "%s/.local/share/modernwm/keyring", home);
-  } else {
+    int n = snprintf(default_out, default_sz, "%s/.local/share/modernwm/keyring", home);
+    if (n <= 0 || (size_t)n >= default_sz) return false;
+    int pn = snprintf(prefix_out, prefix_sz, "%s/.local/share/modernwm", home);
+    return pn > 0 && (size_t)pn < prefix_sz;
+  }
+  return false;
+}
+
+bool waykey_get_vault_dir(char *out, size_t out_sz) {
+  if (!out || out_sz < 64) return false;
+
+  /* Trusted default location + its parent prefix (used to validate overrides). */
+  char default_path[512];
+  char prefix[512];
+  if (!waykey_default_vault_prefix(prefix, sizeof(prefix), default_path, sizeof(default_path))) {
     return false;
   }
+
+  const char *override = getenv("WAYKEY_VAULT_DIR");
+  if (override && override[0] == '/') {
+    /* The override must live inside the trusted $XDG_DATA_HOME/modernwm or
+     * $HOME/.local/share/modernwm tree. Merely starting with '/' is not enough. */
+    if (waykey_path_under_prefix(override, prefix)) {
+      if (strlen(override) >= out_sz) return false;
+      snprintf(out, out_sz, "%s", override);
+      return mkdir_p_private(out, 0700);
+    }
+    /* Override rejected: fall through to the trusted default. */
+  }
+
+  int n = snprintf(out, out_sz, "%s", default_path);
   if (n <= 0 || (size_t)n >= out_sz) return false;
   return mkdir_p_private(out, 0700);
 }
 
 bool waykey_get_policy_path(char *out, size_t out_sz) {
   if (!out || out_sz < 64) return false;
+
+  /* Trusted config prefixes: $XDG_CONFIG_HOME/modernwm or $HOME/.config/modernwm. */
+  const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
+  const char *home = getenv("HOME");
+  if (!home || !home[0]) {
+    struct passwd *pw = getpwuid(getuid());
+    if (pw) home = pw->pw_dir;
+  }
+  char prefix[512];
+  bool have_prefix = false;
+  if (xdg_cfg && xdg_cfg[0] == '/') {
+    int pn = snprintf(prefix, sizeof(prefix), "%s/modernwm", xdg_cfg);
+    have_prefix = (pn > 0 && (size_t)pn < sizeof(prefix));
+  } else if (home && home[0] == '/') {
+    int pn = snprintf(prefix, sizeof(prefix), "%s/.config/modernwm", home);
+    have_prefix = (pn > 0 && (size_t)pn < sizeof(prefix));
+  }
+
+  /* Env override is allowed only inside the trusted config-modernwm tree.
+   * access(R_OK) alone is insufficient: an attacker controls their own env
+   * and can point this at any readable file they planted. */
   const char *env_p = getenv("WAYKEY_POLICY_PATH");
-  if (env_p && env_p[0] && access(env_p, R_OK) == 0) {
+  if (env_p && env_p[0] && have_prefix && waykey_path_under_prefix(env_p, prefix) &&
+      access(env_p, R_OK) == 0) {
     int n = snprintf(out, out_sz, "%s", env_p);
     return (n > 0 && (size_t)n < out_sz);
   }
 
-  const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
-  const char *home = getenv("HOME");
   char candidate[512];
   if (xdg_cfg && xdg_cfg[0] == '/') {
     int cn = snprintf(candidate, sizeof(candidate), "%s/modernwm/waykey-policy.json", xdg_cfg);
@@ -300,42 +366,14 @@ bool waykey_is_pid_sandboxed(pid_t pid) {
     fclose(fp);
   }
 
-  /* 4. Scan /proc/<pid>/environ (up to 1 MiB) for MODERNWM_SANDBOX= marker. */
-  snprintf(peer_path, sizeof(peer_path), "/proc/%ld/environ", (long)pid);
-  int fd = open(peer_path, O_RDONLY | O_CLOEXEC);
-  if (fd >= 0) {
-    size_t cap = 1048576;
-    char *buf = (char *)malloc(cap + 1);
-    if (buf) {
-      size_t total = 0;
-      while (total < cap) {
-        ssize_t n = read(fd, buf + total, cap - total);
-        if (n < 0) {
-          if (errno == EINTR) continue;
-          break;
-        }
-        if (n == 0) break;
-        total += (size_t)n;
-      }
-      buf[total] = '\0';
-      size_t off = 0;
-      bool found = false;
-      while (off < total) {
-        const char *entry = buf + off;
-        if (strncmp(entry, "MODERNWM_SANDBOX=", 17) == 0 && entry[17] != '\0' &&
-            strcmp(entry + 17, "off") != 0 && strcmp(entry + 17, "0") != 0) {
-          found = true;
-          break;
-        }
-        off += strlen(entry) + 1;
-      }
-      free(buf);
-      close(fd);
-      if (found) return true;
-    } else {
-      close(fd);
-    }
-  }
+  /* NOTE: /proc/<pid>/environ (MODERNWM_SANDBOX=) is deliberately NOT used as
+   * an affirmative sandbox signal. Any unprivileged process controls its own
+   * environment and can set MODERNWM_SANDBOX=1 at exec, so the marker is
+   * trivially spoofable. The user-namespace comparison (step 1) is the primary
+   * non-spoofable signal; cgroup (step 2) and mountinfo (step 3) are kernel
+   * state that cannot be forged from user space. If none of those indicate a
+   * sandbox, the subject is treated as non-sandboxed (fail open for auth
+   * decisions, fail-closed only for missing/unreadable PIDs at the top). */
   return false;
 }
 

@@ -31,8 +31,14 @@
 #include <time.h>
 #include <unistd.h>
 
-#if !defined(WAYKEY_USE_OPENSSL) && !defined(WAYKEY_ALLOW_TEST_CRYPTO)
-#error "waykey_vault.c must be built with -DWAYKEY_USE_OPENSSL=1 (or -DWAYKEY_ALLOW_TEST_CRYPTO=1 for host unit tests only)"
+#if defined(WAYKEY_USE_OPENSSL)
+/* Production: OpenSSL 3 EVP_KDF Argon2id + AES-256-GCM at rest. */
+#elif defined(WAYKEY_ALLOW_TEST_CRYPTO) && defined(WAYKEY_BUILD_TEST)
+/* Host unit-test only: deterministic AEAD framing test backend. Requires both
+ * WAYKEY_ALLOW_TEST_CRYPTO and WAYKEY_BUILD_TEST so the weak test backend can
+ * never be compiled into a production waykeyd/waykey/pam_waykey build. */
+#else
+#error "waykey_vault.c must be built with -DWAYKEY_USE_OPENSSL=1 (production) or with both -DWAYKEY_ALLOW_TEST_CRYPTO=1 -DWAYKEY_BUILD_TEST=1 (host unit tests only)"
 #endif
 
 #ifdef WAYKEY_USE_OPENSSL

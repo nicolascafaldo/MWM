@@ -622,7 +622,7 @@ test:
 		rm -f build/.asan_probe; \
 		echo "[modernwm:warn] libasan/libubsan not installed; running C11 unit suite without sanitizers (install via: sudo dnf install libasan libubsan)"; \
 	fi; \
-	CRYPTO_CFLAGS="-DWAYKEY_ALLOW_TEST_CRYPTO=1"; CRYPTO_LIBS=""; \
+	CRYPTO_CFLAGS="-DWAYKEY_ALLOW_TEST_CRYPTO=1 -DWAYKEY_BUILD_TEST=1"; CRYPTO_LIBS=""; \
 	if command -v "$(PKG_CONFIG)" >/dev/null 2>&1 && "$(PKG_CONFIG)" --exists libcrypto 2>/dev/null; then \
 		CRYPTO_CFLAGS="-DWAYKEY_USE_OPENSSL=1 $$("$(PKG_CONFIG)" --cflags libcrypto)"; \
 		CRYPTO_LIBS="$$("$(PKG_CONFIG)" --libs libcrypto)"; \

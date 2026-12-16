@@ -109,12 +109,34 @@ static void close_inherited_fds(void) {
   for (int fd = STDERR_FILENO + 1; fd < 1024; fd++) close(fd);
 }
 
+/*
+ * Authenticate the waykeyd binary before exec (F8): require a regular file
+ * owned by root (the installing UID), not group/world-writable, with the
+ * expected basename. This prevents a local user who can plant a binary at a
+ * fixed path from getting code execution as the target user at login.
+ * A hash-based check would be stronger but requires a trusted manifest; this
+ * ownership/mode check is the minimal practical gate.
+ */
+static bool verify_waykeyd_binary(const char *path) {
+  if (!path || !path[0]) return false;
+  const char *base = strrchr(path, '/');
+  base = base ? base + 1 : path;
+  if (strcmp(base, "waykeyd") != 0) return false;
+
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false;
+  if (st.st_uid != 0) return false;              /* installed by root */
+  if ((st.st_mode & (S_IWGRP | S_IWOTH)) != 0) return false; /* not group/other-writable */
+  if ((st.st_mode & S_IXUSR) == 0) return false; /* owner-executable */
+  return true;
+}
+
 static bool spawn_waykeyd_for_user(pam_handle_t *pamh, const struct passwd *pw) {
   if (!pw || pw->pw_uid == 0) return false;
 
   const char *bin = NULL;
-  if (access("/usr/bin/waykeyd", X_OK) == 0) bin = "/usr/bin/waykeyd";
-  else if (access("/usr/local/bin/waykeyd", X_OK) == 0) bin = "/usr/local/bin/waykeyd";
+  if (verify_waykeyd_binary("/usr/bin/waykeyd")) bin = "/usr/bin/waykeyd";
+  else if (verify_waykeyd_binary("/usr/local/bin/waykeyd")) bin = "/usr/local/bin/waykeyd";
   else return false;
 
   char run_dir[128];
