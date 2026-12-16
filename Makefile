@@ -584,7 +584,8 @@ uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/share/xdg-desktop-portal/modernwm-portals.conf"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/modernwm.desktop"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/mwm-config-cli.desktop"
-	rm -f "$(DESTDIR)$(PREFIX)/lib/systemd/user/modernwm.service"
+	# modernwm.service was never shipped/installed; do not reference it.
+	# The session unit that *is* shipped is modernwm-session.target.
 	rm -f "$(DESTDIR)$(PREFIX)/lib/systemd/user/modernwm-session.target"
 	rm -f "$(DESTDIR)/etc/fonts/conf.d/99-modernwm-fonts.conf"
 	rm -f "$(DESTDIR)$(PREFIX)/share/fontconfig/conf.avail/99-modernwm-fonts.conf"

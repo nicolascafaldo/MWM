@@ -203,8 +203,8 @@ clean_previous_install() {
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user stop modernwm.service >/dev/null 2>&1 || true
-    systemctl --user disable modernwm.service >/dev/null 2>&1 || true
+    systemctl --user stop modernwm-session.target >/dev/null 2>&1 || true
+    systemctl --user disable modernwm-session.target >/dev/null 2>&1 || true
   fi
 
   local known_pkgs=(
@@ -281,7 +281,6 @@ clean_previous_install() {
     for p in \
       "$prefix/share/wayland-sessions/modernwm.desktop" \
       "$prefix/share/xdg-desktop-portal/modernwm-portals.conf" \
-      "$prefix/lib/systemd/user/modernwm.service" \
       "$prefix/lib/systemd/user/modernwm-session.target" \
       "$prefix/share/fonts/modernwm" \
       "$prefix/share/fontconfig/conf.avail/99-modernwm-fonts.conf" \
@@ -312,7 +311,6 @@ clean_previous_install() {
   for p in \
     "$TARGET_HOME/.local/share/wayland-sessions/modernwm.desktop" \
     "$TARGET_HOME/.local/share/xdg-desktop-portal/modernwm-portals.conf" \
-    "$TARGET_HOME/.config/systemd/user/modernwm.service" \
     "$TARGET_HOME/.config/systemd/user/modernwm-session.target" \
     "$TARGET_HOME/.local/share/fonts/modernwm" \
     "$TARGET_HOME/.config/fontconfig/conf.d/99-modernwm-fonts.conf" \
@@ -359,7 +357,6 @@ clean_previous_install() {
     /usr/lib64/security/pam_waykey.so \
     /usr/lib/security/pam_waykey.so \
     /etc/fonts/conf.d/99-modernwm-fonts.conf \
-    /etc/systemd/user/modernwm.service \
     /etc/systemd/user/modernwm-session.target; do
     if [ -L "$p" ] || [ -e "$p" ]; then
       as_root rm -f -- "$p" || true
