@@ -1,6 +1,16 @@
 [Unit]
 Description=ModernWM session
 Documentation=man:systemd.special(7)
+# This is a grouping/binding target, NOT a service launcher. systemd target
+# units do not support ExecStart; the ModernWM session is started by the
+# display-manager desktop entry (packaging/wayland/modernwm.desktop ->
+# Exec=modernwm-session), not by this unit.
+#
+# BindsTo=graphical-session.target keeps the unit's lifetime tied to the
+# graphical session so systemd can track/reflect ModernWM session state.
+# On a pure systemd user-session boot with no display manager, ModernWM
+# does not start automatically here; launch modernwm-session manually or
+# add it to your user autostart.
 BindsTo=graphical-session.target
 Wants=graphical-session-pre.target
 After=graphical-session-pre.target
