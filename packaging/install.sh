@@ -195,11 +195,27 @@ clean_previous_install() {
   require_safe_rm_target "${TARGET_HOME:-}" "target home"
   info "Cleaning previous ModernWM installations..."
 
-  if command -v pkill >/dev/null 2>&1; then
-    local proc_name
+  # Scoped process cleanup: only terminate ecosystem daemons whose executable
+  # lives under a ModernWM install prefix. Blind pkill -x by name would kill
+  # an unrelated user's same-named daemon (audit FS-07). Cross-install PID
+  # tracking requires compositor cooperation (out of shell scope here), so we
+  # approximate by checking /proc/<pid>/exe against known prefixes.
+  if command -v pgrep >/dev/null 2>&1 && command -v readlink >/dev/null 2>&1; then
+    local proc_name pid exe kill_pids=""
     for proc_name in mwm-config-cli mmenu mlock mnotify mclip mshot waykeyd modernwm-launcher; do
-      pkill -x "$proc_name" >/dev/null 2>&1 || true
+      for pid in $(pgrep -x "$proc_name" 2>/dev/null || true); do
+        exe="$(readlink "/proc/$pid/exe" 2>/dev/null || true)"
+        case "$exe" in
+          /usr/bin/*|/usr/local/bin/*|"${PREFIX:-/nonexistent}"/bin/*|"$TARGET_HOME"/.local/bin/*)
+            kill_pids="$kill_pids $pid" ;;
+          *)
+            warn "Not killing unrelated $proc_name (pid $pid, exe ${exe:-unknown}): not a ModernWM-installed binary." ;;
+        esac
+      done
     done
+    [ -n "$kill_pids" ] && kill $kill_pids >/dev/null 2>&1 || true
+  elif command -v pkill >/dev/null 2>&1; then
+    warn "pgrep unavailable; skipping scoped process cleanup (would blindly pkill by name otherwise)."
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
@@ -229,10 +245,9 @@ clean_previous_install() {
     fi
   fi
 
-  local prefixes=(/usr /usr/local)
+  # PREFIX validation (F10): guard the clean paths against empty, root, or
+  # parent-traversal values before PREFIX is used in rm targets.
   if [ -n "${PREFIX:-}" ] && [ "${PREFIX}" != "/usr" ] && [ "${PREFIX}" != "/usr/local" ]; then
-    # PREFIX becomes the root of rm -rf targets below: require an absolute,
-    # non-root path with no parent-traversal components (F10).
     case "$PREFIX" in
       /*) ;;
       *) die "Refusing non-absolute PREFIX '$PREFIX' for cleanup paths." ;;
@@ -240,7 +255,6 @@ clean_previous_install() {
     case "$PREFIX" in
       /|*/../*|*/..) die "Refusing unsafe PREFIX '$PREFIX' for cleanup paths." ;;
     esac
-    prefixes+=("${PREFIX}")
   fi
 
   local bin_names=(
@@ -264,37 +278,34 @@ clean_previous_install() {
     mlock.desktop
   )
 
-  local sys_paths=()
-  local prefix name p
-  for prefix in "${prefixes[@]}"; do
-    for name in "${bin_names[@]}"; do
-      p="$prefix/bin/$name"
-      if [ -e "$p" ] || [ -L "$p" ]; then
-        sys_paths+=("$p")
-      fi
-    done
-    for name in "${app_desktops[@]}"; do
-      p="$prefix/share/applications/$name"
-      if [ -e "$p" ] || [ -L "$p" ]; then
-        sys_paths+=("$p")
-      fi
-    done
-    for p in \
-      "$prefix/share/wayland-sessions/modernwm.desktop" \
-      "$prefix/share/xdg-desktop-portal/modernwm-portals.conf" \
-      "$prefix/lib/systemd/user/modernwm-session.target" \
-      "$prefix/share/fonts/modernwm" \
-      "$prefix/share/fontconfig/conf.avail/99-modernwm-fonts.conf" \
-      "$prefix/share/modernwm"; do
-      if [ -e "$p" ] || [ -L "$p" ]; then
-        sys_paths+=("$p")
-      fi
-    done
+  # Manifest-driven removal: only remove files ModernWM actually installed,
+  # never operator-managed files or unrelated user data (audit FS-07).
+  local sys_paths=() manifest m prefix
+  for prefix in /usr /usr/local "${PREFIX:-/nonexistent}" "${TARGET_HOME}/.local"; do
+    case "$prefix" in
+      /*) manifest="$prefix/share/modernwm/install-manifest" ;;
+      *) continue ;;
+    esac
+    [ -f "$manifest" ] || continue
+    while IFS= read -r m; do
+      [ -n "$m" ] || continue
+      case "$m" in
+        /*) sys_paths+=("$m") ;;
+      esac
+    done < "$manifest"
   done
   if [ "${#sys_paths[@]}" -gt 0 ]; then
-    info "Removing leftover system install files..."
+    info "Removing ModernWM-installed files (manifest-driven)..."
     as_root rm -rf -- "${sys_paths[@]}"
   fi
+  # Remove the manifest files themselves (and empty ModernWM share dirs).
+  for prefix in /usr /usr/local "${PREFIX:-/nonexistent}" "${TARGET_HOME}/.local"; do
+    manifest="$prefix/share/modernwm/install-manifest"
+    if [ -e "$manifest" ] || [ -L "$manifest" ]; then
+      as_root rm -f -- "$manifest"
+      as_root rmdir "$prefix/share/modernwm" 2>/dev/null || true
+    fi
+  done
 
   local user_paths=()
   for name in "${bin_names[@]}"; do
@@ -345,22 +356,13 @@ clean_previous_install() {
 
   local pam_f
   for pam_f in /etc/pam.d/gdm-password /etc/pam.d/sddm /etc/pam.d/login /etc/pam.d/greetd /etc/pam.d/passwd; do
-    if [ -f "$pam_f" ] && grep -q 'pam_waykey\.so' "$pam_f" 2>/dev/null; then
+    # Only undo PAM changes ModernWM itself made (tracked via .modernwm.bak).
+    # Never strip pam_waykey.so lines an operator added manually (audit FS-07).
+    if [ -f "$pam_f" ] && [ -f "${pam_f}.modernwm.bak" ] && grep -q 'pam_waykey\.so' "$pam_f" 2>/dev/null; then
       as_root sed -i '/pam_waykey\.so/d' "$pam_f" || true
       if command -v restorecon >/dev/null 2>&1; then
         as_root restorecon -F "$pam_f" >/dev/null 2>&1 || true
       fi
-    fi
-  done
-
-  for p in \
-    /etc/pam.d/mlock \
-    /usr/lib64/security/pam_waykey.so \
-    /usr/lib/security/pam_waykey.so \
-    /etc/fonts/conf.d/99-modernwm-fonts.conf \
-    /etc/systemd/user/modernwm-session.target; do
-    if [ -L "$p" ] || [ -e "$p" ]; then
-      as_root rm -f -- "$p" || true
     fi
   done
 

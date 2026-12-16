@@ -525,6 +525,46 @@ install-native: native
 	chmod 0644 "$(DESTDIR)$(PREFIX)/share/fontconfig/conf.avail/99-modernwm-fonts.conf"
 	install -d "$(DESTDIR)/etc/fonts/conf.d"
 	ln -sf "$(PREFIX)/share/fontconfig/conf.avail/99-modernwm-fonts.conf" "$(DESTDIR)/etc/fonts/conf.d/99-modernwm-fonts.conf"
+	# Install manifest: record every path ModernWM actually installs so the
+	# installer's clean path can remove exactly those files and nothing else
+	# (audit FS-07). Paths are PREFIX-resolved (DESTDIR stripped) so the
+	# manifest is valid both for direct installs and DESTDIR-staged RPM builds.
+	install -d "$(DESTDIR)$(PREFIX)/share/modernwm"
+	: > "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest"
+	for f in \
+	  bin/modernwm-compositor \
+	  bin/modernwm-launcher \
+	  bin/mmenu \
+	  bin/mlock \
+	  bin/mnotify \
+	  bin/mshot \
+	  bin/mclip \
+	  bin/msandbox \
+	  bin/waykeyd \
+	  bin/waykey \
+	  bin/mwm-config-cli \
+	  bin/modernwm \
+	  bin/modernwm-session \
+	  lib/systemd/user/modernwm-session.target \
+	  share/wayland-sessions/modernwm.desktop \
+	  share/xdg-desktop-portal/modernwm-portals.conf \
+	  share/applications/modernwm.desktop \
+	  share/applications/mwm-config-cli.desktop \
+	  share/applications/mlock.desktop \
+	  share/modernwm/LICENSE \
+	  share/modernwm/waykey-policy.json \
+	  share/fontconfig/conf.avail/99-modernwm-fonts.conf; do
+	  echo "$(PREFIX)/$$f" >> "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest"
+	done
+	# glob-installed assets — strip any DESTDIR staging prefix.
+	find "$(DESTDIR)$(PREFIX)/share/modernwm/wallpapers" -type f 2>/dev/null \
+	  | sed "s#^$(DESTDIR)##" >> "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest" || true
+	find "$(DESTDIR)$(PREFIX)/share/fonts/modernwm" -type f 2>/dev/null \
+	  | sed "s#^$(DESTDIR)##" >> "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest" || true
+	# system-wide files outside PREFIX
+	echo "/etc/pam.d/mlock" >> "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest"
+	echo "/etc/fonts/conf.d/99-modernwm-fonts.conf" >> "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest"
+	echo "$(PAM_DIR)/pam_waykey.so" >> "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest"
 	@if [ -z "$(DESTDIR)" ] && command -v fc-cache >/dev/null 2>&1; then \
 		fc-cache -f "$(PREFIX)/share/fonts/modernwm" >/dev/null 2>&1 || true; \
 	fi
