@@ -7,6 +7,12 @@ umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Shared session environment (modernwm-env.sh): canonical XDG_RUNTIME_DIR
+# resolver and Wayland/XDG environment block, sourced so modernwm and
+# modernwm-session cannot drift apart (audit FS-03).
+. "${SCRIPT_DIR}/modernwm-env.sh"
+
+
 # Installed-system detection (F9): when this launcher runs from a system
 # path (/usr/*, e.g. the packaged /usr/bin/modernwm), it must never prefer
 # a writable dev-tree/build binary or an ambient $PATH hit over the system
@@ -519,31 +525,6 @@ elif [ "$MODE" = "waykey" ]; then
   run_helper_bin waykey "${EXTRA_ARGS[@]}"
 fi
 
-ensure_xdg_runtime_dir() {
-  local uid_num rt_dir
-  uid_num="$(id -u)"
-  rt_dir="${XDG_RUNTIME_DIR:-}"
-  if [ -n "$rt_dir" ] && [ -d "$rt_dir" ] && [ -O "$rt_dir" ]; then
-    chmod 0700 "$rt_dir" 2>/dev/null || true
-    export XDG_RUNTIME_DIR="$rt_dir"
-    return 0
-  fi
-  if [ -d "/run/user/$uid_num" ] && [ -O "/run/user/$uid_num" ]; then
-    chmod 0700 "/run/user/$uid_num" 2>/dev/null || true
-    export XDG_RUNTIME_DIR="/run/user/$uid_num"
-    return 0
-  fi
-  if mkdir -p "/run/user/$uid_num" 2>/dev/null && chmod 0700 "/run/user/$uid_num" 2>/dev/null; then
-    export XDG_RUNTIME_DIR="/run/user/$uid_num"
-    return 0
-  fi
-  rt_dir="$(mktemp -d "/tmp/modernwm-runtime-${uid_num}.XXXXXX")"
-  chmod 0700 "$rt_dir"
-  export XDG_RUNTIME_DIR="$rt_dir"
-  TMP_RUNTIME_DIR="$rt_dir"
-}
-TMP_RUNTIME_DIR=""
-
 launch_compositor() {
   if [ -n "$TMP_RUNTIME_DIR" ]; then
     trap 'rm -rf -- "$TMP_RUNTIME_DIR"' EXIT
@@ -563,24 +544,13 @@ if [ "$MODE" = "compositor" ]; then
   fi
 
   ensure_xdg_runtime_dir
+  export_wayland_env
 
   # Dev-tree PATH prepend only for repo runs; an installed launcher must
   # not let a writable build/ directory shadow system helpers (F9).
   if [ "$INSTALLED_BIN" -eq 0 ] && [ -d "$SCRIPT_DIR/../../build" ]; then
     export PATH="$SCRIPT_DIR/../../build:$SCRIPT_DIR:$PATH"
   fi
-  export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-ModernWM:wlroots}"
-  export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-ModernWM}"
-  export MOZ_ENABLE_WAYLAND=1
-  export GDK_BACKEND="${GDK_BACKEND:-wayland,x11,*}"
-  export CLUTTER_BACKEND="${CLUTTER_BACKEND:-wayland}"
-  export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
-  export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-auto}"
-  export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland,x11}"
-  export _JAVA_AWT_WM_NONREPARENTING=1
-  export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
-  export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
-
   if [ -n "$BACKEND_OVERRIDE" ]; then
     export WLR_BACKENDS="$BACKEND_OVERRIDE"
   fi
@@ -660,7 +630,6 @@ if [ "$MODE" = "compositor" ]; then
     launch_compositor "$COMPOSITOR_BIN" "${COMP_ARGS[@]}"
   fi
 
-  export XDG_SESSION_TYPE=wayland
   printf '[modernwm] Starting standalone Wayland compositor (%s, WLR_BACKENDS=%s)\n' \
     "$COMPOSITOR_BIN" "${EFFECTIVE_BACKEND:-auto}"
 
@@ -668,13 +637,7 @@ if [ "$MODE" = "compositor" ]; then
     export XDG_MENU_PREFIX="plasma-"
   fi
 
-  if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
-    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
-  fi
-
-  if command -v waykeyd >/dev/null 2>&1; then
-    export WAYKEY_CONTROL_SOCK="${XDG_RUNTIME_DIR}/waykey/control.sock"
-  fi
+  setup_session_sockets
 
   RUN_CMD=("$COMPOSITOR_BIN" "${COMP_ARGS[@]}")
   if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then

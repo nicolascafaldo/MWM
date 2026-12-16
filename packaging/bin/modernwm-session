@@ -61,52 +61,19 @@ if command -v xdg-user-dirs-update >/dev/null 2>&1; then
   xdg-user-dirs-update >/dev/null 2>&1 || true
 fi
 
-ensure_xdg_runtime_dir() {
-  local uid_num rt_dir
-  uid_num="$(id -u)"
-  rt_dir="${XDG_RUNTIME_DIR:-}"
-  if [ -n "$rt_dir" ] && [ -d "$rt_dir" ] && [ -O "$rt_dir" ]; then
-    chmod 0700 "$rt_dir" 2>/dev/null || true
-    export XDG_RUNTIME_DIR="$rt_dir"
-    return 0
-  fi
-  if [ -d "/run/user/$uid_num" ] && [ -O "/run/user/$uid_num" ]; then
-    chmod 0700 "/run/user/$uid_num" 2>/dev/null || true
-    export XDG_RUNTIME_DIR="/run/user/$uid_num"
-    return 0
-  fi
-  if mkdir -p "/run/user/$uid_num" 2>/dev/null && chmod 0700 "/run/user/$uid_num" 2>/dev/null; then
-    export XDG_RUNTIME_DIR="/run/user/$uid_num"
-    return 0
-  fi
-  rt_dir="$(mktemp -d "/tmp/modernwm-runtime-${uid_num}.XXXXXX" 2>/dev/null || true)"
-  if [ -n "$rt_dir" ]; then
-    chmod 0700 "$rt_dir" 2>/dev/null || true
-    export XDG_RUNTIME_DIR="$rt_dir"
-    TMP_RUNTIME_DIR="$rt_dir"   # removed on exit (see end of script)
-  fi
-}
-TMP_RUNTIME_DIR=""
+# Shared session environment (modernwm-env.sh): canonical XDG_RUNTIME_DIR
+# resolver and Wayland/XDG environment block. Sourced once here so both
+# modernwm-session and modernwm cannot drift apart (audit FS-03).
+. "${SCRIPT_DIR}/modernwm-env.sh"
 
 ensure_xdg_runtime_dir
+export_wayland_env
+setup_session_sockets
 
 case "${WLR_BACKENDS:-}" in
   wayland|x11) ;;
   *) unset WAYLAND_DISPLAY DISPLAY XAUTHORITY ;;
 esac
-
-export XDG_CURRENT_DESKTOP="${XDG_CURRENT_DESKTOP:-ModernWM:wlroots}"
-export XDG_SESSION_DESKTOP="${XDG_SESSION_DESKTOP:-ModernWM}"
-export XDG_SESSION_TYPE=wayland
-export MOZ_ENABLE_WAYLAND=1
-export GDK_BACKEND="${GDK_BACKEND:-wayland,x11,*}"
-export CLUTTER_BACKEND="${CLUTTER_BACKEND:-wayland}"
-export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
-export ELECTRON_OZONE_PLATFORM_HINT="${ELECTRON_OZONE_PLATFORM_HINT:-auto}"
-export SDL_VIDEODRIVER="${SDL_VIDEODRIVER:-wayland,x11}"
-export _JAVA_AWT_WM_NONREPARENTING=1
-export XCURSOR_THEME="${XCURSOR_THEME:-Adwaita}"
-export XCURSOR_SIZE="${XCURSOR_SIZE:-24}"
 
 COMP_BIN="/usr/bin/modernwm-compositor"
 if [ "$INSTALLED_BIN" -eq 1 ]; then
@@ -124,17 +91,6 @@ fi
 
 if [ -z "${XDG_MENU_PREFIX:-}" ] && [ -f "/etc/xdg/menus/plasma-applications.menu" ]; then
   export XDG_MENU_PREFIX="plasma-"
-fi
-
-if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "${XDG_RUNTIME_DIR}/bus" ]; then
-  export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
-fi
-
-# Export control socket path for waykeyd; modernwm-compositor starts and syncs waykeyd
-# AFTER WAYLAND_DISPLAY, DISPLAY, and DBUS_SESSION_BUS_ADDRESS are active so Polkit
-# dialogs and Secret Service prompts can always connect to the live Wayland session.
-if command -v waykeyd >/dev/null 2>&1; then
-  export WAYKEY_CONTROL_SOCK="${XDG_RUNTIME_DIR}/waykey/control.sock"
 fi
 
 RUN_CMD=("$COMP_BIN" "$@")
