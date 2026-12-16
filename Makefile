@@ -517,6 +517,7 @@ install-native: native
 	install -Dm644 packaging/wayland/modernwm-portals.conf "$(DESTDIR)$(PREFIX)/share/xdg-desktop-portal/modernwm-portals.conf"
 	install -Dm644 packaging/wayland/modernwm-app.desktop "$(DESTDIR)$(PREFIX)/share/applications/modernwm.desktop"
 	install -Dm644 packaging/wayland/mwm-config-cli.desktop "$(DESTDIR)$(PREFIX)/share/applications/mwm-config-cli.desktop"
+	install -Dm644 packaging/wayland/mlock.desktop "$(DESTDIR)$(PREFIX)/share/applications/mlock.desktop"
 	install -d "$(DESTDIR)$(PREFIX)/share/fonts/modernwm"
 	install -m644 assets/fonts/*.ttf assets/fonts/LICENSES.txt "$(DESTDIR)$(PREFIX)/share/fonts/modernwm/"
 	install -d "$(DESTDIR)$(PREFIX)/share/fontconfig/conf.avail"
@@ -584,6 +585,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/share/xdg-desktop-portal/modernwm-portals.conf"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/modernwm.desktop"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/mwm-config-cli.desktop"
+	rm -f "$(DESTDIR)$(PREFIX)/share/applications/mlock.desktop"
 	# modernwm.service was never shipped/installed; do not reference it.
 	# The session unit that *is* shipped is modernwm-session.target.
 	rm -f "$(DESTDIR)$(PREFIX)/lib/systemd/user/modernwm-session.target"

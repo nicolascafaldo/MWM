@@ -261,6 +261,7 @@ clean_previous_install() {
   local app_desktops=(
     modernwm.desktop
     mwm-config-cli.desktop
+    mlock.desktop
   )
 
   local sys_paths=()
