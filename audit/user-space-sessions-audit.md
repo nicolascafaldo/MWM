@@ -290,3 +290,76 @@ activation → `mlock` launch) or document that users must launch `mlock` manual
 - `src/waykey/pam_waykey.c` — PAM module; verify_waykeyd_binary (F8) before exec
 - `src/waykey/waykey_common.c` — env path validation, peer_is_waykeyd, waykey_ctrl_request
 - `src/waykey/waykeyd.c`, `src/waykey/waykey_cli.c` — secret-service daemon + CLI (control socket)
+
+---
+
+## Resolution status & tracked TODOs
+
+| ID | Status | Resolution |
+|----|--------|------------|
+| FS-01 | Fixed | `modernwm.service` removal dropped from Makefile uninstall + install.sh clean; stop/disable now targets the actually-shipped `modernwm-session.target` (commit b6b6d73). |
+| FS-02 | Fixed | `modernwm-session.target` documented as a grouping/binding target (targets cannot carry `ExecStart`); DM desktop entry is the session entrypoint (commit 87a1fa3). |
+| FS-03 | Fixed | Compositor binary is the single session-env source; shell wrappers no longer duplicate env logic; `modernwm-env.sh` deleted (commits 7b7278b, 400a6b4). |
+| FS-04 | Open | C-scope: `cleanup_ecosystem_session` kills by name. See TODO below. |
+| FS-05 | Open | C-scope: `resolve_sibling_or_path_bin` TOCTOU/PATH-shadowing. See TODO below. |
+| FS-06 | Partial | mlock PAM config gained `password include system-auth` (commit 49ba808). `pam_waykey.so` wiring remains opt-in via `--enable-pam` (authselect systems should use a custom profile). |
+| FS-07 | Fixed | Installer clean is manifest-driven: `install-native` writes `install-manifest`; clean removes only manifest-listed files, scoped pkill, `.bak`-scoped PAM strip (commit 6c2adb0). |
+| FS-08 | Fixed | Absolute `TryExec` on `mwm-config-cli.desktop`; portal `default=gtk`; added `mlock.desktop` (NoDisplay) wired into Makefile/install.sh (commit 6c022da). |
+| FS-09 | Open | C-scope: ecosystem daemons hard-depend on systemd user session. See TODO below. |
+| FS-10 | Partial | `mlock.desktop` (NoDisplay) added so the locker is referenceable by session managers (commit 6c022da). The compositor-side idle→lock hook is C-scope. See TODO below. |
+
+---
+
+### Tracked TODOs — C-scope findings (require `src/compositor/` + wlroots build)
+
+These live in `src/compositor/` which this audit explicitly scopes out (covered by `audit/compositor.md` / `audit/security-audit-cybertiel.md`), and cannot be compiled or tested in this environment (wlroots headers not installed). Recorded here as todos with recommended approaches so they are not lost.
+
+#### TODO FS-04 — `cleanup_ecosystem_session` kills by name, not ownership
+
+**File:** `src/compositor/mwm_session.c` (`cleanup_ecosystem_session`, ~line 1337)
+
+**Problem:** Session teardown runs `pkill -u "$UID_NUM" -x "$proc"` for `mnotify mclip mlock mmenu swayosd-server kanshi gammastep udiskie`, killing every user-owned process with those names — including independently running instances unrelated to this ModernWM session. `start_ecosystem_daemons` (~line 1282) spawns daemons without recording their PIDs.
+
+**Recommended approach:**
+- Add a tracked-pid set to `struct modernwm_server` (e.g. a small array/linked list of `pid_t` + count, or a hash set).
+- In `start_ecosystem_daemons`, record the PID of each spawned daemon immediately after `fork()` succeeds, before the child execs.
+- In `cleanup_ecosystem_session`, `kill()` only the recorded PIDs (with `waitpid` to reap), then clear the set. Fall back to process-group scoping if PID tracking is unavailable.
+- Document the reserved daemon name set so users know which names ModernWM manages.
+- Do **not** keep the name-based `pkill` as the primary path; it is a cross-application conflict hazard.
+
+#### TODO FS-05 — `resolve_sibling_or_path_bin` TOCTOU + PATH-shadowing, no binary auth
+
+**File:** `src/compositor/mwm_session.c` (`resolve_sibling_or_path_bin`, ~line 1370; callers at lines 601, 621, 663, 1109, 1148, 1158, 1161)
+
+**Problem:** Resolves `mnotify`, `msandbox`, `waykey`, `waykeyd`, `mpolkit`, polkit-agent fallbacks via `access(X_OK)` then `execv(path, argv)`. Classic TOCTOU between check and exec; ambient `$PATH` can shadow the intended helper; no binary authentication (hash/signature/nosuid). Only `waykeyd` gets `verify_waykeyd_binary` treatment (in `pam_waykey.c`).
+
+**Recommended approach:**
+- Replace `access(X_OK)` + `execv` with `open()` + `fexecve()` (or `execveat` with `AT_EACCESS`) to eliminate the TOCTOU window.
+- Restrict resolution to the trusted install sibling tree and `/usr/bin` (or `PAM_DIR` for modules); drop ambient `$PATH` for installed-mode runs. Dev-tree runs may keep sibling-relative resolution.
+- Extend binary verification (hash/mount check) to polkit-agent helpers and other privilege-adjacent helpers, not just `waykeyd`.
+- Log a security-relevant warning when resolution falls outside the trusted tree.
+
+#### TODO FS-09 — Ecosystem daemons hard-depend on systemd user session
+
+**File:** `src/compositor/mwm_session.c` (`start_ecosystem_daemons`, ~line 1282)
+
+**Problem:** Calls `systemctl --user` to restart portal units and spawns kanshi/udiskie/swayosd-server/gammastep/mnotify/mclip. On seats without a systemd user manager (pure seatd/DRM, non-systemd distros) these silently fail; no fallback, no user-visible notice.
+
+**Recommended approach:**
+- Guard daemon startup on systemd availability (`sd_booted()` / `systemctl --user` presence / `$XDG_RUNTIME_DIR/bus`).
+- Spawn daemons directly (fork+exec) as a fallback on non-systemd seats rather than silently skipping.
+- Log a notice (via the session log / syslog) when portals or daemons are skipped or fall back, so operators can diagnose.
+- Document non-systemd seat limitations.
+
+#### TODO FS-10 (compositor hook) — mlock not integrated into session idle path
+
+**Files:** `src/mlock/mlock.c`, `src/compositor/mwm_main.c`
+
+**Problem:** `mlock` (PAM screen locker on ext-session-lock-v1) is not wired into the session idle flow. `mwm_main.c` installs an idle inhibitor (`systemd-inhibit --what=idle`) but there is no idle → lock hook launching `mlock`. The locker is reachable only manually or via IPC `--lock`. (The `mlock.desktop` NoDisplay entry was added for discovery, commit 6c022da.)
+
+**Recommended approach:**
+- In `mwm_main.c`, hook the idle-inhibit/unblock cycle: when the session goes idle, unblock idle inhibition and activate ext-session-lock-v1, then launch `mlock`; on unlock/resume, re-inhibit idle.
+- Bind `mlock` launch to the compositor's lock IPC (`--lock`) and to suspend/resume events.
+- Keep `mlock.desktop` NoDisplay so it is not a menu app but is referenceable by session managers/scripts.
+- Document that automatic screen lock requires this compositor-side hook; without it, stepping away leaves the desktop unlocked.
+
