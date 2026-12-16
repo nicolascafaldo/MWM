@@ -282,6 +282,7 @@ clean_previous_install() {
       "$prefix/share/wayland-sessions/modernwm.desktop" \
       "$prefix/share/xdg-desktop-portal/modernwm-portals.conf" \
       "$prefix/lib/systemd/user/modernwm.service" \
+      "$prefix/lib/systemd/user/modernwm-session.target" \
       "$prefix/share/fonts/modernwm" \
       "$prefix/share/fontconfig/conf.avail/99-modernwm-fonts.conf" \
       "$prefix/share/modernwm"; do
@@ -312,6 +313,7 @@ clean_previous_install() {
     "$TARGET_HOME/.local/share/wayland-sessions/modernwm.desktop" \
     "$TARGET_HOME/.local/share/xdg-desktop-portal/modernwm-portals.conf" \
     "$TARGET_HOME/.config/systemd/user/modernwm.service" \
+    "$TARGET_HOME/.config/systemd/user/modernwm-session.target" \
     "$TARGET_HOME/.local/share/fonts/modernwm" \
     "$TARGET_HOME/.config/fontconfig/conf.d/99-modernwm-fonts.conf" \
     "$TARGET_HOME/.local/share/modernwm"; do
@@ -357,7 +359,8 @@ clean_previous_install() {
     /usr/lib64/security/pam_waykey.so \
     /usr/lib/security/pam_waykey.so \
     /etc/fonts/conf.d/99-modernwm-fonts.conf \
-    /etc/systemd/user/modernwm.service; do
+    /etc/systemd/user/modernwm.service \
+    /etc/systemd/user/modernwm-session.target; do
     if [ -L "$p" ] || [ -e "$p" ]; then
       as_root rm -f -- "$p" || true
     fi
@@ -461,6 +464,7 @@ configure_selinux_and_session() {
       /etc/pam.d/mlock \
       /usr/share/wayland-sessions/modernwm.desktop \
       /usr/share/xdg-desktop-portal/modernwm-portals.conf \
+      /usr/lib/systemd/user/modernwm-session.target \
       /usr/share/applications/modernwm.desktop \
       /usr/share/applications/mwm-config-cli.desktop \
       /usr/share/fonts/modernwm \

@@ -983,14 +983,61 @@ bool is_auth_or_dialog_app(const char *app_id, const char *title) {
   return false;
 }
 
-static bool polkit_agent_already_running_for_uid(void) {
+/* Logind session id (e.g. "9" from .../session-9.scope) for a pid, parsed
+ * from its cgroup. Polkit authentication agents are registered per session,
+ * so an agent process is only usable by the session it belongs to. */
+static bool proc_session_id(pid_t pid, char *out, size_t out_sz) {
+  if (!out || out_sz == 0) return false;
+  char path[64];
+  snprintf(path, sizeof(path), "/proc/%ld/cgroup", (long)pid);
+  FILE *fp = fopen(path, "r");
+  if (!fp) return false;
+  bool found = false;
+  char line[512];
+  while (!found && fgets(line, sizeof(line), fp)) {
+    const char *p = strstr(line, "session-");
+    if (!p) continue;
+    p += strlen("session-");
+    char *end = NULL;
+    long sid = strtol(p, &end, 10);
+    if (end != p && sid > 0 && strncmp(end, ".scope", 6) == 0) {
+      snprintf(out, out_sz, "%ld", sid);
+      found = true;
+    }
+  }
+  fclose(fp);
+  return found;
+}
+
+enum {
+  POLKIT_AGENT_NONE = 0,
+  POLKIT_AGENT_SAME_SESSION,
+  POLKIT_AGENT_OTHER_SESSION,
+};
+
+/* Scan /proc for an authentication agent of this uid. Returns whether one
+ * runs in this compositor's session (reusable), only in another session
+ * (not reusable: polkit rejects cross-session registration), or none.
+ * other_waykeyd is set when the other-session agent is waykeyd, which
+ * already provides the per-user Secret Service and control socket. */
+static int polkit_agent_scan_for_uid(bool *other_waykeyd) {
+  if (other_waykeyd) *other_waykeyd = false;
   uid_t my_uid = getuid();
   pid_t my_pid = getpid();
+  char my_sid[32] = "";
+  bool have_my_sid = proc_session_id(my_pid, my_sid, sizeof(my_sid));
+  if (!have_my_sid) {
+    const char *env_sid = getenv("XDG_SESSION_ID");
+    if (env_sid && env_sid[0]) {
+      snprintf(my_sid, sizeof(my_sid), "%s", env_sid);
+      have_my_sid = true;
+    }
+  }
+  int result = POLKIT_AGENT_NONE;
   DIR *dir = opendir("/proc");
-  if (!dir) return false;
-  bool found = false;
+  if (!dir) return result;
   struct dirent *ent;
-  while ((ent = readdir(dir)) != NULL && !found) {
+  while ((ent = readdir(dir)) != NULL) {
     if (!isdigit((unsigned char)ent->d_name[0])) continue;
     char *endp = NULL;
     long pid_val = strtol(ent->d_name, &endp, 10);
@@ -1009,16 +1056,27 @@ static bool polkit_agent_already_running_for_uid(void) {
     cmdline[n] = '\0';
     const char *base = strrchr(cmdline, '/');
     base = base ? (base + 1) : cmdline;
-    if (strcmp(base, "waykeyd") == 0 ||
-        strcmp(base, "mpolkit") == 0 ||
-        strcmp(base, "soteria") == 0 ||
-        strcmp(base, "hyprpolkitagent") == 0 ||
-        strcmp(base, "polkit-mate-authentication-agent-1") == 0) {
-      found = true;
+    bool is_waykeyd = strcmp(base, "waykeyd") == 0;
+    if (!is_waykeyd && strcmp(base, "mpolkit") != 0 &&
+        strcmp(base, "soteria") != 0 &&
+        strcmp(base, "hyprpolkitagent") != 0 &&
+        strcmp(base, "polkit-mate-authentication-agent-1") != 0) {
+      continue;
     }
+    char cand_sid[32] = "";
+    bool same_session = true;
+    if (have_my_sid && proc_session_id((pid_t)pid_val, cand_sid, sizeof(cand_sid))) {
+      same_session = (strcmp(cand_sid, my_sid) == 0);
+    }
+    if (same_session) {
+      result = POLKIT_AGENT_SAME_SESSION;
+      break;
+    }
+    if (result == POLKIT_AGENT_NONE) result = POLKIT_AGENT_OTHER_SESSION;
+    if (other_waykeyd && is_waykeyd) *other_waykeyd = true;
   }
   closedir(dir);
-  return found;
+  return result;
 }
 
 void start_polkit_agent(struct modernwm_server *server) {
@@ -1040,10 +1098,13 @@ void start_polkit_agent(struct modernwm_server *server) {
     }
     server->polkit_agent_pid = 0;
   }
-  if (polkit_agent_already_running_for_uid()) {
+  bool other_waykeyd = false;
+  int agent_scan = polkit_agent_scan_for_uid(&other_waykeyd);
+  if (agent_scan == POLKIT_AGENT_SAME_SESSION) {
     /* Sync live WAYLAND_DISPLAY / DBUS_SESSION_BUS_ADDRESS / XDG_SESSION_ID into
-     * an already-running waykeyd (e.g. started by PAM or an earlier session) so Polkit
-     * authentication prompts can connect to this compositor. */
+     * the agent that serves THIS session (e.g. started by PAM or an earlier
+     * compositor instance) so Polkit authentication prompts can connect to
+     * this compositor. */
     char wk_cli[512];
     if (resolve_sibling_or_path_bin("waykey", wk_cli, sizeof(wk_cli))) {
       pid_t sp = fork();
@@ -1070,6 +1131,13 @@ void start_polkit_agent(struct modernwm_server *server) {
     }
     return;
   }
+
+  /* An agent from another logind session cannot register for this one
+   * (polkit: "Passed session and the session the caller is in differs"), so
+   * start a per-session agent instead of reusing it. If that agent is
+   * waykeyd it already owns the per-user Secret Service and control socket;
+   * the new instance is Polkit-only so the two do not fight over them. */
+  bool aux_agent = (agent_scan == POLKIT_AGENT_OTHER_SESSION);
 
   char resolved[512] = "";
   const char *chosen = NULL;
@@ -1133,7 +1201,8 @@ void start_polkit_agent(struct modernwm_server *server) {
     argv[ac++] = (char *)chosen;
     if (is_waykeyd) {
       if (polkit_disabled) argv[ac++] = "--no-polkit";
-      if (secrets_disabled) argv[ac++] = "--no-secrets";
+      if (secrets_disabled || (aux_agent && other_waykeyd)) argv[ac++] = "--no-secrets";
+      if (aux_agent && other_waykeyd) argv[ac++] = "--no-ctrl";
     }
     argv[ac] = NULL;
     execv(chosen, argv);
@@ -1225,6 +1294,10 @@ void start_ecosystem_daemons(struct modernwm_server *server) {
       "UID_NUM=\"$(id -u)\"; "
       "%s"
       "if command -v systemctl >/dev/null 2>&1; then "
+      /* graphical-session.target refuses manual starts; modernwm-session.target
+       * BindsTo it so the dependency start is allowed, which is what the
+       * portal services Requisite on. Fall back for an already-active target. */
+      "systemctl --user start --no-block modernwm-session.target >/dev/null 2>&1 || "
       "systemctl --user start --no-block graphical-session.target >/dev/null 2>&1 || true; "
       "for _punit in xdg-desktop-portal xdg-desktop-portal-wlr xdg-desktop-portal-kde "
       "xdg-desktop-portal-gtk xdg-desktop-portal-gnome; do "
@@ -1272,7 +1345,7 @@ void cleanup_ecosystem_session(struct modernwm_server *server) {
       "pkill -u \"$UID_NUM\" -x \"$proc\" >/dev/null 2>&1 || true; "
       "done; "
       "if command -v systemctl >/dev/null 2>&1; then "
-      "systemctl --user stop --no-block graphical-session.target graphical-session-pre.target >/dev/null 2>&1 || true; "
+      "systemctl --user stop --no-block modernwm-session.target graphical-session.target graphical-session-pre.target >/dev/null 2>&1 || true; "
       "systemctl --user unset-environment WAYLAND_DISPLAY DISPLAY MODERNWM_IPC_SOCK >/dev/null 2>&1 || true; "
       "fi");
 }

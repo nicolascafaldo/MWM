@@ -144,6 +144,7 @@ make install DESTDIR=%{buildroot} PREFIX=%{_prefix} PAM_DIR=%{_libdir}/security
 %{_datadir}/applications/modernwm.desktop
 %{_datadir}/wayland-sessions/modernwm.desktop
 %{_datadir}/xdg-desktop-portal/modernwm-portals.conf
+%{_prefix}/lib/systemd/user/modernwm-session.target
 %{_datadir}/fonts/modernwm/
 %{_datadir}/fontconfig/conf.avail/99-modernwm-fonts.conf
 /etc/fonts/conf.d/99-modernwm-fonts.conf
@@ -154,7 +155,7 @@ update-desktop-database -q %{_datadir}/applications >/dev/null 2>&1 || :
 # NOTE: /etc/pam.d is owned by other packages / authselect, so this package does not
 # edit it. To enable auto-unlock wire pam_waykey.so via an authselect custom profile.
 if command -v restorecon >/dev/null 2>&1; then
-  restorecon -RF %{_bindir}/modernwm* %{_bindir}/mlock %{_bindir}/mnotify %{_bindir}/mshot %{_bindir}/mclip %{_bindir}/msandbox %{_bindir}/waykeyd %{_bindir}/waykey %{_libdir}/security/pam_waykey.so /etc/pam.d/mlock /etc/pam.d/gdm-password /etc/pam.d/sddm /etc/pam.d/login /etc/pam.d/greetd /etc/pam.d/passwd %{_datadir}/modernwm %{_datadir}/wayland-sessions/modernwm.desktop %{_datadir}/xdg-desktop-portal/modernwm-portals.conf %{_datadir}/fonts/modernwm >/dev/null 2>&1 || :
+  restorecon -RF %{_bindir}/modernwm* %{_bindir}/mlock %{_bindir}/mnotify %{_bindir}/mshot %{_bindir}/mclip %{_bindir}/msandbox %{_bindir}/waykeyd %{_bindir}/waykey %{_libdir}/security/pam_waykey.so /etc/pam.d/mlock /etc/pam.d/gdm-password /etc/pam.d/sddm /etc/pam.d/login /etc/pam.d/greetd /etc/pam.d/passwd %{_datadir}/modernwm %{_datadir}/wayland-sessions/modernwm.desktop %{_datadir}/xdg-desktop-portal/modernwm-portals.conf %{_datadir}/fonts/modernwm %{_prefix}/lib/systemd/user/modernwm-session.target >/dev/null 2>&1 || :
 fi
 
 %preun

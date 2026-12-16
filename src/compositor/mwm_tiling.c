@@ -503,8 +503,10 @@ static void apply_window_box_now(struct modernwm_server *server,
   r->focused = focused;
   r->hovered = (window == server->hovered_window);
   r->floating = floating;
-  r->sandboxed = window->is_sandboxed;
-  if (window->is_sandboxed) {
+  /* Sandbox border indicator is for windows the user actually placed in a
+   * ModernWM sandbox, not external sandboxes (Flatpak, unknown userns). */
+  r->sandboxed = window->sandbox_managed;
+  if (window->sandbox_managed) {
     if (window->workspace_idx >= 0 && window->workspace_idx < server->workspace_count &&
         server->workspaces[window->workspace_idx].sandbox.mode != MWM_SANDBOX_OFF) {
       r->sandbox_mode = server->workspaces[window->workspace_idx].sandbox.mode;
@@ -1196,8 +1198,10 @@ void move_focused_to_workspace(struct modernwm_server *server, int ws_idx) {
   if (!p || !p->mapped || p->is_override_redirect) return;
   if (p->workspace_idx == ws_idx) return;
 
-  /* Security boundary: pin sandboxed windows strictly to their originating sandbox workspace */
-  if (p->is_sandboxed) {
+  /* Security boundary: pin windows in a ModernWM msandbox domain strictly to
+   * their originating sandbox workspace. Externally sandboxed clients
+   * (Flatpak, unknown user namespaces) are untrusted but not ours to pin. */
+  if (p->sandbox_managed) {
     mwm_notify_send("Sandbox Boundary", "Sandboxed windows are pinned to their assigned workspace.");
     return;
   }
@@ -1461,7 +1465,7 @@ static void sandbox_terminate_workspace_procs(struct modernwm_server *server, in
   /* Close both mapped and unmapped windows owned by this sandbox workspace */
   struct modernwm_window *p;
   wl_list_for_each(p, &server->windows, link) {
-    if (p->is_sandboxed && (p->sandbox_ws_idx == ws_idx || p->workspace_idx == ws_idx)) {
+    if (p->sandbox_managed && (p->sandbox_ws_idx == ws_idx || p->workspace_idx == ws_idx)) {
       window_send_close(p);
     }
   }

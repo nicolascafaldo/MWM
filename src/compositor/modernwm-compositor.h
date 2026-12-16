@@ -362,6 +362,12 @@ struct modernwm_window {
   int tx_orig_w;
   int tx_orig_h;
   bool is_sandboxed;
+  /* True only when the window is attributed to a ModernWM msandbox domain
+   * (our sandbox socket / a "ws-N" security-context instance). External
+   * sandboxes (Flatpak, unknown bwrap-style) set is_sandboxed for trust and
+   * clipboard isolation, but ModernWM does not own their workspace: they
+   * must stay movable and must not be killed with a workspace sandbox. */
+  bool sandbox_managed;
   int sandbox_ws_idx;
   char sandbox_engine[48];
   char sandbox_instance[64];

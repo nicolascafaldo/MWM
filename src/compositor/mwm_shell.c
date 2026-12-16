@@ -492,6 +492,7 @@ static void detect_window_sandbox_context(struct modernwm_server *server,
                                           struct wl_client *client) {
   if (!server || !window) return;
   window->is_sandboxed = false;
+  window->sandbox_managed = false;
   window->sandbox_ws_idx = -1;
   window->sandbox_engine[0] = '\0';
   window->sandbox_instance[0] = '\0';
@@ -533,6 +534,7 @@ static void detect_window_sandbox_context(struct modernwm_server *server,
     snprintf(window->sandbox_engine, sizeof(window->sandbox_engine), "%s",
              userns_only ? "user-ns" : "modernwm-msandbox");
     if (modernwm_domain) {
+      window->sandbox_managed = true;
       window->workspace_idx = sb_ws;
       window->sandbox_ws_idx = sb_ws;
       snprintf(window->sandbox_instance, sizeof(window->sandbox_instance), "ws-%d", sb_ws + 1);
@@ -556,7 +558,12 @@ static void detect_window_sandbox_context(struct modernwm_server *server,
     return;
   }
 
-  /* 2. Kernel user-namespace check (unspoofable, unlike /proc/<pid>/environ) */
+  /* 2. Kernel user-namespace check (unspoofable, unlike /proc/<pid>/environ).
+   * This can only prove "externally confined", never "ModernWM domain": for
+   * XWayland there is no wl_client to attribute, and an unknown userns may be
+   * Flatpak or any other bwrap-style sandbox. Keep is_sandboxed for trust and
+   * clipboard isolation, but leave sandbox_managed false so these windows are
+   * not pinned to a workspace or reaped with a workspace sandbox. */
   if (window->pid > 0 && mwm_pid_in_foreign_user_ns(window->pid)) {
     window->is_sandboxed = true;
     window->sandbox_ws_idx = window->workspace_idx;

@@ -512,6 +512,7 @@ install-native: native
 	install -m644 assets/wallpapers/*.png "$(DESTDIR)$(PREFIX)/share/modernwm/wallpapers/"
 	install -Dm755 packaging/bin/modernwm "$(DESTDIR)$(PREFIX)/bin/modernwm"
 	install -Dm755 packaging/bin/modernwm-session "$(DESTDIR)$(PREFIX)/bin/modernwm-session"
+	install -Dm644 packaging/systemd/user/modernwm-session.target "$(DESTDIR)$(PREFIX)/lib/systemd/user/modernwm-session.target"
 	install -Dm644 packaging/wayland/modernwm.desktop "$(DESTDIR)$(PREFIX)/share/wayland-sessions/modernwm.desktop"
 	install -Dm644 packaging/wayland/modernwm-portals.conf "$(DESTDIR)$(PREFIX)/share/xdg-desktop-portal/modernwm-portals.conf"
 	install -Dm644 packaging/wayland/modernwm-app.desktop "$(DESTDIR)$(PREFIX)/share/applications/modernwm.desktop"
@@ -537,6 +538,7 @@ install-native: native
 			"$(PREFIX)/bin/modernwm-compositor" \
 			"$(PREFIX)/bin/modernwm" \
 			"$(PREFIX)/bin/modernwm-session" \
+			"$(PREFIX)/lib/systemd/user/modernwm-session.target" \
 			"$(PREFIX)/bin/modernwm-launcher" \
 			"$(PREFIX)/bin/mmenu" \
 			"$(PREFIX)/bin/mlock" \
@@ -583,6 +585,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/modernwm.desktop"
 	rm -f "$(DESTDIR)$(PREFIX)/share/applications/mwm-config-cli.desktop"
 	rm -f "$(DESTDIR)$(PREFIX)/lib/systemd/user/modernwm.service"
+	rm -f "$(DESTDIR)$(PREFIX)/lib/systemd/user/modernwm-session.target"
 	rm -f "$(DESTDIR)/etc/fonts/conf.d/99-modernwm-fonts.conf"
 	rm -f "$(DESTDIR)$(PREFIX)/share/fontconfig/conf.avail/99-modernwm-fonts.conf"
 	rm -rf -- "$(DESTDIR)$(PREFIX)/share/fonts/modernwm"

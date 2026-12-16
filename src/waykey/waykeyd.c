@@ -468,12 +468,17 @@ static int prop_sandbox_gate(sd_bus *bus, sd_bus_message *reply, sd_bus_error *r
  * Authenticate a system-bus sender as polkitd (F2). The vtable methods are
  * UNPRIVILEGED, so without this check any local user could forge
  * BeginAuthentication/CancelAuthentication calls. Sender creds come from the
- * bus broker (kernel-verified): require uid 0 and a live PID, and fail closed
- * when creds cannot be obtained. Only root-held processes can present uid 0.
+ * bus broker (kernel-verified): require the polkitd uid and a live PID, and
+ * fail closed when creds cannot be obtained. The broker may omit the UID from
+ * the message creds, so request SD_BUS_CREDS_AUGMENT to let sd-bus resolve it
+ * from the kernel-verified sender PID. Only root-held processes can present
+ * uid 0.
  */
 static bool bus_sender_is_polkitd(sd_bus_message *m) {
   sd_bus_creds *creds = NULL;
-  if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_UID | SD_BUS_CREDS_PID, &creds) < 0 || !creds) {
+  if (sd_bus_query_sender_creds(m, SD_BUS_CREDS_UID | SD_BUS_CREDS_PID | SD_BUS_CREDS_AUGMENT,
+                                &creds) < 0 ||
+      !creds) {
     return false;
   }
   uid_t uid = (uid_t)-1;
@@ -481,8 +486,18 @@ static bool bus_sender_is_polkitd(sd_bus_message *m) {
   int ruid = sd_bus_creds_get_uid(creds, &uid);
   int rpid = sd_bus_creds_get_pid(creds, &pid);
   sd_bus_creds_unref(creds);
-  if (ruid < 0 || rpid < 0 || uid != 0 || pid <= 0) return false;
-  return true;
+  if (ruid < 0 || rpid < 0 || pid <= 0) return false;
+  /* polkitd runs as root on some distros and as its own unprivileged
+   * "polkitd" user on others (e.g. Fedora), so accept either. */
+  if (uid == 0) return true;
+  static uid_t polkitd_uid;
+  static bool polkitd_uid_resolved;
+  if (!polkitd_uid_resolved) {
+    struct passwd *pw = getpwnam("polkitd");
+    polkitd_uid = pw ? pw->pw_uid : (uid_t)-1;
+    polkitd_uid_resolved = true;
+  }
+  return polkitd_uid != (uid_t)-1 && uid == polkitd_uid;
 }
 
 static const char *find_polkit_helper_bin(void) {
@@ -2865,6 +2880,23 @@ static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_DENIED, NULL, 0);
         break;
       }
+      /* Polkit registers an agent for exactly one logind session and rejects
+       * any other ("Passed session and the session the caller is in
+       * differs"). Applying a foreign session's env would unregister this
+       * daemon's working agent and then retry a registration polkit can
+       * never accept, leaving both sessions without an agent. */
+      char *daemon_sid = NULL;
+      char *caller_sid = NULL;
+      (void)sd_pid_get_session(getpid(), &daemon_sid);
+      (void)sd_pid_get_session(cred.pid, &caller_sid);
+      bool cross_session =
+          daemon_sid && caller_sid && strcmp(daemon_sid, caller_sid) != 0;
+      free(daemon_sid);
+      free(caller_sid);
+      if (cross_session) {
+        (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_DENIED, NULL, 0);
+        break;
+      }
       if (!payload || req.payload_len < 3) {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
         break;
@@ -2950,6 +2982,20 @@ static void handle_ctrl_client(WaykeyDaemon *d, int cfd) {
       if (invalid || (!seen_wl && !seen_dbus && !seen_sid)) {
         (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_INVALID, NULL, 0);
         break;
+      }
+      /* Never rebind the Polkit agent to a session this daemon is not in:
+       * the registration would be rejected forever (see the cross-session
+       * check above), and the sid_changed path below would have already
+       * unregistered the agent that does work. */
+      if (sid_buf[0]) {
+        char *own_sid = NULL;
+        (void)sd_pid_get_session(getpid(), &own_sid);
+        bool foreign_sid = own_sid && strcmp(own_sid, sid_buf) != 0;
+        free(own_sid);
+        if (foreign_sid) {
+          (void)send_ctrl_reply(cfd, WAYKEY_CTRL_ERR_DENIED, NULL, 0);
+          break;
+        }
       }
       if (wl_buf[0]) setenv("WAYLAND_DISPLAY", wl_buf, 1);
       if (dbus_buf[0]) {
@@ -3279,6 +3325,7 @@ int main(int argc, char **argv) {
   bool daemonize = false;
   bool enable_polkit = true;
   bool enable_secrets = true;
+  bool enable_ctrl = true;
   const char *policy_override = NULL;
 
   for (int i = 1; i < argc; i++) {
@@ -3288,10 +3335,12 @@ int main(int argc, char **argv) {
       enable_polkit = false;
     } else if (strcmp(argv[i], "--no-secrets") == 0) {
       enable_secrets = false;
+    } else if (strcmp(argv[i], "--no-ctrl") == 0) {
+      enable_ctrl = false;
     } else if (strcmp(argv[i], "--policy") == 0 && i + 1 < argc) {
       policy_override = argv[++i];
     } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-      printf("Usage: waykeyd [--daemon] [--no-polkit] [--no-secrets] [--policy PATH]\n"
+      printf("Usage: waykeyd [--daemon] [--no-polkit] [--no-secrets] [--no-ctrl] [--policy PATH]\n"
              "Unified ModernWM Polkit authentication agent and Secret Service daemon.\n");
       return 0;
     }
@@ -3351,8 +3400,12 @@ int main(int argc, char **argv) {
     d.login_vault = waykey_vault_new(vault_dir, "login", "Login");
   }
 
-  /* 3. Local 0600 control socket */
-  if (!init_ctrl_socket(&d)) {
+  /* 3. Local 0600 control socket. A per-session auxiliary Polkit agent
+   * (--no-ctrl) leaves the per-user socket with the daemon that already
+   * owns it, so it cannot steal the unlocked-vault state from that daemon. */
+  if (!enable_ctrl) {
+    fprintf(stderr, "[waykeyd] Control socket disabled (--no-ctrl)\n");
+  } else if (!init_ctrl_socket(&d)) {
     fprintf(stderr, "[waykeyd:warn] Could not bind control socket %s\n", d.ctrl_sock_path);
   } else {
     fprintf(stderr, "[waykeyd] Listening on control socket %s\n", d.ctrl_sock_path);
