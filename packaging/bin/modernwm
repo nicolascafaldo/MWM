@@ -7,10 +7,13 @@ umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Shared session environment (modernwm-env.sh): canonical XDG_RUNTIME_DIR
-# resolver and Wayland/XDG environment block, sourced so modernwm and
-# modernwm-session cannot drift apart (audit FS-03).
-. "${SCRIPT_DIR}/modernwm-env.sh"
+# Session environment is owned by the compositor binary (modernwm-compositor),
+# which calls ensure_xdg_runtime_dir() and sync_session_environment() internally
+# (mwm_session.c). This matches the Hyprland/Sway pattern: the compositor
+# binary is the single entrypoint and single source of truth for session env.
+# Shell wrappers must not duplicate env logic (audit FS-03).
+
+TMP_RUNTIME_DIR=""
 
 
 # Installed-system detection (F9): when this launcher runs from a system
@@ -543,9 +546,6 @@ if [ "$MODE" = "compositor" ]; then
     exit 1
   fi
 
-  ensure_xdg_runtime_dir
-  export_wayland_env
-
   # Dev-tree PATH prepend only for repo runs; an installed launcher must
   # not let a writable build/ directory shadow system helpers (F9).
   if [ "$INSTALLED_BIN" -eq 0 ] && [ -d "$SCRIPT_DIR/../../build" ]; then
@@ -636,8 +636,6 @@ if [ "$MODE" = "compositor" ]; then
   if [ -z "${XDG_MENU_PREFIX:-}" ] && [ -f "/etc/xdg/menus/plasma-applications.menu" ]; then
     export XDG_MENU_PREFIX="plasma-"
   fi
-
-  setup_session_sockets
 
   RUN_CMD=("$COMPOSITOR_BIN" "${COMP_ARGS[@]}")
   if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-run-session >/dev/null 2>&1; then

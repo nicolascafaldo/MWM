@@ -61,14 +61,13 @@ if command -v xdg-user-dirs-update >/dev/null 2>&1; then
   xdg-user-dirs-update >/dev/null 2>&1 || true
 fi
 
-# Shared session environment (modernwm-env.sh): canonical XDG_RUNTIME_DIR
-# resolver and Wayland/XDG environment block. Sourced once here so both
-# modernwm-session and modernwm cannot drift apart (audit FS-03).
-. "${SCRIPT_DIR}/modernwm-env.sh"
+# Session environment is owned by the compositor binary (modernwm-compositor),
+# which calls ensure_xdg_runtime_dir() and sync_session_environment() internally
+# (mwm_session.c). This matches the Hyprland/Sway pattern: the compositor
+# binary is the single entrypoint and single source of truth for session env.
+# Shell wrappers must not duplicate env logic (audit FS-03).
 
-ensure_xdg_runtime_dir
-export_wayland_env
-setup_session_sockets
+TMP_RUNTIME_DIR=""
 
 case "${WLR_BACKENDS:-}" in
   wayland|x11) ;;
