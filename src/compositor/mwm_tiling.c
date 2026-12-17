@@ -179,6 +179,38 @@ static bool rule_matches_window(const struct modernwm_window *window,
   return false;
 }
 
+/* Transient/dialog windows must not inherit the global active_opacity /
+ * dim_inactive fading: xdg toplevels with a parent (Qt/KDE dialogs),
+ * auth/dialog apps, and XWayland modal/transient surfaces are user-perceived
+ * popups; without an explicit rule opacity they render fully opaque. */
+static bool window_is_transient(const struct modernwm_window *window) {
+  if (!window) return false;
+  if (window->xdg_toplevel) {
+    if (window->xdg_toplevel->parent != NULL) return true;
+    if (is_auth_or_dialog_app(window->xdg_toplevel->app_id,
+                              window->xdg_toplevel->title)) return true;
+  }
+#ifdef MODERNWM_HAS_XWAYLAND
+  if (window->is_xwayland && window->xwayland_surface) {
+    if (window->xwayland_surface->parent != NULL) return true;
+    if (window->xwayland_surface->modal) return true;
+  }
+#endif
+  return false;
+}
+
+/* A window belongs to the floating tier when it is marked floating or when
+ * autotiling is disabled / float layout is selected. Tiled windows must never
+ * be raised above floating windows (and xdg popups, which live in
+ * popup_tree above all window trees). */
+static bool window_is_float_for_layout(const struct modernwm_server *server,
+                                       const struct modernwm_window *window) {
+  if (!window) return false;
+  if (window->is_floating) return true;
+  if (!server->autotile_enabled || server->tiling_layout == MODERNWM_LAYOUT_FLOAT) return true;
+  return false;
+}
+
 static void resolve_window_fx(const struct modernwm_server *server,
                                      struct modernwm_window *window,
                                      struct modernwm_tile_rect *r) {
@@ -188,6 +220,7 @@ static void resolve_window_fx(const struct modernwm_server *server,
   bool blur = server->deco_blur;
   bool glass = false;
   double opacity = server->deco_active_opacity;
+  bool opacity_explicit = false;
   bool blur_explicit_off = false;
 
   /* Rule-match memo (audit F6): rule_matches_window() runs up to
@@ -249,7 +282,14 @@ static void resolve_window_fx(const struct modernwm_server *server,
     }
     if (rule->opacity >= 0.0) {
       opacity = rule->opacity;
+      opacity_explicit = true;
     }
+  }
+
+  /* Transient/dialog windows do not inherit the global active_opacity
+   * fading unless a rule explicitly sets an opacity. */
+  if (!opacity_explicit && window_is_transient(window)) {
+    opacity = 1.0;
   }
 
   r->rounding = rounding < 0 ? 0 : (rounding > 24 ? 24 : rounding);
@@ -438,12 +478,13 @@ static void apply_scene_tree_opacity(struct wlr_scene_node *node, float opacity)
 static float compute_window_surface_opacity(const struct modernwm_server *server,
                                             const struct modernwm_tile_rect *r) {
   double op = r->opacity;
-  if (r->glass_enabled && op >= 0.95) {
+  bool transient = r->window && window_is_transient(r->window);
+  if (!transient && r->glass_enabled && op >= 0.95) {
     op = 0.80;
-  } else if (r->blur_enabled && op >= 0.99) {
+  } else if (!transient && r->blur_enabled && op >= 0.99) {
     op = 0.88;
   }
-  if (!r->focused && !r->hovered && server->deco_dim_inactive) {
+  if (!transient && !r->focused && !r->hovered && server->deco_dim_inactive) {
     op -= 0.04;
   }
   if (op < 0.32) op = 0.32;
@@ -664,7 +705,12 @@ void commit_layout_transaction(struct modernwm_server *server) {
     p->tx_has_pending = false;
   }
 
-  if (server->focused_window && server->focused_window->mapped &&
+  /* Only raise the focused window if it belongs to the floating tier.
+   * A focused tiled window must stay below floating windows (which are
+   * raised above it) and xdg popups (drawn above all window trees). */
+  if (server->focused_window &&
+      window_is_float_for_layout(server, server->focused_window) &&
+      server->focused_window->mapped &&
       server->focused_window->scene_tree &&
       server->focused_window->scene_tree->node.enabled) {
     wlr_scene_node_raise_to_top(&server->focused_window->scene_tree->node);
@@ -1093,7 +1139,7 @@ void focus_window(struct modernwm_server *server, struct modernwm_window *window
 
   struct modernwm_window *prev = server->focused_window;
   if (window && window == prev) {
-    if (window->is_floating && window->scene_tree) {
+    if (window_is_float_for_layout(server, window) && window->scene_tree) {
       wlr_scene_node_raise_to_top(&window->scene_tree->node);
     }
     struct wlr_surface *surf = window_surface(window);

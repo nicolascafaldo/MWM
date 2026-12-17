@@ -241,6 +241,7 @@ def _base_cflags(use_asan: bool) -> list[str]:
         "-Wextra",
         "-Wno-unused-parameter",
         "-DWAYKEY_ALLOW_TEST_CRYPTO=1",
+        "-DWAYKEY_BUILD_TEST=1",
         f"-I{ROOT / 'src' / 'common'}",
         f"-I{ROOT / 'src' / 'compositor'}",
         f"-I{ROOT / 'src' / 'waykey'}",
