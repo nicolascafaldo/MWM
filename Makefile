@@ -65,6 +65,8 @@ WAYKEY_BIN   := build/waykey
 WAYKEY_SRC   := src/waykey/waykey_cli.c src/waykey/waykey_common.c src/waykey/waykey_policy.c
 PAM_WAYKEY_SO := build/pam_waykey.so
 PAM_WAYKEY_SRC := src/waykey/pam_waykey.c src/waykey/waykey_common.c
+MTRASH_BIN    := build/mtrash
+MTRASH_SRC    := src/mtrash/mtrash.c src/common/modernwm-common.c
 
 PROTO_H                    := src/compositor/xdg-shell-protocol.h
 CLIENT_PROTO_H             := src/compositor/xdg-shell-client-protocol.h
@@ -148,7 +150,7 @@ $(DATACTRL_PROTO_C):
 	@test -f "$(DATACTRL_XML)" || { echo "[modernwm:error] wlr-data-control-unstable-v1.xml not found."; exit 1; }
 	@t="$@.tmp.$$$$"; "$(WAYLAND_SCANNER)" private-code "$(DATACTRL_XML)" "$$t" && mv -f "$$t" "$@"
 
-.PHONY: all build native compositor launcher mmenu mlock mnotify mshot mclip msandbox waykeyd waykey-cli pam-waykey waykey config-cli deps build-check \
+.PHONY: all build native compositor launcher mmenu mlock mnotify mshot mclip msandbox mtrash waykeyd waykey-cli pam-waykey waykey config-cli deps build-check \
         install install-native uninstall clean-install fresh \
         run config-run test mutate tarball rpm clean help
 
@@ -165,7 +167,8 @@ help:
 	@echo "  mlock (v0.1.0)               Native ext-session-lock-v1 + PAM screen locker (build/mlock)"
 	@echo "  mnotify (v0.1.0)             Native Wayland layer-shell + sd-bus notification daemon & --send CLI (build/mnotify)"
 	@echo "  mshot (v0.1.0)               Native wlr-screencopy full-screen & region screenshot tool (build/mshot)"
-	@echo "  mclip (v0.1.0)               Native wlr-data-control clipboard daemon & history manager (build/mclip)"
+	@echo "  mclip (v0.1.0)               Native wlr-data-control clipboard daemon & history manager (build/mclip)" \
+	@echo "  mtrash (v0.1.0)              Free Desktop XDG Trash tool: move-to-trash, empty, list, restore (build/mtrash)" \
 	@echo "  msandbox (v0.1.0)            Zero-dependency Linux namespaces + Landlock LSM workspace sandbox runner (build/msandbox)"
 	@echo "  waykey (v0.1.0)              Unified Polkit agent + Secret Service daemon, CLI & PAM module (build/waykeyd, build/waykey, build/pam_waykey.so)"
 	@echo "  mwm-config-cli (v0.1.0)      ModernWM Configuration Wayland GUI + wallpaper setter (build/mwm-config-cli)"
@@ -180,7 +183,8 @@ help:
 	@echo "  make mlock           Compile only $(MLOCK_BIN)"
 	@echo "  make mnotify         Compile only $(MNOTIFY_BIN)"
 	@echo "  make mshot           Compile only $(MSHOT_BIN)"
-	@echo "  make mclip           Compile only $(MCLIP_BIN)"
+	@echo "  make mclip           Compile only $(MCLIP_BIN)" \
+	@echo "  make mtrash          Compile only $(MTRASH_BIN)" \
 	@echo "  make msandbox        Compile only $(MSANDBOX_BIN)"
 	@echo "  make waykey          Compile unified Polkit & Secret Service suite ($(WAYKEYD_BIN), $(WAYKEY_BIN), $(PAM_WAYKEY_SO))"
 	@echo "  make config-cli      Compile only $(CFG_BIN)"
@@ -400,6 +404,14 @@ $(MCLIP_BIN): $(MCLIP_SRC) $(DATACTRL_CLIENT_PROTO_H) $(DATACTRL_PROTO_C)
 	echo "[modernwm] Compiling native Wayland clipboard & history manager (mclip)..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(MCLIP_BIN)" $(MCLIP_SRC) "$(DATACTRL_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
 
+mtrash: $(MTRASH_BIN)
+
+$(MTRASH_BIN): $(MTRASH_SRC)
+	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
+	mkdir -p build
+	@echo "[modernwm] Compiling XDG Trash tool (mtrash)..."
+	"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -o "$(MTRASH_BIN)" $(MTRASH_SRC) $(HARDEN_LDFLAGS)
+
 msandbox: $(MSANDBOX_BIN)
 
 $(MSANDBOX_BIN): $(MSANDBOX_SRC)
@@ -484,7 +496,7 @@ $(CFG_BIN): $(CFG_SRC) $(CFG_GUI_SRC)
 		exit 1; \
 	fi
 
-native: compositor launcher mmenu mlock mnotify mshot mclip msandbox waykey config-cli
+native: compositor launcher mmenu mlock mnotify mshot mclip mtrash msandbox waykey config-cli
 	@mkdir -p build && touch build/.native-stamp
 
 build: native
@@ -500,6 +512,7 @@ install-native: native
 	install -Dm755 "$(MNOTIFY_BIN)" "$(DESTDIR)$(PREFIX)/bin/mnotify"
 	install -Dm755 "$(MSHOT_BIN)" "$(DESTDIR)$(PREFIX)/bin/mshot"
 	install -Dm755 "$(MCLIP_BIN)" "$(DESTDIR)$(PREFIX)/bin/mclip"
+	install -Dm755 "$(MTRASH_BIN)" "$(DESTDIR)$(PREFIX)/bin/mtrash"
 	install -Dm755 "$(MSANDBOX_BIN)" "$(DESTDIR)$(PREFIX)/bin/msandbox"
 	install -Dm755 "$(WAYKEYD_BIN)" "$(DESTDIR)$(PREFIX)/bin/waykeyd"
 	install -Dm755 "$(WAYKEY_BIN)" "$(DESTDIR)$(PREFIX)/bin/waykey"
@@ -539,6 +552,7 @@ install-native: native
 	  bin/mnotify \
 	  bin/mshot \
 	  bin/mclip \
+	  bin/mtrash \
 	  bin/msandbox \
 	  bin/waykeyd \
 	  bin/waykey \
@@ -615,6 +629,7 @@ uninstall:
 	rm -f "$(DESTDIR)$(PREFIX)/bin/mnotify"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/mshot"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/mclip"
+	rm -f "$(DESTDIR)$(PREFIX)/bin/mtrash"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/msandbox"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/waykeyd"
 	rm -f "$(DESTDIR)$(PREFIX)/bin/waykey"

@@ -1581,8 +1581,14 @@ static int window_sandbox_domain(const struct modernwm_window *window) {
 
 static bool clipboard_domain_transfer_allowed(struct modernwm_server *server,
                                               int owner_ws, int target_ws) {
-  if (owner_ws == MWM_CLIP_OWNER_UNKNOWN || target_ws == MWM_CLIP_OWNER_UNKNOWN)
-    return false;
+  /* When the caller domain can't be positively attributed (e.g. a regular
+   * client in a foreign user namespace with no sandbox workspace association),
+   * treat it as host (-1) rather than failing closed. Failing closed wipes the
+   * clipboard on every focus change and breaks ordinary copy/paste between
+   * applications and terminals. Domain restrictions still apply to properly
+   * classified sandboxed clients (owner_ws >= 0). */
+  if (owner_ws == MWM_CLIP_OWNER_UNKNOWN) owner_ws = -1;
+  if (target_ws == MWM_CLIP_OWNER_UNKNOWN) target_ws = -1;
   if (owner_ws == target_ws) return true;
   if (!server) return false;
   if (owner_ws == -1 && target_ws >= 0 && target_ws < server->workspace_count) {
