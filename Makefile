@@ -553,8 +553,8 @@ install-native: native
 	  share/applications/mlock.desktop \
 	  share/modernwm/LICENSE \
 	  share/modernwm/waykey-policy.json \
-	  share/fontconfig/conf.avail/99-modernwm-fonts.conf; do
-	  echo "$(PREFIX)/$$f" >> "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest"
+	  share/fontconfig/conf.avail/99-modernwm-fonts.conf; do \
+	  echo "$(PREFIX)/$$f" >> "$(DESTDIR)$(PREFIX)/share/modernwm/install-manifest"; \
 	done
 	# glob-installed assets — strip any DESTDIR staging prefix.
 	find "$(DESTDIR)$(PREFIX)/share/modernwm/wallpapers" -type f 2>/dev/null \
