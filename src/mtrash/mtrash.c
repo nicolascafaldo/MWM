@@ -138,14 +138,17 @@ static size_t escape_value(const char *src, char *dst, size_t cap) {
   return j;
 }
 
-/* Format an ISO-8601 timestamp into buf (cap must be >= 32). */
+/* Format an ISO-8601 timestamp into buf (cap must be >= 21). */
 static void iso_timestamp(char *buf, size_t cap) {
   time_t now = time(NULL);
   struct tm tm;
   gmtime_r(&now, &tm);
-  snprintf(buf, cap, "%04d-%02d-%02dT%02d:%02d:%02dZ",
-           tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
-           tm.tm_hour, tm.tm_min, tm.tm_sec);
+  int n = snprintf(buf, cap, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+                   tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
+                   tm.tm_hour, tm.tm_min, tm.tm_sec);
+  if (n < 0 || (size_t)n >= cap) {
+    if (cap > 0) buf[0] = '\0';
+  }
 }
 
 /* Generate a unique trash filename to avoid collisions. */
@@ -160,7 +163,8 @@ static int trash_unique_name(const char *files_dir, const char *basename,
 
   /* Append a counter suffix before the extension. */
   char copy[1024];
-  snprintf(copy, sizeof(copy), "%s", basename);
+  n = snprintf(copy, sizeof(copy), "%s", basename);
+  if (n < 0 || (size_t)n >= sizeof(copy)) return -1;
   char *dot = strrchr(copy, '.');
   char stem[1024], ext[128];
   if (dot && dot != copy) {
@@ -168,9 +172,11 @@ static int trash_unique_name(const char *files_dir, const char *basename,
     if (stem_len >= sizeof(stem)) return -1;
     memcpy(stem, copy, stem_len);
     stem[stem_len] = '\0';
-    snprintf(ext, sizeof(ext), "%s", dot);
+    n = snprintf(ext, sizeof(ext), "%s", dot);
+    if (n < 0 || (size_t)n >= sizeof(ext)) return -1;
   } else {
-    snprintf(stem, sizeof(stem), "%s", copy);
+    n = snprintf(stem, sizeof(stem), "%s", copy);
+    if (n < 0 || (size_t)n >= sizeof(stem)) return -1;
     ext[0] = '\0';
   }
 
@@ -216,7 +222,8 @@ static int trash_file(const char *path) {
   if (trash_root(root, sizeof(root)) != 0) return -1;
 
   char files_dir[1024];
-  snprintf(files_dir, sizeof(files_dir), "%s/%s", root, TRASH_FILES_DIR);
+  int n = snprintf(files_dir, sizeof(files_dir), "%s/%s", root, TRASH_FILES_DIR);
+  if (n < 0 || (size_t)n >= sizeof(files_dir)) return -1;
 
   const char *base = basename(abs);
   char dest[4096];
@@ -275,11 +282,13 @@ static int trash_file(const char *path) {
 
   /* Write .trashinfo metadata. Same base name as the trash file, per XDG spec. */
   char trash_base[1024];
-  snprintf(trash_base, sizeof(trash_base), "%s", basename(dest));
+  n = snprintf(trash_base, sizeof(trash_base), "%s", basename(dest));
+  if (n < 0 || (size_t)n >= sizeof(trash_base)) return -1;
 
   char info_path[4096];
-  snprintf(info_path, sizeof(info_path), "%s/%s/%s%s", root, TRASH_INFO_DIR,
-           trash_base, TRASH_INFO_EXT);
+  n = snprintf(info_path, sizeof(info_path), "%s/%s/%s%s", root, TRASH_INFO_DIR,
+               trash_base, TRASH_INFO_EXT);
+  if (n < 0 || (size_t)n >= sizeof(info_path)) return -1;
 
   char ts[32];
   iso_timestamp(ts, sizeof(ts));
@@ -309,9 +318,11 @@ static int trash_empty(void) {
   if (trash_root(root, sizeof(root)) != 0) return -1;
 
   char files_dir[1024];
-  snprintf(files_dir, sizeof(files_dir), "%s/%s", root, TRASH_FILES_DIR);
+  int n = snprintf(files_dir, sizeof(files_dir), "%s/%s", root, TRASH_FILES_DIR);
+  if (n < 0 || (size_t)n >= sizeof(files_dir)) return -1;
   char info_dir[1024];
-  snprintf(info_dir, sizeof(info_dir), "%s/%s", root, TRASH_INFO_DIR);
+  n = snprintf(info_dir, sizeof(info_dir), "%s/%s", root, TRASH_INFO_DIR);
+  if (n < 0 || (size_t)n >= sizeof(info_dir)) return -1;
 
   int removed = 0;
 
@@ -323,7 +334,8 @@ static int trash_empty(void) {
       if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
         continue;
       char p[4096];
-      snprintf(p, sizeof(p), "%s/%s", files_dir, de->d_name);
+      n = snprintf(p, sizeof(p), "%s/%s", files_dir, de->d_name);
+      if (n < 0 || (size_t)n >= sizeof(p)) continue;
       if (remove(p) != 0 && errno != ENOENT)
         fprintf(stderr, "[mtrash:warning] cannot remove '%s': %s\n", p,
                 strerror(errno));
@@ -341,7 +353,8 @@ static int trash_empty(void) {
       if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
         continue;
       char p[4096];
-      snprintf(p, sizeof(p), "%s/%s", info_dir, de->d_name);
+      n = snprintf(p, sizeof(p), "%s/%s", info_dir, de->d_name);
+      if (n < 0 || (size_t)n >= sizeof(p)) continue;
       if (remove(p) != 0 && errno != ENOENT)
         fprintf(stderr, "[mtrash:warning] cannot remove '%s': %s\n", p,
                 strerror(errno));
@@ -362,7 +375,8 @@ static int trash_list(void) {
   if (trash_root(root, sizeof(root)) != 0) return -1;
 
   char info_dir[1024];
-  snprintf(info_dir, sizeof(info_dir), "%s/%s", root, TRASH_INFO_DIR);
+  int n = snprintf(info_dir, sizeof(info_dir), "%s/%s", root, TRASH_INFO_DIR);
+  if (n < 0 || (size_t)n >= sizeof(info_dir)) return -1;
 
   DIR *d = opendir(info_dir);
   if (!d) {
@@ -379,7 +393,8 @@ static int trash_list(void) {
       continue;
 
     char info_path[4096];
-    snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, de->d_name);
+    n = snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, de->d_name);
+    if (n < 0 || (size_t)n >= sizeof(info_path)) continue;
 
     FILE *f = fopen(info_path, "r");
     if (!f) continue;
@@ -408,13 +423,16 @@ static int trash_list(void) {
 
     /* Derive trash file path from info filename. */
     char trash_name[4096];
-    snprintf(trash_name, sizeof(trash_name), "%.*s",
-             (int)(len - sizeof(TRASH_INFO_EXT) + 1), de->d_name);
+    n = snprintf(trash_name, sizeof(trash_name), "%.*s",
+                 (int)(len - sizeof(TRASH_INFO_EXT) + 1), de->d_name);
+    if (n < 0 || (size_t)n >= sizeof(trash_name)) continue;
 
     char files_dir[1024];
-    snprintf(files_dir, sizeof(files_dir), "%s/%s", root, TRASH_FILES_DIR);
+    n = snprintf(files_dir, sizeof(files_dir), "%s/%s", root, TRASH_FILES_DIR);
+    if (n < 0 || (size_t)n >= sizeof(files_dir)) continue;
     char trash_path[4096];
-    snprintf(trash_path, sizeof(trash_path), "%s/%s", files_dir, trash_name);
+    n = snprintf(trash_path, sizeof(trash_path), "%s/%s", files_dir, trash_name);
+    if (n < 0 || (size_t)n >= sizeof(trash_path)) continue;
 
     printf("%s\t%s\n", orig_path[0] ? orig_path : "(unknown)",
            trash_path);
@@ -433,7 +451,8 @@ static int trash_restore(const char *trash_name) {
   if (trash_root(root, sizeof(root)) != 0) return -1;
 
   char info_dir[1024];
-  snprintf(info_dir, sizeof(info_dir), "%s/%s", root, TRASH_INFO_DIR);
+  int n = snprintf(info_dir, sizeof(info_dir), "%s/%s", root, TRASH_INFO_DIR);
+  if (n < 0 || (size_t)n >= sizeof(info_dir)) return -1;
 
   /* Build a list of candidate .trashinfo names to try:
    *   1. The name as-is (may already end in .trashinfo)
@@ -450,20 +469,24 @@ static int trash_restore(const char *trash_name) {
                               TRASH_INFO_EXT) == 0);
 
   if (already_info) {
-    snprintf(candidates[cand_count++], sizeof(candidates[0]), "%s", trash_name);
+    n = snprintf(candidates[cand_count++], sizeof(candidates[0]), "%s", trash_name);
+    if (n < 0 || (size_t)n >= sizeof(candidates[0])) return -1;
   } else {
-    snprintf(candidates[cand_count++], sizeof(candidates[0]), "%s%s", trash_name,
-             TRASH_INFO_EXT);
+    n = snprintf(candidates[cand_count++], sizeof(candidates[0]), "%s%s", trash_name,
+                 TRASH_INFO_EXT);
+    if (n < 0 || (size_t)n >= sizeof(candidates[0])) return -1;
   }
 
   /* Strip last extension and try again. */
   char stem[1024];
-  snprintf(stem, sizeof(stem), "%s", trash_name);
+  n = snprintf(stem, sizeof(stem), "%s", trash_name);
+  if (n < 0 || (size_t)n >= sizeof(stem)) return -1;
   char *dot = strrchr(stem, '.');
   if (dot && dot != stem && already_info == false) {
     *dot = '\0';
-    snprintf(candidates[cand_count++], sizeof(candidates[0]), "%s%s", stem,
-             TRASH_INFO_EXT);
+    n = snprintf(candidates[cand_count++], sizeof(candidates[0]), "%s%s", stem,
+                 TRASH_INFO_EXT);
+    if (n < 0 || (size_t)n >= sizeof(candidates[0])) return -1;
   }
 
   /* Try each candidate info file. */
@@ -471,7 +494,8 @@ static int trash_restore(const char *trash_name) {
   const char *matched_info = NULL;
   for (int c = 0; c < cand_count; c++) {
     char info_path[4096];
-    snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, candidates[c]);
+    n = snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, candidates[c]);
+    if (n < 0 || (size_t)n >= sizeof(info_path)) continue;
     FILE *f = fopen(info_path, "r");
     if (!f) continue;
 
@@ -518,16 +542,20 @@ static int trash_restore(const char *trash_name) {
   if (minfo_len >= sizeof(TRASH_INFO_EXT) &&
       strcmp(matched_info + minfo_len - sizeof(TRASH_INFO_EXT) + 1,
              TRASH_INFO_EXT) == 0) {
-    snprintf(trash_file_name, sizeof(trash_file_name), "%.*s",
-             (int)(minfo_len - sizeof(TRASH_INFO_EXT) + 1), matched_info);
+    n = snprintf(trash_file_name, sizeof(trash_file_name), "%.*s",
+                 (int)(minfo_len - sizeof(TRASH_INFO_EXT) + 1), matched_info);
+    if (n < 0 || (size_t)n >= sizeof(trash_file_name)) return -1;
   } else {
-    snprintf(trash_file_name, sizeof(trash_file_name), "%s", matched_info);
+    n = snprintf(trash_file_name, sizeof(trash_file_name), "%s", matched_info);
+    if (n < 0 || (size_t)n >= sizeof(trash_file_name)) return -1;
   }
 
   char files_dir[1024];
-  snprintf(files_dir, sizeof(files_dir), "%s/%s", root, TRASH_FILES_DIR);
+  n = snprintf(files_dir, sizeof(files_dir), "%s/%s", root, TRASH_FILES_DIR);
+  if (n < 0 || (size_t)n >= sizeof(files_dir)) return -1;
   char trash_path[4096];
-  snprintf(trash_path, sizeof(trash_path), "%s/%s", files_dir, trash_file_name);
+  n = snprintf(trash_path, sizeof(trash_path), "%s/%s", files_dir, trash_file_name);
+  if (n < 0 || (size_t)n >= sizeof(trash_path)) return -1;
 
   /* If destination exists, fail (don't overwrite). */
   if (access(orig_path, F_OK) == 0) {
@@ -539,12 +567,14 @@ static int trash_restore(const char *trash_name) {
 
   /* Ensure destination directory exists. */
   char dest_dir[4096];
-  snprintf(dest_dir, sizeof(dest_dir), "%s", orig_path);
+  n = snprintf(dest_dir, sizeof(dest_dir), "%s", orig_path);
+  if (n < 0 || (size_t)n >= sizeof(dest_dir)) return -1;
   char *slash = strrchr(dest_dir, '/');
   if (slash) {
     *slash = '\0';
     char tmp[4096];
-    snprintf(tmp, sizeof(tmp), "%s", dest_dir);
+    n = snprintf(tmp, sizeof(tmp), "%s", dest_dir);
+    if (n < 0 || (size_t)n >= sizeof(tmp)) return -1;
     for (char *p = tmp + 1; *p; p++) {
       if (*p == '/') {
         *p = '\0';
@@ -609,7 +639,8 @@ static int trash_restore(const char *trash_name) {
 
   /* Remove the .trashinfo. */
   char info_path[4096];
-  snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, matched_info);
+  n = snprintf(info_path, sizeof(info_path), "%s/%s", info_dir, matched_info);
+  if (n < 0 || (size_t)n >= sizeof(info_path)) return -1;
   remove(info_path);
 
   log_info("restored", orig_path);
