@@ -1626,6 +1626,14 @@ static int build_gui_layout(ModernwmConfigState *s, int tab_idx, int pane_w,
         y += kh + 10;
       }
     }
+
+    /* ---- Default Applications ---- */
+    gw_title(arr, &cnt, &y, pad, cw, "Default Applications",
+             "Preferred app launched by Alt+Return (terminal), Alt+W (browser), Alt+E (file manager). Blank = auto-detect from PATH.");
+    gw_input(arr, &cnt, pad, y, col2_w, "Default Terminal", "foot", s->default_terminal, sizeof(s->default_terminal), pal->panel_bg); y += 34 + gap;
+    gw_input(arr, &cnt, col2_x1, y, col2_w2, "Default Web Browser", "firefox", s->default_browser, sizeof(s->default_browser), pal->panel_bg); y += 34 + gap;
+    gw_input(arr, &cnt, pad, y, col2_w, "Default File Manager", "thunar / yazi", s->default_file_manager, sizeof(s->default_file_manager), pal->panel_bg); y += 34 + gap;
+
   } else if (strcmp(tab, "session") == 0) {
     /* ---- [session] ---- */
     gw_title(arr, &cnt, &y, pad, cw, "[session]",

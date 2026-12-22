@@ -525,6 +525,12 @@ static void init_default_state(ModernwmConfigState *s) {
   safe_copy(s->kb_toggle_sandbox, sizeof(s->kb_toggle_sandbox), "Alt+Shift+S");
   safe_copy(s->kb_reload_config, sizeof(s->kb_reload_config), "Alt+R");
   safe_copy(s->kb_exit_compositor, sizeof(s->kb_exit_compositor), "Alt+Shift+Escape");
+
+  /* [default_apps] — empty means auto-detect from PATH */
+  s->default_terminal[0] = '\0';
+  s->default_browser[0] = '\0';
+  s->default_file_manager[0] = '\0';
+
   s->custom_keybind_count = 0;
   memset(s->custom_keybinds, 0, sizeof(s->custom_keybinds));
 }
@@ -940,6 +946,13 @@ static bool load_config(ModernwmConfigState *s) {
       } else {
         preserve_key(s, "keybinds", trim_inplace(raw));   /* no known match -> preserve verbatim */
       }
+    } else if (strcmp(sec, "apps") == 0) {
+      if (strcmp(key, "terminal") == 0) safe_copy(s->default_terminal, sizeof(s->default_terminal), val);
+      else if (strcmp(key, "browser") == 0) safe_copy(s->default_browser, sizeof(s->default_browser), val);
+      else if (strcmp(key, "file_manager") == 0) safe_copy(s->default_file_manager, sizeof(s->default_file_manager), val);
+      else {
+        preserve_key(s, "apps", trim_inplace(raw));   /* no known match -> preserve verbatim */
+      }
     }
   }
   if (in_unknown) { preserve_append(s, "\n"); }
@@ -1199,6 +1212,13 @@ static void write_full_config(FILE *fp, const ModernwmConfigState *s) {
     fprintf(fp, "# bind = \"Super+S -> mshot --region\"\n");
   }
   preserve_key_section(s, "keybinds", fp);   /* known first, then unknown inside section */
+  fprintf(fp, "\n");
+
+  fprintf(fp, "[apps]\n");
+  kv_quoted(fp, "terminal", s->default_terminal[0] ? s->default_terminal : "");
+  kv_quoted(fp, "browser", s->default_browser[0] ? s->default_browser : "");
+  kv_quoted(fp, "file_manager", s->default_file_manager[0] ? s->default_file_manager : "");
+  preserve_key_section(s, "apps", fp);   /* known first, then unknown inside section */
   fprintf(fp, "\n");
 
   if (s->outputs_line_count > 0) {

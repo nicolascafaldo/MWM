@@ -754,6 +754,11 @@ struct modernwm_server {
   char secret_service_cmd[256];
   bool keyring_lock_with_mlock;
 
+  /* Preferred default applications ([default_apps]) — empty = PATH detection */
+  char default_terminal[64];
+  char default_browser[64];
+  char default_file_manager[64];
+
 #define MODERNWM_MAX_CUSTOM_BINDS 64
   struct {
     char combo[64];

@@ -1466,7 +1466,12 @@ pid_t spawn_exec_argv_tracked(const char *path, char *const argv[]) {
   return pid;
 }
 
-static const char *find_default_terminal(void) {
+static const char *find_default_terminal(struct modernwm_server *server) {
+  /* Config override ([default_apps] terminal) takes priority over PATH detection. */
+  if (server && server->default_terminal[0] != '\0' &&
+      command_exists_in_path(server->default_terminal)) {
+    return server->default_terminal;
+  }
   static const char *const candidates[] = {
       "foot", "alacritty", "kitty", "ptyxis", "kgx",
       "gnome-terminal", "konsole", "wezterm", "weston-terminal", NULL};
@@ -1479,7 +1484,7 @@ static const char *find_default_terminal(void) {
 }
 
 void spawn_default_terminal(void) {
-  const char *term = find_default_terminal();
+  const char *term = find_default_terminal(NULL);
   pid_t pid = fork();
   if (pid < 0) return;
   if (pid == 0) {
@@ -1501,7 +1506,7 @@ void spawn_default_terminal(void) {
 
 static void spawn_in_terminal(const char *inner_cmd) {
   if (!inner_cmd || !inner_cmd[0]) return;
-  const char *term = find_default_terminal();
+  const char *term = find_default_terminal(NULL);
   pid_t pid = fork();
   if (pid < 0) return;
   if (pid == 0) {
@@ -1525,7 +1530,7 @@ void spawn_default_terminal_ws(struct modernwm_server *server) {
   if (server && server->active_workspace_idx >= 0 &&
       server->active_workspace_idx < server->workspace_count &&
       server->workspaces[server->active_workspace_idx].sandbox.mode != MWM_SANDBOX_OFF) {
-    spawn_in_active_workspace(server, find_default_terminal());
+    spawn_in_active_workspace(server, find_default_terminal(server));
     return;
   }
   spawn_default_terminal();
@@ -1606,7 +1611,12 @@ void launch_calendar_applet(struct modernwm_server *server) {
   }
 }
 
-static const char *find_default_browser(void) {
+static const char *find_default_browser(struct modernwm_server *server) {
+  /* Config override ([default_apps] browser) takes priority over PATH detection. */
+  if (server && server->default_browser[0] != '\0' &&
+      command_exists_in_path(server->default_browser)) {
+    return server->default_browser;
+  }
   static const char *const candidates[] = {
       "firefox", "chromium", "chromium-browser", "google-chrome",
       "brave", "librewolf", NULL};
@@ -1619,7 +1629,7 @@ static const char *find_default_browser(void) {
 }
 
 void spawn_default_browser(void) {
-  const char *br = find_default_browser();
+  const char *br = find_default_browser(NULL);
   pid_t pid = fork();
   if (pid < 0) return;
   if (pid == 0) {
@@ -1639,7 +1649,7 @@ void spawn_default_browser_ws(struct modernwm_server *server) {
   if (server && server->active_workspace_idx >= 0 &&
       server->active_workspace_idx < server->workspace_count &&
       server->workspaces[server->active_workspace_idx].sandbox.mode != MWM_SANDBOX_OFF) {
-    spawn_in_active_workspace(server, find_default_browser());
+    spawn_in_active_workspace(server, find_default_browser(server));
     return;
   }
   spawn_default_browser();
@@ -1666,7 +1676,12 @@ static const char *desktop_id_to_file_manager_bin(const char *desktop_id) {
   return NULL;
 }
 
-static const char *find_default_file_manager(void) {
+static const char *find_default_file_manager(struct modernwm_server *server) {
+  /* Config override ([default_apps] file_manager) takes priority. */
+  if (server && server->default_file_manager[0] != '\0' &&
+      command_exists_in_path(server->default_file_manager)) {
+    return server->default_file_manager;
+  }
   /* Cache: avoid synchronous popen("xdg-mime...") on the main thread each
    * time the file-manager keybind fires. */
   static const char *cached_fm = NULL;
@@ -1709,7 +1724,7 @@ static const char *find_default_file_manager(void) {
 }
 
 void spawn_default_file_manager(void) {
-  const char *fm = find_default_file_manager();
+  const char *fm = find_default_file_manager(NULL);
   if (fm) {
     if (is_tui_file_manager(fm)) {
       spawn_in_terminal(fm);
@@ -1743,12 +1758,12 @@ void spawn_default_file_manager_ws(struct modernwm_server *server) {
   if (server && server->active_workspace_idx >= 0 &&
       server->active_workspace_idx < server->workspace_count &&
       server->workspaces[server->active_workspace_idx].sandbox.mode != MWM_SANDBOX_OFF) {
-    const char *fm = find_default_file_manager();
+    const char *fm = find_default_file_manager(server);
     if (fm && !is_tui_file_manager(fm)) {
       spawn_in_active_workspace(server, fm);
       return;
     }
-    const char *term = find_default_terminal();
+    const char *term = find_default_terminal(server);
     if (fm) {
       char cmd[256];
       snprintf(cmd, sizeof(cmd), "%s %s %s", term, terminal_cmd_flag(term), fm);
@@ -2122,7 +2137,7 @@ void launch_app_entry(struct modernwm_server *server,
         server->active_workspace_idx < server->workspace_count &&
         server->workspaces[server->active_workspace_idx].sandbox.mode != MWM_SANDBOX_OFF) {
       char cmd[768];
-      const char *lt = find_default_terminal();
+      const char *lt = find_default_terminal(server);
       snprintf(cmd, sizeof(cmd), "%s %s %s", lt, terminal_cmd_flag(lt), app->exec);
       spawn_in_active_workspace(server, cmd);
     } else {

@@ -183,6 +183,12 @@ typedef struct {
   CustomKeybind custom_keybinds[MAX_CUSTOM_KEYBINDS];
   int custom_keybind_count;
 
+  /* [default_apps] — preferred applications launched by Alt+Return, Alt+W, etc.
+   * When empty, the compositor falls back to PATH detection (foot, firefox, …). */
+  char default_terminal[64];
+  char default_browser[64];
+  char default_file_manager[64];
+
   /* Preserved [outputs] & [includes] raw lines (dynamically sized) */
   char **outputs_lines;
   int outputs_line_count;

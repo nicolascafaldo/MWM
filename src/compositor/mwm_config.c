@@ -721,6 +721,10 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
   memset(server->output_configs, 0, sizeof(server->output_configs));
   init_default_deco_tiling_keybinds(server);
 
+  server->default_terminal[0] = '\0';
+  server->default_browser[0] = '\0';
+  server->default_file_manager[0] = '\0';
+
   MwmSandboxMode cfg_ws_sandbox[MODERNWM_MAX_WORKSPACES];
   bool cfg_ws_sandbox_bad[MODERNWM_MAX_WORKSPACES];
   for (int i = 0; i < MODERNWM_MAX_WORKSPACES; i++) {
@@ -1126,6 +1130,19 @@ void ensure_user_config_and_load(struct modernwm_server *server, bool is_reload)
           /* keybind count exceeded MODERNWM_MAX_CUSTOM_BINDS (64); drop + log */
           wlr_log(WLR_ERROR, "keybinds: dropping custom bind (max %d reached)",
                   MODERNWM_MAX_CUSTOM_BINDS);
+        }
+        continue;
+      }
+
+      if (strcmp(section, "default_apps") == 0 || strcmp(section, "apps") == 0) {
+        char aval[128];
+        parse_trimmed_quoted(val_raw, aval, sizeof(aval));
+        if (strcmp(key, "terminal") == 0) {
+          modernwm_expand_user_path(aval, server->default_terminal, sizeof(server->default_terminal));
+        } else if (strcmp(key, "browser") == 0) {
+          modernwm_expand_user_path(aval, server->default_browser, sizeof(server->default_browser));
+        } else if (strcmp(key, "file_manager") == 0) {
+          modernwm_expand_user_path(aval, server->default_file_manager, sizeof(server->default_file_manager));
         }
         continue;
       }
