@@ -1,7 +1,6 @@
 #ifndef MODERNWM_IMG_H
 #define MODERNWM_IMG_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -9,7 +8,7 @@ extern "C" {
 #endif
 
 /*
- * First-party C11 image decoder for ModernWM (replaces gdk-pixbuf2 + librsvg2).
+ * First-party C23 image decoder for ModernWM (replaces gdk-pixbuf2 + librsvg2).
  * Supports PNG (via Cairo), JPEG (via libjpeg-turbo), BMP (24/32-bit), and PPM/PGM.
  * Output pixels are straight-alpha ARGB8888 (0xAARRGGBB), allocated with malloc().
  * Caller must free(*out_pixels).

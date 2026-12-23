@@ -23,13 +23,15 @@
 #include <math.h>
 #include <pwd.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static void rm_tree_fd(int dirfd, int depth) {
@@ -2869,7 +2871,1340 @@ static void test_common_audit_regressions(const char *tmp_root) {
   CHECK(!modernwm_img_load_argb(ppm_path, &pix, &w, &h));
 }
 
+static void test_mutation_kill_boost_common(const char *tmp_root) {
+  /* --- mwm_backlight.c edge & boundary coverage --- */
+  char bl_dir[512];
+  snprintf(bl_dir, sizeof(bl_dir), "%s/bl_boost", tmp_root);
+  char bl_dev[600], bl_long[700], p[768];
+  snprintf(bl_dev, sizeof(bl_dev), "%s/dev_a", bl_dir);
+  /* 128-char device name >= sizeof(info.device) must be skipped */
+  char long_name[130];
+  memset(long_name, 'a', 128);
+  long_name[128] = '\0';
+  snprintf(bl_long, sizeof(bl_long), "%s/%s", bl_dir, long_name);
+  CHECK(modernwm_mkdir_p(bl_dev) && modernwm_mkdir_p(bl_long));
+  snprintf(p, sizeof(p), "%s/type", bl_dev); CHECK(write_bytes(p, "raw\n", 4));
+  snprintf(p, sizeof(p), "%s/max_brightness", bl_dev); CHECK(write_bytes(p, "100\n", 4));
+  snprintf(p, sizeof(p), "%s/brightness", bl_dev); CHECK(write_bytes(p, "50\n", 3));
+  snprintf(p, sizeof(p), "%s/type", bl_long); CHECK(write_bytes(p, "firmware\n", 9));
+  snprintf(p, sizeof(p), "%s/max_brightness", bl_long); CHECK(write_bytes(p, "999\n", 4));
+  snprintf(p, sizeof(p), "%s/brightness", bl_long); CHECK(write_bytes(p, "500\n", 4));
+
+  MwmBacklightInfo bl_info;
+  CHECK(mwm_backlight_probe(bl_dir, &bl_info) == MWM_OK);
+  CHECK(strcmp(bl_info.device, "dev_a") == 0);
+  /* set_pct enforces [1, 100] bounds */
+  CHECK(mwm_backlight_set_pct(bl_dir, 0, &bl_info) == MWM_ERR_BOUNDS);
+  CHECK(mwm_backlight_set_pct(bl_dir, 101, &bl_info) == MWM_ERR_BOUNDS);
+  CHECK(mwm_backlight_set_pct(bl_dir, 1, &bl_info) == MWM_OK && bl_info.current == 1);
+  CHECK(mwm_backlight_set_pct(bl_dir, 100, &bl_info) == MWM_OK && bl_info.current == 100);
+  /* Relative and '..' traversal sysfs roots must fail closed */
+  CHECK(mwm_backlight_probe("rel/backlight", &bl_info) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_backlight_probe("/tmp/../var", &bl_info) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_backlight_probe(bl_dir, NULL) == MWM_ERR_INVALID_ARG);
+
+  /* --- mwm_ipc_proto.c token, auth, and socket discovery coverage --- */
+  char tok1[MWM_IPC_TOKEN_HEX_LEN + 1];
+  char tok2[MWM_IPC_TOKEN_HEX_LEN + 1];
+  CHECK(mwm_ipc_token_generate(NULL, sizeof(tok1)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_token_generate(tok1, MWM_IPC_TOKEN_HEX_LEN) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_token_generate(tok1, sizeof(tok1)) == MWM_OK);
+  CHECK(mwm_ipc_token_generate(tok2, sizeof(tok2)) == MWM_OK);
+  CHECK(strlen(tok1) == MWM_IPC_TOKEN_HEX_LEN && strlen(tok2) == MWM_IPC_TOKEN_HEX_LEN);
+  CHECK(!mwm_ipc_token_equal(tok1, tok2));
+  CHECK(mwm_ipc_token_equal(tok1, tok1));
+  CHECK(!mwm_ipc_token_equal(NULL, tok1));
+  CHECK(!mwm_ipc_token_equal(tok1, NULL));
+  CHECK(!mwm_ipc_token_equal("abc", "abcd"));
+  char tok_diff_last[MWM_IPC_TOKEN_HEX_LEN + 1];
+  memcpy(tok_diff_last, tok1, sizeof(tok_diff_last));
+  tok_diff_last[MWM_IPC_TOKEN_HEX_LEN - 1] = (tok1[MWM_IPC_TOKEN_HEX_LEN - 1] == 'a') ? 'b' : 'a';
+  CHECK(!mwm_ipc_token_equal(tok1, tok_diff_last));
+
+  /* Token file path resolution & exact buffer bounds */
+  unsetenv("MODERNWM_IPC_TOKEN_FILE");
+  char tpath[256];
+  CHECK(mwm_ipc_token_file_for_socket("/tmp/mwm.sock", NULL, sizeof(tpath)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_token_file_for_socket("/tmp/mwm.sock", tpath, 0) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_token_file_for_socket(NULL, tpath, sizeof(tpath)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_token_file_for_socket("", tpath, sizeof(tpath)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_token_file_for_socket("/tmp/mwm.sock", tpath, sizeof(tpath)) == MWM_OK);
+  CHECK(strcmp(tpath, "/tmp/mwm.token") == 0);
+  CHECK(mwm_ipc_token_file_for_socket("/tmp/mwm", tpath, sizeof(tpath)) == MWM_OK);
+  CHECK(strcmp(tpath, "/tmp/mwm.token") == 0);
+  /* Exact fit = strlen("/tmp/mwm.token") + 1 = 15; cap 14 must return MWM_ERR_BOUNDS */
+  CHECK(mwm_ipc_token_file_for_socket("/tmp/mwm.sock", tpath, 14) == MWM_ERR_BOUNDS);
+  CHECK(mwm_ipc_token_file_for_socket("/tmp/mwm.sock", tpath, 15) == MWM_OK);
+  setenv("MODERNWM_IPC_TOKEN_FILE", "/tmp/override.tok", 1);
+  CHECK(mwm_ipc_token_file_for_socket("/tmp/mwm.sock", tpath, 17) == MWM_ERR_BOUNDS);
+  CHECK(mwm_ipc_token_file_for_socket("/tmp/mwm.sock", tpath, 18) == MWM_OK);
+  CHECK(strcmp(tpath, "/tmp/override.tok") == 0);
+  unsetenv("MODERNWM_IPC_TOKEN_FILE");
+
+  /* Server-side auth prefix verification & stripping */
+  char auth_buf[128];
+  snprintf(auth_buf, sizeof(auth_buf), "MWM1 %s status\n", tok1);
+  size_t auth_len = strlen(auth_buf);
+  CHECK(mwm_ipc_verify_authed_request(NULL, &auth_len, tok1) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_verify_authed_request(auth_buf, NULL, tok1) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_verify_authed_request(auth_buf, &auth_len, NULL) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_verify_authed_request(auth_buf, &auth_len, "short") == MWM_ERR_AUTH);
+  size_t short_len = MWM_IPC_AUTH_PREFIX_LEN + MWM_IPC_TOKEN_HEX_LEN + 1;
+  CHECK(mwm_ipc_verify_authed_request(auth_buf, &short_len, tok1) == MWM_ERR_AUTH);
+  CHECK(mwm_ipc_verify_authed_request(auth_buf, &auth_len, tok2) == MWM_ERR_AUTH);
+  char bad_pfx[128];
+  snprintf(bad_pfx, sizeof(bad_pfx), "MWM2 %s status\n", tok1);
+  size_t bad_len = strlen(bad_pfx);
+  CHECK(mwm_ipc_verify_authed_request(bad_pfx, &bad_len, tok1) == MWM_ERR_AUTH);
+  char no_sp[128];
+  snprintf(no_sp, sizeof(no_sp), "MWM1 %sxstatus\n", tok1);
+  size_t nosp_len = strlen(no_sp);
+  CHECK(mwm_ipc_verify_authed_request(no_sp, &nosp_len, tok1) == MWM_ERR_AUTH);
+  CHECK(mwm_ipc_verify_authed_request(auth_buf, &auth_len, tok1) == MWM_OK);
+  CHECK(strcmp(auth_buf, "status\n") == 0 && auth_len == 7);
+
+  /* Socket discovery via MODERNWM_IPC_SOCK */
+  char fake_sock[512];
+  snprintf(fake_sock, sizeof(fake_sock), "%s/not_a_sock", tmp_root);
+  CHECK(write_bytes(fake_sock, "x", 1));
+  setenv("MODERNWM_IPC_SOCK", fake_sock, 1);
+  char found_sock[256];
+  CHECK(mwm_ipc_find_socket(found_sock, sizeof(found_sock)) == MWM_ERR_NOT_FOUND);
+  int lsock = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (lsock >= 0) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s/live.sock", tmp_root);
+    if (bind(lsock, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(lsock, 2) == 0) {
+      setenv("MODERNWM_IPC_SOCK", addr.sun_path, 1);
+      CHECK(mwm_ipc_find_socket(found_sock, sizeof(found_sock)) == MWM_OK);
+      CHECK(strcmp(found_sock, addr.sun_path) == 0);
+    }
+    close(lsock);
+  }
+  unsetenv("MODERNWM_IPC_SOCK");
+
+  /* --- mwm_sandbox_policy.c path, vault resolve, wipe, and rule bounds --- */
+  CHECK(mwm_sandbox_is_forbidden_host_path(NULL));
+  CHECK(mwm_sandbox_is_forbidden_host_path(""));
+  CHECK(mwm_sandbox_is_forbidden_host_path("relative/.ssh"));
+  CHECK(mwm_sandbox_is_forbidden_host_path("/home/alice/.ssh"));
+  CHECK(mwm_sandbox_is_forbidden_host_path("/home/alice/.ssh/id_ed25519"));
+  CHECK(!mwm_sandbox_is_forbidden_host_path("/home/alice/.ssh_public"));
+  CHECK(mwm_sandbox_is_forbidden_host_path("/home/alice/.gnupg"));
+  CHECK(mwm_sandbox_is_forbidden_host_path("/run/user/1000/modernwm-ipc-42.sock"));
+  CHECK(!mwm_sandbox_is_forbidden_host_path("/tmp/safe_workspace/doc.txt"));
+
+  char vout[512];
+  CHECK(mwm_sandbox_resolve_vault_dir("/tmp/../evil", 1, MWM_SANDBOX_EPHEMERAL, vout, sizeof(vout)) == MWM_ERR_SANDBOX);
+  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 1, MWM_SANDBOX_EPHEMERAL, NULL, sizeof(vout)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 1, MWM_SANDBOX_EPHEMERAL, vout, 1) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, -1, MWM_SANDBOX_EPHEMERAL, vout, sizeof(vout)) == MWM_ERR_BOUNDS);
+  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, MODERNWM_MAX_WORKSPACES, MWM_SANDBOX_EPHEMERAL, vout, sizeof(vout)) == MWM_ERR_BOUNDS);
+  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 1, MWM_SANDBOX_OFF, vout, sizeof(vout)) == MWM_OK && vout[0] == '\0');
+  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 1, MWM_SANDBOX_UNKNOWN, vout, sizeof(vout)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 0, MWM_SANDBOX_PERSISTENT, vout, sizeof(vout)) == MWM_OK);
+  CHECK(strstr(vout, "/sandboxes/vaults/ws-1") != NULL);
+  CHECK(mwm_sandbox_resolve_vault_dir(tmp_root, 2, MWM_SANDBOX_EPHEMERAL, vout, sizeof(vout)) == MWM_OK);
+  CHECK(strstr(vout, "/sandboxes/ephemeral/ws-3") != NULL);
+
+  /* Wipe validation rejects non-vault names and paths outside sandboxes base */
+  CHECK(mwm_sandbox_wipe_vault_dir(NULL) == MWM_ERR_SANDBOX);
+  CHECK(mwm_sandbox_wipe_vault_dir("") == MWM_ERR_SANDBOX);
+  CHECK(mwm_sandbox_wipe_vault_dir("rel/ws-1-1") == MWM_ERR_SANDBOX);
+  CHECK(mwm_sandbox_wipe_vault_dir("/tmp/not_a_vault") == MWM_ERR_SANDBOX);
+
+  /* Valid vault wipe under $XDG_STATE_HOME/modernwm/sandboxes/ephemeral/ws-9 */
+  setenv("XDG_STATE_HOME", tmp_root, 1);
+  char wipe_target[512], wipe_vault[512], wipe_sub[600], wipe_link[600], wipe_file[600];
+  snprintf(wipe_target, sizeof(wipe_target), "%s/keep_outside", tmp_root);
+  CHECK(modernwm_mkdir_p(wipe_target));
+  snprintf(wipe_file, sizeof(wipe_file), "%s/precious.txt", wipe_target);
+  CHECK(write_bytes(wipe_file, "keep", 4));
+  snprintf(wipe_vault, sizeof(wipe_vault), "%s/modernwm/sandboxes/ephemeral/ws-9", tmp_root);
+  snprintf(wipe_sub, sizeof(wipe_sub), "%s/sub", wipe_vault);
+  CHECK(modernwm_mkdir_p(wipe_sub));
+  snprintf(wipe_link, sizeof(wipe_link), "%s/escape_link", wipe_vault);
+  if (symlink(wipe_target, wipe_link) == 0) {
+    CHECK(mwm_sandbox_wipe_vault_dir(wipe_vault) == MWM_OK);
+    struct stat st_keep;
+    CHECK(stat(wipe_file, &st_keep) == 0);
+  }
+  unsetenv("XDG_STATE_HOME");
+}
+
+static void test_mutation_kill_boost_waykey(const char *tmp_root) {
+  /* --- waykey_common.c coverage --- */
+  uint8_t lock_buf[64];
+  memset(lock_buf, 0x5A, sizeof(lock_buf));
+  waykey_lock_mem(NULL, 0);
+  waykey_unlock_mem(NULL, 0);
+  waykey_lock_mem(lock_buf, sizeof(lock_buf));
+  waykey_unlock_mem(lock_buf, sizeof(lock_buf));
+  waykey_secure_zero(NULL, 10);
+  waykey_secure_zero(lock_buf, 0);
+
+  /* waykey_ensure_private_dir edge cases */
+  CHECK(!waykey_ensure_private_dir(NULL, getuid()));
+  CHECK(!waykey_ensure_private_dir("", getuid()));
+  char wk_file[512];
+  snprintf(wk_file, sizeof(wk_file), "%s/wk_not_dir", tmp_root);
+  CHECK(write_bytes(wk_file, "x", 1));
+  CHECK(!waykey_ensure_private_dir(wk_file, getuid()));
+  char wk_dir[512];
+  snprintf(wk_dir, sizeof(wk_dir), "%s/wk_priv", tmp_root);
+  CHECK(waykey_ensure_private_dir(wk_dir, getuid()));
+  CHECK(!waykey_ensure_private_dir(wk_dir, getuid() + 1));
+
+  /* Path resolvers + buffer bounds */
+  char pbuf[512], small_pbuf[8];
+  setenv("XDG_RUNTIME_DIR", tmp_root, 1);
+  CHECK(!waykey_get_control_socket_path(getuid(), NULL, sizeof(pbuf)));
+  CHECK(!waykey_get_control_socket_path(getuid(), small_pbuf, sizeof(small_pbuf)));
+  CHECK(waykey_get_control_socket_path(getuid(), pbuf, sizeof(pbuf)));
+  CHECK(strstr(pbuf, "/waykey/control.sock") != NULL);
+
+  setenv("HOME", tmp_root, 1);
+  unsetenv("XDG_DATA_HOME");
+  CHECK(!waykey_get_vault_dir(NULL, sizeof(pbuf)));
+  CHECK(!waykey_get_vault_dir(small_pbuf, sizeof(small_pbuf)));
+  CHECK(waykey_get_vault_dir(pbuf, sizeof(pbuf)));
+
+  char cfg_dir[512], pol_file[600];
+  snprintf(cfg_dir, sizeof(cfg_dir), "%s/modernwm", tmp_root);
+  CHECK(modernwm_mkdir_p(cfg_dir));
+  snprintf(pol_file, sizeof(pol_file), "%s/custom-waykey-policy.json", cfg_dir);
+  CHECK(write_bytes(pol_file, "{\"actions\":[]}", 14));
+  setenv("XDG_CONFIG_HOME", tmp_root, 1);
+  setenv("WAYKEY_POLICY_PATH", pol_file, 1);
+  CHECK(!waykey_get_policy_path(NULL, sizeof(pbuf)));
+  CHECK(!waykey_get_policy_path(small_pbuf, sizeof(small_pbuf)));
+  CHECK(waykey_get_policy_path(pbuf, sizeof(pbuf)));
+  CHECK(strcmp(pbuf, pol_file) == 0);
+  unsetenv("WAYKEY_POLICY_PATH");
+  unsetenv("XDG_CONFIG_HOME");
+
+  /* PID exe & sandbox detection */
+  CHECK(!waykey_get_pid_exe(0, pbuf, sizeof(pbuf)));
+  CHECK(!waykey_get_pid_exe(-1, pbuf, sizeof(pbuf)));
+  CHECK(!waykey_get_pid_exe(getpid(), NULL, sizeof(pbuf)));
+  CHECK(!waykey_get_pid_exe(getpid(), small_pbuf, 1));
+  CHECK(waykey_get_pid_exe(getpid(), pbuf, sizeof(pbuf)));
+  CHECK(pbuf[0] == '/');
+  CHECK(waykey_is_pid_sandboxed(0));
+  CHECK(waykey_is_pid_sandboxed(-5));
+  CHECK(!waykey_is_pid_sandboxed(getpid()));
+
+  /* waykey_write_all_fd / waykey_read_all_fd */
+  int wp[2] = {-1, -1};
+  CHECK(pipe(wp) == 0);
+  CHECK(!waykey_write_all_fd(-1, "hi", 2, 10));
+  CHECK(!waykey_read_all_fd(-1, pbuf, 2, 10));
+  CHECK(waykey_write_all_fd(wp[1], "ABCD", 4, 50));
+  char r4[5] = "";
+  CHECK(waykey_read_all_fd(wp[0], r4, 4, 50));
+  CHECK(memcmp(r4, "ABCD", 4) == 0);
+  /* Empty pipe read times out and returns false */
+  CHECK(!waykey_read_all_fd(wp[0], r4, 1, 5));
+  close(wp[0]);
+  close(wp[1]);
+
+  /* Control socket client fails cleanly when no daemon is listening */
+  CHECK(waykey_ctrl_lock(getuid()) != WAYKEY_CTRL_OK);
+  CHECK(waykey_ctrl_unlock(getuid(), "login", "pw", 2) != WAYKEY_CTRL_OK);
+  CHECK(waykey_ctrl_passwd(getuid(), "old", 3, "new", 3) != WAYKEY_CTRL_OK);
+  CHECK(waykey_ctrl_sync_env(getuid(), "wayland-0", "unix:path=/tmp/bus", "1") != WAYKEY_CTRL_OK);
+
+  /* --- waykey_policy.c coverage --- */
+  CHECK(strcmp(waykey_risk_label(WAYKEY_RISK_NORMAL), "STANDARD") == 0);
+  CHECK(strcmp(waykey_risk_label(WAYKEY_RISK_ELEVATED), "ELEVATED") == 0);
+  CHECK(strcmp(waykey_risk_label(WAYKEY_RISK_HIGH), "HIGH RISK") == 0);
+  CHECK(waykey_policy_default_risk(NULL) == WAYKEY_RISK_NORMAL);
+  CHECK(waykey_policy_default_risk("org.freedesktop.policykit.exec") == WAYKEY_RISK_HIGH);
+  CHECK(waykey_policy_default_risk("org.example.harmless.read") == WAYKEY_RISK_NORMAL);
+
+  WaykeyPolicyEngine *peng = waykey_policy_new();
+  CHECK(peng != NULL);
+  char perr[128] = "";
+  CHECK(!waykey_policy_load_string(NULL, "{}", 2, perr, sizeof(perr)));
+  CHECK(!waykey_policy_load_string(peng, NULL, 2, perr, sizeof(perr)));
+  CHECK(!waykey_policy_load_string(peng, "", 0, perr, sizeof(perr)));
+  CHECK(!waykey_policy_load_file(peng, "/nonexistent/waykey-policy.json", perr, sizeof(perr)));
+
+  const char *p_bad_op =
+      "{\"actions\":[{\"id\":\"org.test.badop\",\"items\":[{\"key\":\"seat\",\"op\":\"badop\",\"value\":\"seat0\"}]}]}";
+  CHECK(!waykey_policy_load_string(peng, p_bad_op, strlen(p_bad_op), perr, sizeof(perr)));
+  CHECK(strstr(perr, "org.test.badop") != NULL);
+
+  const char *p_matchers =
+      "{\"actions\":["
+      "{\"id\":\"org.test.eq\",\"items\":[{\"key\":\"seat\",\"op\":\"equals\",\"value\":\"seat0\"},"
+      "{\"key\":\"desktop\",\"op\":\"neq\",\"value\":\"gnome\"},"
+      "{\"key\":\"session.type\",\"op\":\"in\",\"value\":\"wayland, x11\"}],\"risk\":\"elevated\"},"
+      "{\"id\":\"org.test.miss\",\"items\":[{\"key\":\"user.name\",\"op\":\"equals\",\"value\":\"root\"}],\"allowed\":false}"
+      "]}";
+  CHECK(waykey_policy_load_string(peng, p_matchers, strlen(p_matchers), perr, sizeof(perr)));
+  CHECK(waykey_policy_rule_count(peng) == 2);
+  WaykeyPolicyQuery pq = {
+      .action_id = "org.test.eq",
+      .session_type = "wayland",
+      .username = "alice",
+      .seat = "seat0",
+      .desktop = "modernwm",
+      .caller_exe = "/usr/bin/app",
+      .caller_sandboxed = false,
+  };
+  WaykeyPolicyVerdict pv = waykey_policy_evaluate(peng, &pq);
+  CHECK(pv.decision == WAYKEY_POLICY_PROMPT && pv.risk == WAYKEY_RISK_ELEVATED);
+  pq.action_id = "org.test.miss";
+  pv = waykey_policy_evaluate(peng, &pq);
+  CHECK(pv.decision == WAYKEY_POLICY_PROMPT); /* rule didn't match username=alice */
+  waykey_policy_free(peng);
+
+  /* --- waykey_vault.c additional API & AES-128-CBC / DH coverage --- */
+  waykey_vault_free(NULL);
+  CHECK(waykey_vault_new(NULL, "login", "Login") == NULL);
+  char vdir2[512];
+  snprintf(vdir2, sizeof(vdir2), "%s/wk_vault2", tmp_root);
+  CHECK(waykey_ensure_private_dir(vdir2, getuid()));
+  WaykeyVault *v2 = waykey_vault_new(vdir2, "testcol", "TestCol");
+  CHECK(v2 != NULL);
+  CHECK(!waykey_vault_save(v2)); /* locked */
+  CHECK(!waykey_vault_set_label(v2, "NewLabel")); /* locked */
+  CHECK(!waykey_vault_verify_password(v2, "pw", 2)); /* locked */
+  CHECK(!waykey_vault_change_password(v2, "newpw", 5)); /* locked */
+
+  CHECK(waykey_vault_unlock(v2, "Pass123!", 8, true));
+  CHECK(waykey_vault_verify_password(v2, "Pass123!", 8));
+  CHECK(!waykey_vault_verify_password(v2, "Wrong123", 8));
+  CHECK(waykey_vault_set_label(v2, "RenamedCol"));
+  CHECK(strcmp(v2->label, "RenamedCol") == 0);
+
+  WaykeyAttr va[1] = { { .key = "app", .value = "mwm" } };
+  uint64_t vid = waykey_vault_put_item(v2, "Item1", "org.freedesktop.Secret.Generic",
+                                       "text/plain", va, 1, (const uint8_t *)"s3cr3t", 6, false);
+  CHECK(vid > 0);
+  CHECK(waykey_vault_set_item_label(v2, vid, "Item1Renamed"));
+  CHECK(!waykey_vault_set_item_label(v2, vid + 999, "Nope"));
+  WaykeyAttr va_new[1] = { { .key = "app", .value = "mwm2" } };
+  CHECK(waykey_vault_set_item_attrs(v2, vid, va_new, 1));
+  CHECK(!waykey_vault_set_item_attrs(v2, vid + 999, va_new, 1));
+  CHECK(!waykey_vault_set_item_secret(v2, vid + 999, (const uint8_t *)"x", 1, "text/plain"));
+  CHECK(!waykey_vault_delete_item(v2, vid + 999));
+
+  uint64_t found_ids[4];
+  CHECK(waykey_vault_search(v2, NULL, 0, found_ids, 4) == 1 && found_ids[0] == vid);
+  CHECK(waykey_vault_search(v2, va, 1, found_ids, 4) == 0); /* attrs were updated */
+  CHECK(waykey_vault_search(v2, va_new, 1, found_ids, 4) == 1);
+  CHECK(!waykey_item_matches_attrs(NULL, va_new, 1));
+
+#ifdef WAYKEY_USE_OPENSSL
+  /* AES-128-CBC round-trip & invalid input checks */
+  uint8_t cbc_key[WAYKEY_AES128_KEY_LEN] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+  uint8_t iv[WAYKEY_AES128_IV_LEN];
+  uint8_t *ct = NULL, *pt = NULL;
+  size_t ct_len = 0, pt_len = 0;
+  const char *msg = "hello-waykey-cbc";
+  CHECK(waykey_aes128_cbc_encrypt(cbc_key, (const uint8_t *)msg, strlen(msg), iv, &ct, &ct_len));
+  CHECK(ct != NULL && ct_len >= strlen(msg));
+  CHECK(waykey_aes128_cbc_decrypt(cbc_key, iv, ct, ct_len, &pt, &pt_len));
+  CHECK(pt != NULL && pt_len == strlen(msg) && memcmp(pt, msg, pt_len) == 0);
+  free(ct);
+  free(pt);
+  CHECK(!waykey_aes128_cbc_decrypt(cbc_key, iv, (const uint8_t *)"short", 5, &pt, &pt_len));
+#endif
+
+  waykey_vault_free(v2);
+
+  /* --- Additional waykey_common.c: len==64, out_sz==64, and live mock control socket --- */
+  char ok64[65];
+  memset(ok64, 'a', 64);
+  ok64[64] = '\0';
+  CHECK(waykey_validate_collection_name(ok64));
+  char sock64[64];
+  setenv("XDG_RUNTIME_DIR", "/tmp", 1);
+  CHECK(!waykey_get_control_socket_path(getuid(), sock64, 63));
+  CHECK(waykey_get_control_socket_path(getuid(), sock64, 64));
+  setenv("XDG_RUNTIME_DIR", tmp_root, 1);
+
+  /* Mock control socket responder using fork() to exercise waykey_ctrl_request framing */
+  char ctrl_sock_path[512];
+  if (waykey_get_control_socket_path(getuid(), ctrl_sock_path, sizeof(ctrl_sock_path))) {
+    unlink(ctrl_sock_path);
+    int cs = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (cs >= 0) {
+      struct sockaddr_un caddr;
+      memset(&caddr, 0, sizeof(caddr));
+      caddr.sun_family = AF_UNIX;
+      modernwm_safe_copy(caddr.sun_path, sizeof(caddr.sun_path), ctrl_sock_path);
+      if (bind(cs, (struct sockaddr *)&caddr, sizeof(caddr)) == 0 && listen(cs, 4) == 0) {
+        pid_t child = fork();
+        if (child == 0) {
+          for (int k = 0; k < 4; k++) {
+            int cl = accept(cs, NULL, NULL);
+            if (cl < 0) break;
+            uint8_t hdr[12];
+            if (waykey_read_all_fd(cl, hdr, sizeof(hdr), 500)) {
+              uint32_t plen = ((uint32_t)hdr[8] << 24) | ((uint32_t)hdr[9] << 16) |
+                              ((uint32_t)hdr[10] << 8) | (uint32_t)hdr[11];
+              if (plen > 0 && plen <= 4096) {
+                uint8_t *pbuf2 = (uint8_t *)malloc(plen);
+                if (pbuf2) {
+                  waykey_read_all_fd(cl, pbuf2, plen, 500);
+                  free(pbuf2);
+                }
+              }
+              uint8_t rep[12] = {
+                (uint8_t)(WAYKEY_CTRL_MAGIC >> 24), (uint8_t)(WAYKEY_CTRL_MAGIC >> 16),
+                (uint8_t)(WAYKEY_CTRL_MAGIC >> 8), (uint8_t)WAYKEY_CTRL_MAGIC,
+                0, 0, 0, WAYKEY_CTRL_OK,
+                0, 0, 0, 2
+              };
+              waykey_write_all_fd(cl, rep, sizeof(rep), 500);
+              waykey_write_all_fd(cl, "OK", 2, 500);
+            }
+            close(cl);
+          }
+          close(cs);
+          _exit(0);
+        } else if (child > 0) {
+          close(cs);
+          CHECK(waykey_ctrl_lock(getuid()) == WAYKEY_CTRL_OK);
+          CHECK(waykey_ctrl_unlock(getuid(), "login", "secret", 6) == WAYKEY_CTRL_OK);
+          CHECK(waykey_ctrl_passwd(getuid(), "old", 3, "new", 3) == WAYKEY_CTRL_OK);
+          CHECK(waykey_ctrl_sync_env(getuid(), "wayland-0", "unix:path=/tmp/bus", "1") == WAYKEY_CTRL_OK);
+          int st_c = 0;
+          waitpid(child, &st_c, 0);
+        } else {
+          close(cs);
+        }
+      } else {
+        close(cs);
+      }
+      unlink(ctrl_sock_path);
+    }
+  }
+  unsetenv("XDG_RUNTIME_DIR");
+
+  /* --- Additional waykey_policy.c: contains/gt/lt/deny/file/escapes --- */
+  WaykeyPolicyEngine *peng2 = waykey_policy_new();
+  CHECK(peng2 != NULL);
+  const char *p_more =
+      "{\"actions\":["
+      "{\"id\":\"org.test.ops\",\"deny\":true,\"risk\":\"critical\",\"items\":["
+      "{\"key\":\"action.id\",\"op\":\"contains\",\"value\":\"ops\"},"
+      "{\"key\":\"user.name\",\"op\":\"gt\",\"value\":100},"
+      "{\"key\":\"seat\",\"op\":\"lt\",\"value\":999}"
+      "],\"description\":\"line1\\nline2\\t\\\\end\"}"
+      "]}";
+  char pfile[512];
+  snprintf(pfile, sizeof(pfile), "%s/test_policy.json", tmp_root);
+  CHECK(write_bytes(pfile, p_more, strlen(p_more)));
+  char perr2[128] = "";
+  CHECK(waykey_policy_load_file(peng2, pfile, perr2, sizeof(perr2)));
+  WaykeyPolicyQuery pq2 = {
+      .action_id = "org.test.ops",
+      .username = "500",
+      .seat = "10",
+      .caller_sandboxed = false,
+  };
+  WaykeyPolicyVerdict pv2 = waykey_policy_evaluate(peng2, &pq2);
+  CHECK(pv2.decision == WAYKEY_POLICY_DENY && pv2.risk == WAYKEY_RISK_HIGH);
+  waykey_policy_free(peng2);
+
+  /* --- Additional mwm_sandbox_policy.c: build_fs_rules & pick_render_node --- */
+  MwmSandboxPolicy sb_pol;
+  mwm_sandbox_policy_init(&sb_pol, 0, MWM_SANDBOX_EPHEMERAL);
+  sb_pol.gpu_enabled = true;
+  sb_pol.audio_enabled = true;
+  setenv("XDG_STATE_HOME", tmp_root, 1);
+  CHECK(mwm_sandbox_resolve_vault_dir(NULL, 0, MWM_SANDBOX_EPHEMERAL,
+                                      sb_pol.vault_dir, sizeof(sb_pol.vault_dir)) == MWM_OK);
+  MwmLandlockRule fs_rules[MWM_SANDBOX_MAX_FS_RULES];
+  CHECK(mwm_sandbox_build_fs_rules(NULL, fs_rules, MWM_SANDBOX_MAX_FS_RULES) == -1);
+  CHECK(mwm_sandbox_build_fs_rules(&sb_pol, NULL, MWM_SANDBOX_MAX_FS_RULES) == -1);
+  CHECK(mwm_sandbox_build_fs_rules(&sb_pol, fs_rules, 0) == -1);
+  CHECK(mwm_sandbox_build_fs_rules(&sb_pol, fs_rules, 1) == -1);
+  int n_fs = mwm_sandbox_build_fs_rules(&sb_pol, fs_rules, MWM_SANDBOX_MAX_FS_RULES);
+  CHECK(n_fs > 0);
+  unsetenv("XDG_STATE_HOME");
+  char rn[128];
+  CHECK(mwm_sandbox_pick_render_node(NULL, sizeof(rn)) == -1);
+  CHECK(mwm_sandbox_pick_render_node(rn, 4) == -1);
+  CHECK(mwm_sandbox_pick_render_node(rn, sizeof(rn)) >= 0);
+}
+
+static void test_boost_common_75(const char *tmp_root) {
+  /* --- mwm_ipc_proto.c: find_socket scan + load_token_for_socket --- */
+  char rt_dir[512], sock_p[600], tok_p[600], found[512], tok_out[64];
+  snprintf(rt_dir, sizeof(rt_dir), "%s/ipc_rt", tmp_root);
+  CHECK(modernwm_mkdir_p(rt_dir));
+  unsetenv("MODERNWM_IPC_SOCK");
+  unsetenv("MODERNWM_IPC_TOKEN_FILE");
+  setenv("XDG_RUNTIME_DIR", rt_dir, 1);
+
+  CHECK(mwm_ipc_find_socket(NULL, sizeof(found)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_find_socket(found, 0) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_find_socket(found, sizeof(found)) == MWM_ERR_NOT_FOUND);
+
+  /* Live modernwm-ipc-<pid>.sock in XDG_RUNTIME_DIR */
+  snprintf(sock_p, sizeof(sock_p), "%s/modernwm-ipc-9999.sock", rt_dir);
+  int ls = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (ls >= 0) {
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    modernwm_safe_copy(addr.sun_path, sizeof(addr.sun_path), sock_p);
+    if (bind(ls, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(ls, 2) == 0) {
+      CHECK(mwm_ipc_find_socket(found, strlen(sock_p)) == MWM_ERR_NOT_FOUND); /* cap too small */
+      CHECK(mwm_ipc_find_socket(found, sizeof(found)) == MWM_OK);
+      CHECK(strcmp(found, sock_p) == 0);
+      setenv("MODERNWM_IPC_SOCK", sock_p, 1);
+      CHECK(mwm_ipc_find_socket(found, strlen(sock_p)) == MWM_ERR_BOUNDS);
+      unsetenv("MODERNWM_IPC_SOCK");
+    }
+    close(ls);
+  }
+
+  /* mwm_ipc_token_file_for_socket exact ".sock" edge */
+  char tf[64];
+  CHECK(mwm_ipc_token_file_for_socket(".sock", tf, sizeof(tf)) == MWM_OK);
+  CHECK(strcmp(tf, ".sock.token") == 0);
+
+  /* mwm_ipc_load_token */
+  char valid_tok[MWM_IPC_TOKEN_HEX_LEN + 1];
+  CHECK(mwm_ipc_token_generate(valid_tok, sizeof(valid_tok)) == MWM_OK);
+  snprintf(tok_p, sizeof(tok_p), "%s/modernwm-ipc-9999.token", rt_dir);
+  CHECK(mwm_ipc_load_token(NULL, tok_out, sizeof(tok_out)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_load_token(sock_p, NULL, sizeof(tok_out)) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_load_token(sock_p, tok_out, MWM_IPC_TOKEN_HEX_LEN) == MWM_ERR_INVALID_ARG);
+  CHECK(mwm_ipc_load_token(sock_p, tok_out, sizeof(tok_out)) == MWM_ERR_PERM); /* missing */
+
+  /* Empty token file -> MWM_ERR_IO */
+  CHECK(write_bytes(tok_p, "", 0));
+  chmod(tok_p, 0600);
+  CHECK(mwm_ipc_load_token(sock_p, tok_out, sizeof(tok_out)) == MWM_ERR_IO);
+
+  /* Bad permissions (0644) -> MWM_ERR_PERM */
+  CHECK(write_bytes(tok_p, valid_tok, strlen(valid_tok)));
+  chmod(tok_p, 0644);
+  CHECK(mwm_ipc_load_token(sock_p, tok_out, sizeof(tok_out)) == MWM_ERR_PERM);
+
+  /* Valid 0600 token file -> MWM_OK */
+  chmod(tok_p, 0600);
+  CHECK(mwm_ipc_load_token(sock_p, tok_out, sizeof(tok_out)) == MWM_OK);
+  CHECK(strcmp(tok_out, valid_tok) == 0);
+
+  /* Token file override via MODERNWM_IPC_TOKEN_FILE */
+  setenv("MODERNWM_IPC_TOKEN_FILE", tok_p, 1);
+  CHECK(mwm_ipc_load_token("/tmp/other", tok_out, sizeof(tok_out)) == MWM_OK);
+  unsetenv("MODERNWM_IPC_TOKEN_FILE");
+  unsetenv("XDG_RUNTIME_DIR");
+
+  /* --- mwm_sandbox_policy.c: socket name digits & mode/path boundaries --- */
+  CHECK(mwm_sandbox_parse_mode("0") == MWM_SANDBOX_OFF);
+  CHECK(mwm_sandbox_parse_mode("no") == MWM_SANDBOX_OFF);
+  CHECK(mwm_sandbox_parse_mode("false") == MWM_SANDBOX_OFF);
+  CHECK(mwm_sandbox_parse_mode("disabled") == MWM_SANDBOX_OFF);
+
+  MwmSandboxPolicy sp;
+  mwm_sandbox_policy_init(&sp, 0, MWM_SANDBOX_EPHEMERAL);
+  setenv("XDG_STATE_HOME", tmp_root, 1);
+  CHECK(mwm_sandbox_resolve_vault_dir(NULL, 0, MWM_SANDBOX_EPHEMERAL,
+                                      sp.vault_dir, sizeof(sp.vault_dir)) == MWM_OK);
+  char sb_dir[512];
+  snprintf(sb_dir, sizeof(sb_dir), "%s/modernwm/sandboxes", tmp_root);
+  CHECK(modernwm_mkdir_p(sb_dir));
+  char ws_tmp[600];
+  snprintf(ws_tmp, sizeof(ws_tmp), "%s/modernwm-sb-ws1.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_OK);
+  snprintf(ws_tmp, sizeof(ws_tmp), "%s/modernwm-sb-1-0.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_OK);
+  snprintf(ws_tmp, sizeof(ws_tmp), "%s/modernwm-sb-1-9.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_OK);
+  snprintf(ws_tmp, sizeof(ws_tmp), "%s/modernwm-sb-1-a.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_SANDBOX);
+  snprintf(ws_tmp, sizeof(ws_tmp), "%s/modernwm-sb-1000001.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_SANDBOX);
+  snprintf(ws_tmp, sizeof(ws_tmp), "%s/modernwm-sb-0.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_SANDBOX);
+  snprintf(ws_tmp, sizeof(ws_tmp), "%s/modernwm-sb-9.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_SANDBOX);
+  unsetenv("XDG_STATE_HOME");
+
+  /* --- mwm_backlight.c: read-only brightness (MWM_ERR_PERM) & tie-break --- */
+  char bl2[512], d_a[600], d_b[600], bp[640];
+  snprintf(bl2, sizeof(bl2), "%s/bl_ro", tmp_root);
+  snprintf(d_a, sizeof(d_a), "%s/a_bl", bl2);
+  snprintf(d_b, sizeof(d_b), "%s/b_bl", bl2);
+  CHECK(modernwm_mkdir_p(d_a) && modernwm_mkdir_p(d_b));
+  snprintf(bp, sizeof(bp), "%s/type", d_a); CHECK(write_bytes(bp, "raw\n", 4));
+  snprintf(bp, sizeof(bp), "%s/max_brightness", d_a); CHECK(write_bytes(bp, "100\n", 4));
+  snprintf(bp, sizeof(bp), "%s/brightness", d_a); CHECK(write_bytes(bp, "50\n", 3));
+  chmod(bp, 0444);
+  snprintf(bp, sizeof(bp), "%s/type", d_b); CHECK(write_bytes(bp, "raw\n", 4));
+  snprintf(bp, sizeof(bp), "%s/max_brightness", d_b); CHECK(write_bytes(bp, "100\n", 4));
+  snprintf(bp, sizeof(bp), "%s/brightness", d_b); CHECK(write_bytes(bp, "50\n", 3));
+  chmod(bp, 0444);
+  MwmBacklightInfo bli;
+  CHECK(mwm_backlight_probe(bl2, &bli) == MWM_OK);
+  CHECK(mwm_backlight_adjust(bl2, 5, &bli) == MWM_ERR_PERM);
+  CHECK(mwm_backlight_set_pct(bl2, 50, &bli) == MWM_ERR_PERM);
+
+  /* Writable adjust() round-trip + overlong dev_dir (>256 chars) */
+  char bl_w[512], d_w[600], bp_w[640];
+  snprintf(bl_w, sizeof(bl_w), "%s/bl_w", tmp_root);
+  snprintf(d_w, sizeof(d_w), "%s/w0", bl_w);
+  CHECK(modernwm_mkdir_p(d_w));
+  snprintf(bp_w, sizeof(bp_w), "%s/type", d_w); CHECK(write_bytes(bp_w, "raw\n", 4));
+  snprintf(bp_w, sizeof(bp_w), "%s/max_brightness", d_w); CHECK(write_bytes(bp_w, "1000\n", 5));
+  snprintf(bp_w, sizeof(bp_w), "%s/brightness", d_w); CHECK(write_bytes(bp_w, "200\n", 4));
+  MwmBacklightInfo bli_w;
+  CHECK(mwm_backlight_adjust(bl_w, 10, &bli_w) == MWM_OK && bli_w.current > 200);
+  long after_up = bli_w.current;
+  CHECK(mwm_backlight_adjust(bl_w, -10, &bli_w) == MWM_OK && bli_w.current < after_up);
+  CHECK(mwm_backlight_adjust(bl_w, 0, &bli_w) == MWM_OK && bli_w.current == after_up - (after_up - bli_w.current));
+
+  /* --- mwm_sandbox_policy.c: forbidden roots, runtime entries, wayland-0, symlinks --- */
+  static const char *const k_forb[] = {
+    "/", "/usr", "/etc", "/bin", "/lib", "/lib64", "/sbin", "/var",
+    "/proc", "/sys", "/dev", "/root", "/home", "/run", "/root/foo",
+    "/home/u/.ssh/", "/run/user/1000/bus", "/run/user/1000/pipewire-0",
+    "/run/user/1000/pulse", "/run/user/1000/pulse/native", "/run/user/1000/at-spi",
+    "/run/user/1000/keyring", "/run/user/1000/systemd/private",
+    "/run/user/1000/gnupg", "/run/user/1000/S.gpg-agent",
+    "/run/user/1000/kwallet.socket", "/run/user/1000/ssh-agent.socket",
+    "/run/user/1000/ssh-123", NULL
+  };
+  for (int i = 0; k_forb[i]; i++) {
+    CHECK(mwm_sandbox_is_forbidden_host_path(k_forb[i]));
+  }
+  setenv("XDG_RUNTIME_DIR", tmp_root, 1);
+  char rt_bus[512], rt_ok[512];
+  snprintf(rt_bus, sizeof(rt_bus), "%s/bus", tmp_root);
+  snprintf(rt_ok, sizeof(rt_ok), "%s/safe_file", tmp_root);
+  CHECK(mwm_sandbox_is_forbidden_host_path(rt_bus));
+  CHECK(!mwm_sandbox_is_forbidden_host_path(rt_ok));
+  unsetenv("XDG_RUNTIME_DIR");
+
+  /* Symlink pointing to /etc/shadow must be detected as forbidden */
+  char bad_sym[512];
+  snprintf(bad_sym, sizeof(bad_sym), "%s/shadow_link", tmp_root);
+  if (symlink("/etc/shadow", bad_sym) == 0) {
+    CHECK(mwm_sandbox_is_forbidden_host_path(bad_sym));
+  }
+
+  /* wayland-0 in vault_dir allowed; in sandboxes base or state dir rejected */
+  setenv("XDG_STATE_HOME", tmp_root, 1);
+  MwmSandboxPolicy sp2;
+  mwm_sandbox_policy_init(&sp2, 0, MWM_SANDBOX_EPHEMERAL);
+  CHECK(mwm_sandbox_resolve_vault_dir(NULL, 0, MWM_SANDBOX_EPHEMERAL,
+                                      sp2.vault_dir, sizeof(sp2.vault_dir)) == MWM_OK);
+  CHECK(modernwm_mkdir_p(sp2.vault_dir));
+  char w0_tmp[600];
+  snprintf(w0_tmp, sizeof(w0_tmp), "%s/wayland-0", sp2.vault_dir);
+  modernwm_safe_copy(sp2.wayland_socket, sizeof(sp2.wayland_socket), w0_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp2) == MWM_OK);
+  snprintf(w0_tmp, sizeof(w0_tmp), "%s/modernwm/sandboxes/wayland-0", tmp_root);
+  modernwm_safe_copy(sp2.wayland_socket, sizeof(sp2.wayland_socket), w0_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp2) == MWM_ERR_SANDBOX);
+  modernwm_safe_copy(sp2.wayland_socket, sizeof(sp2.wayland_socket), sp2.vault_dir);
+  CHECK(mwm_sandbox_policy_validate(&sp2) == MWM_ERR_SANDBOX);
+  /* vault_dir equal to sandboxes base or sandboxes_evil must fail */
+  snprintf(w0_tmp, sizeof(w0_tmp), "%s/modernwm/sandboxes", tmp_root);
+  modernwm_safe_copy(sp2.vault_dir, sizeof(sp2.vault_dir), w0_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp2) == MWM_ERR_SANDBOX);
+  snprintf(w0_tmp, sizeof(w0_tmp), "%s/modernwm/sandboxes_evil/ws-1", tmp_root);
+  modernwm_safe_copy(sp2.vault_dir, sizeof(sp2.vault_dir), w0_tmp);
+  CHECK(mwm_sandbox_policy_validate(&sp2) == MWM_ERR_SANDBOX);
+  unsetenv("XDG_STATE_HOME");
+
+  /* --- mwm_backlight.c: '.' / '.a' / 'a.' / '...' and >=256 dev_dir --- */
+  CHECK(mwm_backlight_probe("/tmp/.a", &bli) == MWM_ERR_NOT_FOUND);
+  CHECK(mwm_backlight_probe("/tmp/a.", &bli) == MWM_ERR_NOT_FOUND);
+  CHECK(mwm_backlight_probe("/tmp/...", &bli) == MWM_ERR_NOT_FOUND);
+  CHECK(mwm_backlight_probe("/tmp/..", &bli) == MWM_ERR_INVALID_ARG);
+  char deep_bl[320];
+  snprintf(deep_bl, sizeof(deep_bl), "%s/d_%0240d", tmp_root, 1);
+  if (modernwm_mkdir_p(deep_bl)) {
+    char deep_dev[360];
+    snprintf(deep_dev, sizeof(deep_dev), "%s/backlight0", deep_bl);
+    if (modernwm_mkdir_p(deep_dev)) {
+      CHECK(mwm_backlight_probe(deep_bl, &bli) == MWM_ERR_NOT_FOUND);
+    }
+  }
+}
+
+static void test_boost_waykey_policy_75(const char *tmp_root) {
+  (void)tmp_root;
+  WaykeyPolicyEngine *eng = waykey_policy_new();
+  CHECK(eng != NULL);
+  char err[128] = "";
+
+  /* All JSON string escapes + UTF-8 BMP/supplementary + long string (>32) + numbers + null/bool */
+  const char *rich_json =
+      "{\"actions\":["
+      "{\"id\":\"*\",\"risk\":\"normal\",\"description\":\"catchall\"},"
+      "{\"id\":\"org.esc.test\",\"risk\":\"medium\",\"audit\":false,"
+      "\"description\":\"esc:\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00e9\\u20AC\\uD83D\\uDE00_long_string_exceeding_32_bytes\","
+      "\"items\":["
+      "{\"key\":\"caller.sandboxed\",\"op\":\"equals\",\"value\":false},"
+      "{\"key\":\"user.name\",\"op\":\"gt\",\"value\":-1.5e+1},"
+      "{\"key\":\"seat\",\"op\":\"lt\",\"value\":1.0E2},"
+      "{\"key\":\"desktop\",\"op\":\"in\",\"value\":\"\\talpha\\t, beta \"}"
+      "]},"
+      "{\"id\":\"org.null.test\",\"items\":[{\"key\":\"desktop\",\"op\":\"neq\",\"value\":null}]}"
+      "]}";
+  CHECK(waykey_policy_load_string(eng, rich_json, strlen(rich_json), err, sizeof(err)));
+  CHECK(waykey_policy_rule_count(eng) == 3);
+
+  /* Exact match beats catch-all '*' */
+  WaykeyPolicyQuery q = {
+      .action_id = "org.esc.test",
+      .username = "10",
+      .seat = "50",
+      .desktop = "alpha",
+      .caller_sandboxed = false,
+  };
+  WaykeyPolicyVerdict v = waykey_policy_evaluate(eng, &q);
+  CHECK(v.decision == WAYKEY_POLICY_PROMPT && v.risk == WAYKEY_RISK_ELEVATED);
+  CHECK(strstr(v.reason, "A\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80") != NULL);
+
+  /* gt/lt strict inequality & non-numeric rejection */
+  q.seat = "100"; /* equal to 100 -> lt 100 is false -> falls through to '*' */
+  v = waykey_policy_evaluate(eng, &q);
+  CHECK(strcmp(v.reason, "catchall") == 0);
+  q.seat = "abc"; /* non-numeric -> lt fails -> catchall */
+  v = waykey_policy_evaluate(eng, &q);
+  CHECK(strcmp(v.reason, "catchall") == 0);
+
+  /* NULL query & NULL engine */
+  v = waykey_policy_evaluate(NULL, &q);
+  CHECK(v.decision == WAYKEY_POLICY_PROMPT);
+  v = waykey_policy_evaluate(eng, NULL);
+  CHECK(v.decision == WAYKEY_POLICY_PROMPT);
+
+  /* Malformed JSON escapes, surrogates, NUL, numbers, literals */
+  static const char *const k_bad_json[] = {
+      "{\"actions\":[{\"id\":\"\\q\"}]}",
+      "{\"actions\":[{\"id\":\"\x01\"}]}",
+      "{\"actions\":[{\"id\":\"\\u123\"}]}",
+      "{\"actions\":[{\"id\":\"\\uZZZZ\"}]}",
+      "{\"actions\":[{\"id\":\"\\u0000\"}]}",
+      "{\"actions\":[{\"id\":\"\\uD800\"}]}",
+      "{\"actions\":[{\"id\":\"\\uD800\\u0041\"}]}",
+      "{\"actions\":[{\"id\":\"\\uDC00\"}]}",
+      "{\"actions\":[{\"id\":\"a\",\"items\":[{\"key\":\"k\",\"op\":\"gt\",\"value\":1.}]}]}",
+      "{\"actions\":[{\"id\":\"a\",\"items\":[{\"key\":\"k\",\"op\":\"gt\",\"value\":1e}]}]}",
+      "{\"actions\":[{\"id\":\"a\",\"items\":[{\"key\":\"k\",\"op\":\"gt\",\"value\":1e+}]}]}",
+      "{\"actions\":[{\"id\":\"a\",\"deny\":tru}]}",
+      "{\"actions\":[{\"id\":\"a\",\"deny\":fals}]}",
+      "{\"actions\":[{\"id\":\"a\",\"deny\":nul}]}",
+      "[]",
+      "{\"actions\":123}",
+      NULL,
+  };
+  for (int i = 0; k_bad_json[i]; i++) {
+    CHECK(!waykey_policy_load_string(eng, k_bad_json[i], strlen(k_bad_json[i]), err, sizeof(err)));
+  }
+
+  /* Default risk heuristic patterns */
+  CHECK(waykey_policy_default_risk("org.freedesktop.systemd1.manage-units") == WAYKEY_RISK_ELEVATED ||
+        waykey_policy_default_risk("org.freedesktop.systemd1.manage-units") == WAYKEY_RISK_HIGH);
+  CHECK(waykey_policy_default_risk("org.freedesktop.NetworkManager.settings") >= WAYKEY_RISK_NORMAL);
+
+  /* Hex boundary escapes (a-f, A-F, 0x7F, 0x7FF, 0xFFFF, surrogate bounds) */
+  const char *hex_json =
+      "{\"actions\":[{\"id\":\"org.hex\",\"description\":"
+      "\"\\u00af\\u00AF\\u007F\\u07FF\\uFFFF\\uD800\\uDC00\\uDBFF\\uDFFF\"}]}";
+  CHECK(waykey_policy_load_string(eng, hex_json, strlen(hex_json), err, sizeof(err)));
+  const char *bad_lo1 = "{\"actions\":[{\"id\":\"\\uD800\\uDBFF\"}]}";
+  const char *bad_lo2 = "{\"actions\":[{\"id\":\"\\uD800\\uE000\"}]}";
+  CHECK(!waykey_policy_load_string(eng, bad_lo1, strlen(bad_lo1), err, sizeof(err)));
+  CHECK(!waykey_policy_load_string(eng, bad_lo2, strlen(bad_lo2), err, sizeof(err)));
+
+  waykey_policy_free(eng);
+}
+
+static void test_boost_waykey_common_and_vault_75(const char *tmp_root) {
+  /* --- waykey_common.c: collection chars, private dir perms/symlinks, policy path, fd I/O --- */
+  CHECK(waykey_validate_collection_name("aAzZ09_-"));
+  CHECK(!waykey_validate_collection_name("@bad"));
+  CHECK(!waykey_validate_collection_name("[bad"));
+  CHECK(!waykey_validate_collection_name("{bad"));
+
+  /* waykey_ensure_private_dir repairs 0755 -> 0700 and rejects symlinks */
+  char pd[512], pd_link[512];
+  snprintf(pd, sizeof(pd), "%s/wk_perm_dir", tmp_root);
+  CHECK(mkdir(pd, 0755) == 0);
+  CHECK(waykey_ensure_private_dir(pd, getuid()));
+  struct stat st_pd;
+  CHECK(stat(pd, &st_pd) == 0 && (st_pd.st_mode & 0777) == 0700);
+  snprintf(pd_link, sizeof(pd_link), "%s/wk_perm_link", tmp_root);
+  if (symlink(pd, pd_link) == 0) {
+    CHECK(!waykey_ensure_private_dir(pd_link, getuid()));
+  }
+
+  /* waykey_get_policy_path: XDG_CONFIG_HOME prefix boundary + fallback */
+  char cfg_base[512], cfg_evil[512], pol_evil[600], pol_def[600], p_out[512];
+  snprintf(cfg_base, sizeof(cfg_base), "%s/cfg_home", tmp_root);
+  snprintf(cfg_evil, sizeof(cfg_evil), "%s/cfg_home/modernwm_evil", tmp_root);
+  CHECK(modernwm_mkdir_p(cfg_evil));
+  snprintf(pol_evil, sizeof(pol_evil), "%s/p.json", cfg_evil);
+  CHECK(write_bytes(pol_evil, "{}", 2));
+  setenv("XDG_CONFIG_HOME", cfg_base, 1);
+  setenv("WAYKEY_POLICY_PATH", pol_evil, 1);
+  /* Prefix without '/' must NOT match WAYKEY_POLICY_PATH */
+  CHECK(!waykey_get_policy_path(p_out, sizeof(p_out)) || strcmp(p_out, pol_evil) != 0);
+  unsetenv("WAYKEY_POLICY_PATH");
+  char cfg_mwm[540];
+  snprintf(cfg_mwm, sizeof(cfg_mwm), "%s/modernwm", cfg_base);
+  CHECK(modernwm_mkdir_p(cfg_mwm));
+  snprintf(pol_def, sizeof(pol_def), "%s/waykey-policy.json", cfg_mwm);
+  CHECK(write_bytes(pol_def, "{\"actions\":[]}", 14));
+  CHECK(waykey_get_policy_path(p_out, sizeof(p_out)) && strcmp(p_out, pol_def) == 0);
+  unsetenv("XDG_CONFIG_HOME");
+
+  /* waykey_get_vault_dir with XDG_DATA_HOME */
+  setenv("XDG_DATA_HOME", tmp_root, 1);
+  CHECK(waykey_get_vault_dir(p_out, sizeof(p_out)));
+  CHECK(strstr(p_out, "/modernwm/keyring") != NULL);
+  unsetenv("XDG_DATA_HOME");
+
+  /* waykey_write_all_fd / waykey_read_all_fd len==0, NULL, EOF, EPIPE */
+  int pfd[2] = {-1, -1};
+  CHECK(pipe(pfd) == 0);
+  CHECK(waykey_write_all_fd(pfd[1], "x", 0, 10));
+  CHECK(waykey_read_all_fd(pfd[0], p_out, 0, 10));
+  CHECK(!waykey_write_all_fd(pfd[1], NULL, 4, 10));
+  CHECK(!waykey_read_all_fd(pfd[0], NULL, 4, 10));
+  close(pfd[1]);
+  CHECK(!waykey_read_all_fd(pfd[0], p_out, 4, 50)); /* EOF */
+  close(pfd[0]);
+
+  /* waykey_ctrl_* validation bounds */
+  uint8_t *resp_p = (uint8_t *)0x1;
+  size_t resp_l = 99;
+  CHECK(waykey_ctrl_request(getuid(), WAYKEY_CTRL_PING, "x", WAYKEY_MAX_CTRL_FRAME + 1,
+                            &resp_p, &resp_l, 10) == WAYKEY_CTRL_ERR_INVALID);
+  CHECK(resp_p == NULL && resp_l == 0);
+  CHECK(waykey_ctrl_unlock(getuid(), "../bad", "pw", 2) == WAYKEY_CTRL_ERR_INVALID);
+  CHECK(waykey_ctrl_unlock(getuid(), "login", NULL, 2) == WAYKEY_CTRL_ERR_INVALID);
+  CHECK(waykey_ctrl_unlock(getuid(), "login", "pw", WAYKEY_MAX_PASS_LEN + 1) == WAYKEY_CTRL_ERR_INVALID);
+  CHECK(waykey_ctrl_passwd(getuid(), NULL, 2, "new", 3) == WAYKEY_CTRL_ERR_INVALID);
+  CHECK(waykey_ctrl_passwd(getuid(), "old", 3, NULL, 2) == WAYKEY_CTRL_ERR_INVALID);
+  CHECK(waykey_ctrl_passwd(getuid(), "old", WAYKEY_MAX_PASS_LEN + 1, "new", 3) == WAYKEY_CTRL_ERR_INVALID);
+
+  /* --- waykey_vault.c: corrupt headers, multi-item growth, replace=false, bounds --- */
+  char vd3[512];
+  snprintf(vd3, sizeof(vd3), "%s/wk_vault3", tmp_root);
+  CHECK(waykey_ensure_private_dir(vd3, getuid()));
+  WaykeyVault *v3 = waykey_vault_new(vd3, "v3", "Vault3");
+  CHECK(v3 != NULL);
+  /* Unlock missing file with create_if_missing=false fails */
+  CHECK(!waykey_vault_unlock(v3, "pw", 2, false));
+  /* Truncated / corrupt magic / corrupt version files fail unlock */
+  CHECK(write_bytes(v3->file_path, "short", 5));
+  CHECK(!waykey_vault_unlock(v3, "pw", 2, false));
+  uint8_t bad_hdr[64];
+  memset(bad_hdr, 0, sizeof(bad_hdr));
+  CHECK(write_bytes(v3->file_path, bad_hdr, sizeof(bad_hdr)));
+  CHECK(!waykey_vault_unlock(v3, "pw", 2, false));
+  unlink(v3->file_path);
+
+  /* Create, add 20 items (exercises realloc growth + replace=false), save & reload */
+  CHECK(waykey_vault_unlock(v3, "StrongPass!", 11, true));
+  CHECK(waykey_vault_unlock(v3, "StrongPass!", 11, false)); /* idempotent when already unlocked */
+  CHECK(!waykey_vault_verify_password(v3, NULL, 5));
+  CHECK(!waykey_vault_verify_password(v3, "pw", 0));
+  CHECK(!waykey_vault_verify_password(v3, "pw", WAYKEY_MAX_PASS_LEN + 1));
+
+  WaykeyAttr at_dup[2] = { { .key = "k1", .value = "v1" }, { .key = "k2", .value = "v2" } };
+  for (int i = 0; i < 20; i++) {
+    char lbl[32], sec[32];
+    snprintf(lbl, sizeof(lbl), "Item-%d", i);
+    snprintf(sec, sizeof(sec), "Secret-%d", i);
+    uint64_t id = waykey_vault_put_item(v3, lbl, "org.freedesktop.Secret.Generic",
+                                        "text/plain", at_dup, 2,
+                                        (const uint8_t *)sec, strlen(sec), false);
+    CHECK(id > 0);
+  }
+  CHECK(v3->n_items == 20);
+  /* Invalid put_item inputs */
+  CHECK(waykey_vault_put_item(v3, "x", "t", "c", at_dup, 2, (const uint8_t *)"x",
+                              WAYKEY_MAX_SECRET_LEN + 1, false) == 0);
+  CHECK(waykey_vault_put_item(v3, "x", "t", "c", at_dup, WAYKEY_VAULT_MAX_ATTRS + 1,
+                              (const uint8_t *)"x", 1, false) == 0);
+
+  uint64_t s_ids[32];
+  CHECK(waykey_vault_search(v3, at_dup, 2, s_ids, 32) == 20);
+  CHECK(waykey_vault_search(v3, at_dup, 2, s_ids, 5) == 20);
+  CHECK(waykey_vault_search(v3, at_dup, 2, NULL, 5) == 20);
+  WaykeyAttr at_miss[2] = { { .key = "k1", .value = "v1" }, { .key = "k2", .value = "nope" } };
+  CHECK(waykey_vault_search(v3, at_miss, 2, s_ids, 32) == 0);
+
+  waykey_vault_lock(v3);
+  CHECK(waykey_vault_unlock(v3, "StrongPass!", 11, false));
+  CHECK(v3->n_items == 20);
+  waykey_vault_free(v3);
+}
+
+static void test_boost_all_75(const char *tmp_root) {
+  /* --- mwm_sandbox_policy.c: validate enums/bounds & build_fs_rules content --- */
+  MwmSandboxPolicy sp;
+  mwm_sandbox_policy_init(&sp, 0, MWM_SANDBOX_EPHEMERAL);
+  sp.mode = (MwmSandboxMode)99;
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_INVALID_ARG);
+  sp.mode = (MwmSandboxMode)-1;
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_INVALID_ARG);
+  sp.mode = MWM_SANDBOX_EPHEMERAL;
+  sp.clipboard = (MwmSandboxClipboard)99;
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_INVALID_ARG);
+  sp.clipboard = (MwmSandboxClipboard)-1;
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_INVALID_ARG);
+  sp.clipboard = MWM_CLIP_ISOLATED;
+
+  /* Overlong vault_dir >= sizeof(MwmLandlockRule.path) (256) */
+  memset(sp.vault_dir, 'a', 260);
+  sp.vault_dir[0] = '/';
+  sp.vault_dir[260] = '\0';
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_BOUNDS);
+
+  /* Relative / traversal wayland_socket rejected */
+  setenv("XDG_STATE_HOME", tmp_root, 1);
+  CHECK(mwm_sandbox_resolve_vault_dir(NULL, 0, MWM_SANDBOX_EPHEMERAL,
+                                      sp.vault_dir, sizeof(sp.vault_dir)) == MWM_OK);
+  CHECK(modernwm_mkdir_p(sp.vault_dir));
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), "rel/sock");
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_SANDBOX);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), "/tmp/../sock");
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_SANDBOX);
+
+  /* Valid policy + verify build_fs_rules outputs */
+  char w0_p[600];
+  snprintf(w0_p, sizeof(w0_p), "%s/wayland-0", sp.vault_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), w0_p);
+  sp.gpu_enabled = true;
+  sp.audio_enabled = true;
+  MwmLandlockRule rules[MWM_SANDBOX_MAX_FS_RULES];
+  int nr = mwm_sandbox_build_fs_rules(&sp, rules, MWM_SANDBOX_MAX_FS_RULES);
+  CHECK(nr > 0);
+  bool saw_vault_rw = false, saw_usr_ro = false;
+  for (int i = 0; i < nr; i++) {
+    if (strcmp(rules[i].path, sp.vault_dir) == 0 && rules[i].read_write) saw_vault_rw = true;
+    if (strcmp(rules[i].path, "/usr") == 0 && !rules[i].read_write) saw_usr_ro = true;
+  }
+  CHECK(saw_vault_rw && saw_usr_ro);
+  /* Exact overflow at max_rules == nr - 1 */
+  CHECK(mwm_sandbox_build_fs_rules(&sp, rules, nr - 1) == -1);
+  unsetenv("XDG_STATE_HOME");
+
+  /* --- waykey_vault.c: NULL/locked/bounds/header-kdf/delete-positions --- */
+  waykey_vault_lock(NULL);
+  CHECK(!waykey_vault_save(NULL));
+  CHECK(!waykey_vault_unlock(NULL, "pw", 2, true));
+  CHECK(!waykey_vault_verify_password(NULL, "pw", 2));
+  CHECK(!waykey_vault_change_password(NULL, "pw", 2));
+  CHECK(waykey_vault_find_by_id(NULL, 1) == NULL);
+  CHECK(waykey_vault_put_item(NULL, "l", "t", "c", NULL, 0, (const uint8_t *)"x", 1, false) == 0);
+  CHECK(!waykey_vault_set_item_secret(NULL, 1, (const uint8_t *)"x", 1, "c"));
+  CHECK(!waykey_vault_set_label(NULL, "l"));
+  CHECK(!waykey_vault_set_item_label(NULL, 1, "l"));
+  CHECK(!waykey_vault_set_item_attrs(NULL, 1, NULL, 0));
+  CHECK(!waykey_vault_delete_item(NULL, 1));
+  CHECK(waykey_vault_search(NULL, NULL, 0, NULL, 0) == 0);
+
+  char vd4[512];
+  snprintf(vd4, sizeof(vd4), "%s/wk_vault4", tmp_root);
+  CHECK(waykey_ensure_private_dir(vd4, getuid()));
+  WaykeyVault *v4 = waykey_vault_new(vd4, "v4", "Vault4");
+  CHECK(v4 != NULL);
+  CHECK(!waykey_vault_unlock(v4, NULL, 2, true));
+  CHECK(!waykey_vault_unlock(v4, "pw", 0, true));
+  CHECK(!waykey_vault_unlock(v4, "pw", WAYKEY_MAX_PASS_LEN + 1, true));
+  CHECK(waykey_vault_find_by_id(v4, 1) == NULL); /* locked */
+  CHECK(waykey_vault_put_item(v4, "l", "t", "c", NULL, 0, (const uint8_t *)"x", 1, false) == 0); /* locked */
+  CHECK(!waykey_vault_set_item_secret(v4, 1, (const uint8_t *)"x", 1, "c")); /* locked */
+  CHECK(!waykey_vault_set_item_label(v4, 1, "l")); /* locked */
+  CHECK(!waykey_vault_set_item_attrs(v4, 1, NULL, 0)); /* locked */
+  CHECK(!waykey_vault_delete_item(v4, 1)); /* locked */
+
+  CHECK(waykey_vault_unlock(v4, "PwV4!", 5, true));
+  CHECK(!waykey_vault_set_label(v4, NULL));
+  char lbl130[132];
+  memset(lbl130, 'L', 130);
+  lbl130[130] = '\0';
+  CHECK(!waykey_vault_set_label(v4, lbl130));
+  CHECK(!waykey_vault_change_password(v4, NULL, 5));
+  CHECK(!waykey_vault_change_password(v4, "pw", 0));
+  CHECK(!waykey_vault_change_password(v4, "pw", WAYKEY_MAX_PASS_LEN + 1));
+
+  uint64_t id_a = waykey_vault_put_item(v4, "A", "t", "c", NULL, 0, (const uint8_t *)"1", 1, false);
+  uint64_t id_b = waykey_vault_put_item(v4, "B", "t", "c", NULL, 0, (const uint8_t *)"2", 1, false);
+  uint64_t id_c = waykey_vault_put_item(v4, "C", "t", "c", NULL, 0, (const uint8_t *)"3", 1, false);
+  CHECK(id_a > 0 && id_b > id_a && id_c > id_b);
+  CHECK(waykey_vault_set_item_secret(v4, id_a, NULL, 5, "c"));
+  CHECK(!waykey_vault_set_item_secret(v4, id_a, (const uint8_t *)"x", WAYKEY_MAX_SECRET_LEN + 1, "c"));
+  CHECK(!waykey_vault_set_item_attrs(v4, id_a, NULL, 1));
+  WaykeyAttr dummy_a = { .key = "k", .value = "v" };
+  CHECK(!waykey_vault_set_item_attrs(v4, id_a, &dummy_a, WAYKEY_VAULT_MAX_ATTRS + 1));
+  /* Delete middle, then last, then first */
+  CHECK(waykey_vault_delete_item(v4, id_b));
+  CHECK(waykey_vault_delete_item(v4, id_c));
+  CHECK(waykey_vault_delete_item(v4, id_a));
+  CHECK(v4->n_items == 0);
+  waykey_vault_free(v4);
+
+  /* --- waykey_common.c: WAYKEY_CONTROL_SOCK trusted prefix override --- */
+  char cs_buf[256], cs_custom[256];
+  setenv("XDG_RUNTIME_DIR", tmp_root, 1);
+  snprintf(cs_custom, sizeof(cs_custom), "%s/waykey/custom.sock", tmp_root);
+  setenv("WAYKEY_CONTROL_SOCK", cs_custom, 1);
+  CHECK(waykey_get_control_socket_path(getuid(), cs_buf, sizeof(cs_buf)));
+  CHECK(strcmp(cs_buf, cs_custom) == 0);
+  CHECK(!waykey_get_control_socket_path(getuid(), cs_buf, 10));
+  unsetenv("WAYKEY_CONTROL_SOCK");
+  unsetenv("XDG_RUNTIME_DIR");
+}
+
+static void test_boost_75_final(const char *tmp_root) {
+  /* --- mwm_backlight.c: fix tautology + test 256-char dev_dir overflow --- */
+  char bl_w2[512], d_w2[600], bp_w2[640];
+  snprintf(bl_w2, sizeof(bl_w2), "%s/bl_w2", tmp_root);
+  snprintf(d_w2, sizeof(d_w2), "%s/w2", bl_w2);
+  CHECK(modernwm_mkdir_p(d_w2));
+  snprintf(bp_w2, sizeof(bp_w2), "%s/type", d_w2); CHECK(write_bytes(bp_w2, "raw\n", 4));
+  snprintf(bp_w2, sizeof(bp_w2), "%s/max_brightness", d_w2); CHECK(write_bytes(bp_w2, "1000\n", 5));
+  snprintf(bp_w2, sizeof(bp_w2), "%s/brightness", d_w2); CHECK(write_bytes(bp_w2, "200\n", 4));
+  MwmBacklightInfo bli2;
+  CHECK(mwm_backlight_adjust(bl_w2, 0, &bli2) == MWM_OK && bli2.current == 200);
+  CHECK(mwm_backlight_adjust(bl_w2, 5, &bli2) == MWM_OK && bli2.current > 200);
+
+  /* --- mwm_sandbox_policy.c: parse_sb_socket_name & canonicalise_path edges --- */
+  setenv("XDG_STATE_HOME", tmp_root, 1);
+  MwmSandboxPolicy sp;
+  mwm_sandbox_policy_init(&sp, 0, MWM_SANDBOX_EPHEMERAL);
+  CHECK(mwm_sandbox_resolve_vault_dir(NULL, 0, MWM_SANDBOX_EPHEMERAL,
+                                      sp.vault_dir, sizeof(sp.vault_dir)) == MWM_OK);
+  CHECK(modernwm_mkdir_p(sp.vault_dir));
+  char sb_dir[512], ws_b[600];
+  snprintf(sb_dir, sizeof(sb_dir), "%s/modernwm/sandboxes", tmp_root);
+  /* ws0 (num==0 != 1 -> SANDBOX), 1 (no -pid -> OK), 1.txt (not .sock -> SANDBOX) */
+  snprintf(ws_b, sizeof(ws_b), "%s/modernwm-sb-ws0.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_b);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_SANDBOX);
+  snprintf(ws_b, sizeof(ws_b), "%s/modernwm-sb-1.sock", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_b);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_OK);
+  snprintf(ws_b, sizeof(ws_b), "%s/modernwm-sb-1.txt", sb_dir);
+  modernwm_safe_copy(sp.wayland_socket, sizeof(sp.wayland_socket), ws_b);
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_ERR_SANDBOX);
+  /* Trailing slashes on vault_dir */
+  snprintf(ws_b, sizeof(ws_b), "%s/ephemeral/ws-1///", sb_dir);
+  modernwm_safe_copy(sp.vault_dir, sizeof(sp.vault_dir), ws_b);
+  sp.wayland_socket[0] = '\0';
+  CHECK(mwm_sandbox_policy_validate(&sp) == MWM_OK);
+  unsetenv("XDG_STATE_HOME");
+
+  /* --- waykey_policy.c: malformed arrays/objects, file errors, all matcher non-matches --- */
+  WaykeyPolicyEngine *eng = waykey_policy_new();
+  CHECK(eng != NULL);
+  char err[128] = "";
+  /* Load directory & empty file */
+  CHECK(!waykey_policy_load_file(eng, tmp_root, err, sizeof(err)));
+  char empty_pf[512];
+  snprintf(empty_pf, sizeof(empty_pf), "%s/empty_pol.json", tmp_root);
+  CHECK(write_bytes(empty_pf, "", 0));
+  CHECK(!waykey_policy_load_file(eng, empty_pf, err, sizeof(err)));
+
+  static const char *const k_bad_struct[] = {
+      "{\"actions\":[{\"id\":\"a\",\"items\":[1,]}]}",
+      "{\"actions\":[{\"id\":\"a\",\"items\":[1 2]}]}",
+      "{\"actions\":[{\"id\":\"a\",}]}",
+      "{\"actions\":[{\"id\" \"a\"}]}",
+      "{\"actions\":[{1:\"a\"}]}",
+      NULL,
+  };
+  for (int i = 0; k_bad_struct[i]; i++) {
+    CHECK(!waykey_policy_load_string(eng, k_bad_struct[i], strlen(k_bad_struct[i]), err, sizeof(err)));
+  }
+
+  const char *pol_all =
+      "{\"actions\":["
+      "{\"id\":\"org.p.*\",\"items\":[{\"key\":\"caller.exe\",\"op\":\"prefix\",\"value\":\"/opt/\"}]},"
+      "{\"id\":\"org.c\",\"items\":[{\"key\":\"desktop\",\"op\":\"contains\",\"value\":\"kde\"}]},"
+      "{\"id\":\"org.n\",\"items\":[{\"key\":\"desktop\",\"op\":\"neq\",\"value\":\"mwm\"}]}"
+      "]}";
+  CHECK(waykey_policy_load_string(eng, pol_all, strlen(pol_all), err, sizeof(err)));
+  WaykeyPolicyQuery q = {
+      .action_id = "org.p.run",
+      .caller_exe = "/usr/bin/foo",
+      .desktop = "mwm",
+      .caller_sandboxed = false,
+  };
+  CHECK(waykey_policy_evaluate(eng, &q).decision == WAYKEY_POLICY_PROMPT);
+  q.action_id = "org.c";
+  CHECK(waykey_policy_evaluate(eng, &q).decision == WAYKEY_POLICY_PROMPT);
+  q.action_id = "org.n";
+  CHECK(waykey_policy_evaluate(eng, &q).decision == WAYKEY_POLICY_PROMPT);
+  waykey_policy_free(eng);
+
+  /* --- waykey_common.c: control socket lstat/connect/SO_PEERCRED denied --- */
+  char wk_rt[512], wk_sub[540], wk_sock[600];
+  snprintf(wk_rt, sizeof(wk_rt), "%s/wk_rt2", tmp_root);
+  snprintf(wk_sub, sizeof(wk_sub), "%s/waykey", wk_rt);
+  CHECK(modernwm_mkdir_p(wk_sub));
+  chmod(wk_sub, 0700);
+  snprintf(wk_sock, sizeof(wk_sock), "%s/control.sock", wk_sub);
+  setenv("XDG_RUNTIME_DIR", wk_rt, 1);
+  /* Regular file at control.sock -> ERR_GENERIC */
+  CHECK(write_bytes(wk_sock, "x", 1));
+  CHECK(waykey_ctrl_lock(getuid()) == WAYKEY_CTRL_ERR_GENERIC);
+  unlink(wk_sock);
+  /* Live socket owned by us but peer is test_modernwm (not waykeyd) -> ERR_DENIED */
+  int ws = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (ws >= 0) {
+    struct sockaddr_un wa;
+    memset(&wa, 0, sizeof(wa));
+    wa.sun_family = AF_UNIX;
+    modernwm_safe_copy(wa.sun_path, sizeof(wa.sun_path), wk_sock);
+    if (bind(ws, (struct sockaddr *)&wa, sizeof(wa)) == 0 && listen(ws, 2) == 0) {
+      pid_t ch = fork();
+      if (ch == 0) {
+        int cfd = accept(ws, NULL, NULL);
+        if (cfd >= 0) close(cfd);
+        close(ws);
+        _exit(0);
+      } else if (ch > 0) {
+        close(ws);
+        CHECK(waykey_ctrl_lock(getuid()) == WAYKEY_CTRL_ERR_DENIED);
+        int st_w = 0;
+        waitpid(ch, &st_w, 0);
+      } else {
+        close(ws);
+      }
+    } else {
+      close(ws);
+    }
+    unlink(wk_sock);
+  }
+  unsetenv("XDG_RUNTIME_DIR");
+
+  /* --- waykey_vault.c: replace=true, NULL strings, corrupt header fields --- */
+  char vd5[512];
+  snprintf(vd5, sizeof(vd5), "%s/wk_vault5", tmp_root);
+  CHECK(waykey_ensure_private_dir(vd5, getuid()));
+  WaykeyVault *v5 = waykey_vault_new(vd5, "v5", NULL);
+  CHECK(v5 != NULL);
+  CHECK(waykey_vault_unlock(v5, "Pw5!", 4, true));
+  uint64_t id1 = waykey_vault_put_item(v5, NULL, NULL, NULL, NULL, 0, (const uint8_t *)"a", 1, true);
+  uint64_t id2 = waykey_vault_put_item(v5, NULL, NULL, NULL, NULL, 0, (const uint8_t *)"b", 1, true);
+  CHECK(id1 > 0 && id2 > id1);
+  waykey_vault_lock(v5);
+  /* Corrupt version byte in 56+ byte header */
+  FILE *fp5 = fopen(v5->file_path, "r+b");
+  if (fp5) {
+    uint8_t ver_bad[4] = { 0, 0, 0, 99 };
+    fseek(fp5, 4, SEEK_SET);
+    fwrite(ver_bad, 1, 4, fp5);
+    fclose(fp5);
+    CHECK(!waykey_vault_unlock(v5, "Pw5!", 4, false));
+  }
+  waykey_vault_free(v5);
+}
+
+static int run_mock_waykeyd_server(const char *sock_path) {
+  unlink(sock_path);
+  int cs = socket(AF_UNIX, SOCK_STREAM, 0);
+  if (cs < 0) return 2;
+  struct sockaddr_un addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sun_family = AF_UNIX;
+  modernwm_safe_copy(addr.sun_path, sizeof(addr.sun_path), sock_path);
+  if (bind(cs, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(cs, 8) != 0) {
+    close(cs);
+    return 3;
+  }
+  for (int k = 0; k < 5; k++) {
+    int cl = accept(cs, NULL, NULL);
+    if (cl < 0) break;
+    struct { uint32_t magic; uint32_t code; uint32_t payload_len; } req;
+    if (waykey_read_all_fd(cl, &req, sizeof(req), 1000)) {
+      if (req.payload_len > 0 && req.payload_len <= WAYKEY_MAX_CTRL_FRAME) {
+        uint8_t *p = (uint8_t *)malloc(req.payload_len);
+        if (p) {
+          waykey_read_all_fd(cl, p, req.payload_len, 1000);
+          free(p);
+        }
+      }
+      struct { uint32_t magic; uint32_t code; uint32_t payload_len; } rep = {
+          .magic = WAYKEY_CTRL_MAGIC,
+          .code = (k == 4) ? WAYKEY_CTRL_ERR_LOCKED : WAYKEY_CTRL_OK,
+          .payload_len = (k == 4) ? 2U : 0U,
+      };
+      waykey_write_all_fd(cl, &rep, sizeof(rep), 1000);
+      if (rep.payload_len > 0) {
+        waykey_write_all_fd(cl, "NO", 2, 1000);
+      }
+    }
+    close(cl);
+  }
+  close(cs);
+  unlink(sock_path);
+  return 0;
+}
+
+static void test_boost_75_round2(const char *tmp_root) {
+  /* --- waykey_common.c: end-to-end waykey_ctrl_request against exe named 'waykeyd' --- */
+  char wk_rt[512], wk_sub[540], wk_sock[600], wk_bin[600];
+  snprintf(wk_rt, sizeof(wk_rt), "%s/wk_rt_e2e", tmp_root);
+  snprintf(wk_sub, sizeof(wk_sub), "%s/waykey", wk_rt);
+  CHECK(modernwm_mkdir_p(wk_sub));
+  chmod(wk_sub, 0700);
+  snprintf(wk_sock, sizeof(wk_sock), "%s/control.sock", wk_sub);
+  snprintf(wk_bin, sizeof(wk_bin), "%s/waykeyd", tmp_root);
+
+  /* Copy /proc/self/exe to <tmp_root>/waykeyd so peer_is_waykeyd() sees basename "waykeyd" */
+  char self_exe[512];
+  ssize_t slen = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
+  if (slen > 0) {
+    self_exe[slen] = '\0';
+    int in_fd = open(self_exe, O_RDONLY);
+    int out_fd = open(wk_bin, O_WRONLY | O_CREAT | O_TRUNC, 0700);
+    if (in_fd >= 0 && out_fd >= 0) {
+      char cbuf[8192];
+      ssize_t nr;
+      while ((nr = read(in_fd, cbuf, sizeof(cbuf))) > 0) {
+        ssize_t off = 0;
+        while (off < nr) {
+          ssize_t nw = write(out_fd, cbuf + off, (size_t)(nr - off));
+          if (nw <= 0) break;
+          off += nw;
+        }
+      }
+    }
+    if (in_fd >= 0) close(in_fd);
+    if (out_fd >= 0) close(out_fd);
+
+    setenv("XDG_RUNTIME_DIR", wk_rt, 1);
+    pid_t pid = fork();
+    if (pid == 0) {
+      setenv("MWM_MOCK_WAYKEYD_SOCK", wk_sock, 1);
+      execl(wk_bin, wk_bin, (char *)NULL);
+      _exit(127);
+    } else if (pid > 0) {
+      /* Wait briefly for socket to appear */
+      struct stat st_s;
+      struct timespec ts_wait = { 0, 10000000L };
+      for (int t = 0; t < 50; t++) {
+        if (lstat(wk_sock, &st_s) == 0 && S_ISSOCK(st_s.st_mode)) break;
+        nanosleep(&ts_wait, NULL);
+      }
+      CHECK(waykey_ctrl_lock(getuid()) == WAYKEY_CTRL_OK);
+      CHECK(waykey_ctrl_unlock(getuid(), "login", "secret", 6) == WAYKEY_CTRL_OK);
+      CHECK(waykey_ctrl_passwd(getuid(), "old", 3, "new", 3) == WAYKEY_CTRL_OK);
+      CHECK(waykey_ctrl_sync_env(getuid(), "wayland-0", "unix:path=/tmp/bus", "1") == WAYKEY_CTRL_OK);
+      uint8_t *rbuf = NULL;
+      size_t rlen = 0;
+      CHECK(waykey_ctrl_request(getuid(), WAYKEY_CTRL_PING, "hi", 2, &rbuf, &rlen, 1000) == WAYKEY_CTRL_ERR_LOCKED);
+      CHECK(rbuf != NULL && rlen == 2 && memcmp(rbuf, "NO", 2) == 0);
+      free(rbuf);
+      int wst = 0;
+      waitpid(pid, &wst, 0);
+    }
+    unsetenv("XDG_RUNTIME_DIR");
+    unlink(wk_bin);
+  }
+
+  /* --- waykey_vault.c: 56-byte header KDF validation + attr/label bounds --- */
+  char vd6[512];
+  snprintf(vd6, sizeof(vd6), "%s/wk_vault6", tmp_root);
+  CHECK(waykey_ensure_private_dir(vd6, getuid()));
+  /* Vault dir path overflow (>=512) and name == 64 chars */
+  char n64[65];
+  memset(n64, 'v', 64);
+  n64[64] = '\0';
+  WaykeyVault *v64 = waykey_vault_new(vd6, n64, "L");
+  CHECK(v64 != NULL);
+  waykey_vault_free(v64);
+
+  WaykeyVault *v6 = waykey_vault_new(vd6, "v6", "V6");
+  CHECK(v6 != NULL);
+  CHECK(waykey_vault_unlock(v6, "Pw6!", 4, true));
+  WaykeyAttr a_set[2] = { { .key = "k1", .value = "v1" }, { .key = "k2", .value = "v2" } };
+  uint64_t id_x = waykey_vault_put_item(v6, "L", "T", "C", a_set, 2, (const uint8_t *)"s", 1, true);
+  CHECK(id_x > 0);
+  /* Same n_attrs=2, different value -> does not replace */
+  WaykeyAttr a_diff[2] = { { .key = "k1", .value = "v1" }, { .key = "k2", .value = "v9" } };
+  uint64_t id_y = waykey_vault_put_item(v6, "L2", "T", "C", a_diff, 2, (const uint8_t *)"s2", 2, true);
+  CHECK(id_y > id_x);
+  CHECK(waykey_vault_set_item_attrs(v6, id_x, NULL, 0)); /* clear attrs */
+  CHECK(waykey_vault_set_item_secret(v6, id_x, (const uint8_t *)"s3", 2, NULL));
+  CHECK(!waykey_vault_set_item_label(v6, id_x, NULL));
+  waykey_vault_lock(v6);
+
+  /* Test corrupt KDF ID / KDF params in 64-byte file */
+  uint8_t hdr64[64];
+  FILE *fp6 = fopen(v6->file_path, "rb");
+  if (fp6 && fread(hdr64, 1, 64, fp6) == 64) {
+    fclose(fp6);
+    uint8_t mod[64];
+    /* kdf_id = 0 at offset 8 */
+    memcpy(mod, hdr64, 64);
+    mod[8] = 0; mod[9] = 0; mod[10] = 0; mod[11] = 0;
+    CHECK(write_bytes(v6->file_path, mod, 64));
+    CHECK(!waykey_vault_unlock(v6, "Pw6!", 4, false));
+    /* kdf_id = 1 (Argon2id) with mem_kib = 0 at offset 12..15 */
+    memcpy(mod, hdr64, 64);
+    mod[8] = 0; mod[9] = 0; mod[10] = 0; mod[11] = 1;
+    mod[12] = 0; mod[13] = 0; mod[14] = 0; mod[15] = 0;
+    CHECK(write_bytes(v6->file_path, mod, 64));
+    CHECK(!waykey_vault_unlock(v6, "Pw6!", 4, false));
+    /* kdf_id = 2 (PBKDF2) with iters = 0 at offset 16..19 */
+    memcpy(mod, hdr64, 64);
+    mod[8] = 0; mod[9] = 0; mod[10] = 0; mod[11] = 2;
+    mod[16] = 0; mod[17] = 0; mod[18] = 0; mod[19] = 0;
+    CHECK(write_bytes(v6->file_path, mod, 64));
+    CHECK(!waykey_vault_unlock(v6, "Pw6!", 4, false));
+  } else if (fp6) {
+    fclose(fp6);
+  }
+  waykey_vault_free(v6);
+
+  /* --- waykey_policy.c: NULL query fields, number lengths, nested arrays --- */
+  WaykeyPolicyEngine *eng = waykey_policy_new();
+  CHECK(eng != NULL);
+  char perr[128] = "";
+  const char *p_edge =
+      "{\"actions\":[{\"id\":\"org.seat\",\"items\":[{\"key\":\"seat\",\"op\":\"equals\",\"value\":\"seat0\"},"
+      "{\"key\":\"user.name\",\"op\":\"gt\",\"value\":-123.456e-2}],\"extra\":[[1,2],{}]}]}";
+  CHECK(waykey_policy_load_string(eng, p_edge, strlen(p_edge), perr, sizeof(perr)));
+  WaykeyPolicyQuery q_nulls = { .action_id = "org.seat", .username = "0", .seat = NULL, .caller_sandboxed = false };
+  CHECK(waykey_policy_evaluate(eng, &q_nulls).decision == WAYKEY_POLICY_PROMPT);
+  /* Number > 63 chars rejected */
+  char long_num[160];
+  memset(long_num, '9', 65);
+  long_num[65] = '\0';
+  char big_num_json[256];
+  snprintf(big_num_json, sizeof(big_num_json),
+           "{\"actions\":[{\"id\":\"a\",\"items\":[{\"key\":\"k\",\"op\":\"gt\",\"value\":%s}]}]}", long_num);
+  CHECK(!waykey_policy_load_string(eng, big_num_json, strlen(big_num_json), perr, sizeof(perr)));
+  waykey_policy_free(eng);
+}
+
 int main(void) {
+  const char *mock_sock = getenv("MWM_MOCK_WAYKEYD_SOCK");
+  if (mock_sock && mock_sock[0]) {
+    return run_mock_waykeyd_server(mock_sock);
+  }
   /* Hard kernel-enforced watchdog so tests/mutants can never hang indefinitely */
   unsigned int timeout_sec = 5;
   const char *env_to = getenv("MWM_TEST_TIMEOUT_SEC");
@@ -2910,6 +4245,14 @@ int main(void) {
   test_waykey_vault(tmp_root);
   test_mutation_hardening_edges(tmp_root);
   test_common_audit_regressions(tmp_root);
+  test_mutation_kill_boost_common(tmp_root);
+  test_mutation_kill_boost_waykey(tmp_root);
+  test_boost_common_75(tmp_root);
+  test_boost_waykey_policy_75(tmp_root);
+  test_boost_waykey_common_and_vault_75(tmp_root);
+  test_boost_all_75(tmp_root);
+  test_boost_75_final(tmp_root);
+  test_boost_75_round2(tmp_root);
 
   cleanup_tmp_root(tmp_root);
 

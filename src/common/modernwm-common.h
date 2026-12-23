@@ -1,7 +1,6 @@
 #ifndef MODERNWM_COMMON_H
 #define MODERNWM_COMMON_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -32,7 +31,7 @@ void modernwm_get_config_path(char *out, size_t cap);
 void modernwm_expand_user_path(const char *raw, char *out, size_t cap);
 void modernwm_migrate_legacy_config_if_needed(void);
 
-/* Color & Pure-C11 JSON IPC Helpers */
+/* Color & Pure-C23 JSON IPC Helpers */
 bool modernwm_parse_hex_rgb(const char *raw, uint8_t *r, uint8_t *g, uint8_t *b);
 bool modernwm_parse_hex_argb(const char *raw, uint32_t *out_argb);
 bool modernwm_json_extract_str(const char *json, const char *key,

@@ -2,7 +2,7 @@
  * modernwm-launcher - ModernWM CLI Application Launcher (modernwm-launcher v0.1.0)
  * Copyright (c) 2026 ModernWM Contributors — MIT License
  *
- * Lightweight zero-dependency C11 fuzzy launcher scanning XDG .desktop entries
+ * Lightweight zero-dependency C23 fuzzy launcher scanning XDG .desktop entries
  * and $PATH executables. Routes launches through ModernWM IPC when running
  * inside ModernWM so active workspace sandboxing is always respected. Direct
  * argv execvp() (never /bin/sh -c) is used ONLY in explicit standalone mode:
@@ -24,7 +24,6 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

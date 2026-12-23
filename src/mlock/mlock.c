@@ -10,7 +10,7 @@
 
 /*
  * mlock — Native Wayland ext-session-lock-v1 + Linux PAM screen locker for ModernWM.
- * Pure C11 with Cairo + PangoCairo + xkbcommon + libpam + modernwm-img.
+ * Pure C23 with Cairo + PangoCairo + xkbcommon + libpam + modernwm-img.
  * Reads ~/.config/modernwm/modernwm.config for active palette, wallpaper, and rounding.
  * Runs PAM authentication inside an isolated forked child over pipes so the Wayland
  * event loop never blocks and password material is wiped immediately after verification.
@@ -28,7 +28,6 @@
 #include <pwd.h>
 #include <security/pam_appl.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -10,6 +10,7 @@ PKG_CONFIG ?= pkg-config
 WAYLAND_SCANNER ?= wayland-scanner
 
 SHELL    := /usr/bin/env bash
+C_STD    := $(shell printf 'int main(void){return 0;}\n' | "$(CC)" -std=c23 -x c - -o /dev/null >/dev/null 2>&1 && echo -std=c23 || echo -std=c2x)
 
 # Caller-supplied CPPFLAGS/CFLAGS/LDFLAGS (e.g. RPM %set_build_flags) come first so the
 # project's hardening flags still win on conflict.
@@ -175,8 +176,8 @@ help:
 	@echo ""
 	@echo "Targets:"
 	@echo "  make deps            Install minimal Fedora native OS packages (wlroots-devel, wayland-protocols, etc.)"
-	@echo "  make                 Compile all native C11 ModernWM binaries"
-	@echo "  make native          Compile all native C11 binaries"
+	@echo "  make                 Compile all native C23 ModernWM binaries"
+	@echo "  make native          Compile all native C23 binaries"
 	@echo "  make compositor      Compile only $(COMP_BIN)"
 	@echo "  make launcher        Compile only $(LAUNCHER_BIN)"
 	@echo "  make mmenu           Compile only $(MMENU_BIN)"
@@ -188,14 +189,14 @@ help:
 	@echo "  make msandbox        Compile only $(MSANDBOX_BIN)"
 	@echo "  make waykey          Compile unified Polkit & Secret Service suite ($(WAYKEYD_BIN), $(WAYKEY_BIN), $(PAM_WAYKEY_SO))"
 	@echo "  make config-cli      Compile only $(CFG_BIN)"
-	@echo "  make install         Install native C11 binaries, PAM config, fonts, portals, and desktop sessions"
+	@echo "  make install         Install native C23 binaries, PAM config, fonts, portals, and desktop sessions"
 	@echo "  make install-native  Alias for make install"
 	@echo "  make clean-install   Remove previous ModernWM installs & build cache"
 	@echo "  make fresh           Clean previous ModernWM installs & build cache, compile fresh, and install cleanly"
 	@echo "  make run             Compile and launch the native ModernWM Wayland compositor"
 	@echo "  make config-run      Compile and launch ModernWM Configuration (mwm-config-cli)"
-	@echo "  make test            Build and run native C11 unit & fault-injection tests (ASan+UBSan)"
-	@echo "  make mutate          Run source-level mutation testing harness against core C11 modules"
+	@echo "  make test            Build and run native C23 unit & fault-injection tests (ASan+UBSan)"
+	@echo "  make mutate          Run source-level mutation testing harness against core C23 modules"
 	@echo "  make tarball         Create distributable pure-native source tarball ($(TARBALL))"
 	@echo "  make rpm             Build native Fedora RPM packages via rpmbuild"
 	@echo "  make clean           Remove build outputs and generated protocol/tarball files"
@@ -258,7 +259,7 @@ $(COMP_BIN): $(COMP_SRC) $(PROTO_H) $(PROTO_C) $(LAYER_PROTO_H) $(LAYER_PROTO_C)
 		SD_CFLAGS="-DMODERNWM_HAS_SYSTEMD=1 $$("$(PKG_CONFIG)" --cflags libsystemd)"; \
 		SD_LIBS="$$("$(PKG_CONFIG)" --libs libsystemd)"; \
 	fi; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -DWLR_USE_UNSTABLE -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags "$$WLR_PKG" wayland-server xkbcommon pixman-1 libdrm) $$XCB_CFLAGS $$XCB_WM_CFLAGS $$XCB_ERR_CFLAGS $$LCMS_CFLAGS $$UI_CFLAGS $$JPEG_CFLAGS $$SD_CFLAGS"; \
+	BUILD_CFLAGS="$(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -DWLR_USE_UNSTABLE -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags "$$WLR_PKG" wayland-server xkbcommon pixman-1 libdrm) $$XCB_CFLAGS $$XCB_WM_CFLAGS $$XCB_ERR_CFLAGS $$LCMS_CFLAGS $$UI_CFLAGS $$JPEG_CFLAGS $$SD_CFLAGS"; \
 	LIBS="$$("$(PKG_CONFIG)" --libs "$$WLR_PKG" wayland-server xkbcommon pixman-1 libdrm) $$XCB_LIBS $$XCB_WM_LIBS $$XCB_ERR_LIBS $$LCMS_LIBS $$UI_LIBS $$JPEG_LIBS $$SD_LIBS -lm"; \
 	echo "[modernwm] Compiling native Wayland compositor against $$WLR_PKG..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(COMP_BIN)" $(COMP_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
@@ -269,7 +270,7 @@ $(LAUNCHER_BIN): $(LAUNCHER_SRC)
 	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
 	mkdir -p build
 	@echo "[modernwm] Compiling CLI application launcher (modernwm-launcher)..."
-	"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -Isrc/compositor -o "$(LAUNCHER_BIN)" $(LAUNCHER_SRC) $(HARDEN_LDFLAGS) -lm
+	"$(CC)" $(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -Isrc/compositor -o "$(LAUNCHER_BIN)" $(LAUNCHER_SRC) $(HARDEN_LDFLAGS) -lm
 
 mmenu: $(MMENU_BIN)
 
@@ -293,7 +294,7 @@ $(MMENU_BIN): $(MMENU_SRC) $(PROTO_C) $(LAYER_CLIENT_PROTO_H) $(LAYER_PROTO_C)
 		LAYER_XML="src/compositor/protocols/wlr-layer-shell-unstable-v1.xml"; \
 	fi; \
 	mkdir -p build; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon)"; \
+	BUILD_CFLAGS="$(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon)"; \
 	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo xkbcommon) -lm"; \
 	echo "[modernwm] Compiling Wayland layer-shell system menu (mmenu)..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(MMENU_BIN)" $(MMENU_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
@@ -320,7 +321,7 @@ $(MLOCK_BIN): $(MLOCK_SRC) $(EXT_LOCK_CLIENT_PROTO_H) $(EXT_LOCK_PROTO_C)
 		JPEG_CFLAGS="-DMODERNWM_HAS_LIBJPEG=1 $$("$(PKG_CONFIG)" --cflags libjpeg)"; \
 		JPEG_LIBS="$$("$(PKG_CONFIG)" --libs libjpeg)"; \
 	fi; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -DMODERNWM_HAS_CAIRO_PANGO=1 -Isrc/compositor -Isrc/common -Isrc/waykey $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon) $$JPEG_CFLAGS"; \
+	BUILD_CFLAGS="$(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -DMODERNWM_HAS_CAIRO_PANGO=1 -Isrc/compositor -Isrc/common -Isrc/waykey $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon) $$JPEG_CFLAGS"; \
 	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo xkbcommon) $$JPEG_LIBS -lpam -lm"; \
 	echo "[modernwm] Compiling native Wayland PAM screen locker (mlock)..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(MLOCK_BIN)" $(MLOCK_SRC) "$(EXT_LOCK_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
@@ -347,7 +348,7 @@ $(MNOTIFY_BIN): $(MNOTIFY_SRC) $(PROTO_C) $(LAYER_CLIENT_PROTO_H) $(LAYER_PROTO_
 		LAYER_XML="src/compositor/protocols/wlr-layer-shell-unstable-v1.xml"; \
 	fi; \
 	mkdir -p build; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo libsystemd)"; \
+	BUILD_CFLAGS="$(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo libsystemd)"; \
 	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo libsystemd) -lm"; \
 	echo "[modernwm] Compiling native Wayland + sd-bus notification daemon (mnotify)..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(MNOTIFY_BIN)" $(MNOTIFY_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
@@ -378,7 +379,7 @@ $(MSHOT_BIN): $(MSHOT_SRC) $(PROTO_C) $(LAYER_CLIENT_PROTO_H) $(LAYER_PROTO_C) $
 		SC_XML="src/compositor/protocols/wlr-screencopy-unstable-v1.xml"; \
 	fi; \
 	mkdir -p build; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client cairo)"; \
+	BUILD_CFLAGS="$(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client cairo)"; \
 	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client cairo) -lm"; \
 	echo "[modernwm] Compiling native Wayland screenshot tool (mshot)..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(MSHOT_BIN)" $(MSHOT_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" "$(SCREENCOPY_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
@@ -399,7 +400,7 @@ $(MCLIP_BIN): $(MCLIP_SRC) $(DATACTRL_CLIENT_PROTO_H) $(DATACTRL_PROTO_C)
 		DC_XML="src/compositor/protocols/wlr-data-control-unstable-v1.xml"; \
 	fi; \
 	mkdir -p build; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client)"; \
+	BUILD_CFLAGS="$(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client)"; \
 	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client)"; \
 	echo "[modernwm] Compiling native Wayland clipboard & history manager (mclip)..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(MCLIP_BIN)" $(MCLIP_SRC) "$(DATACTRL_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
@@ -410,7 +411,7 @@ $(MTRASH_BIN): $(MTRASH_SRC)
 	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
 	mkdir -p build
 	@echo "[modernwm] Compiling XDG Trash tool (mtrash)..."
-	"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -o "$(MTRASH_BIN)" $(MTRASH_SRC) $(HARDEN_LDFLAGS)
+	"$(CC)" $(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -o "$(MTRASH_BIN)" $(MTRASH_SRC) $(HARDEN_LDFLAGS)
 
 msandbox: $(MSANDBOX_BIN)
 
@@ -418,7 +419,7 @@ $(MSANDBOX_BIN): $(MSANDBOX_SRC)
 	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
 	mkdir -p build
 	@echo "[modernwm] Compiling zero-dependency workspace sandbox runner (msandbox)..."
-	"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -o "$(MSANDBOX_BIN)" $(MSANDBOX_SRC) $(HARDEN_LDFLAGS)
+	"$(CC)" $(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/common -o "$(MSANDBOX_BIN)" $(MSANDBOX_SRC) $(HARDEN_LDFLAGS)
 
 waykeyd: $(WAYKEYD_BIN)
 
@@ -442,7 +443,7 @@ $(WAYKEYD_BIN): $(WAYKEYD_SRC) $(PROTO_C) $(LAYER_CLIENT_PROTO_H) $(LAYER_PROTO_
 		LAYER_XML="src/compositor/protocols/wlr-layer-shell-unstable-v1.xml"; \
 	fi; \
 	mkdir -p build; \
-	BUILD_CFLAGS="-std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -DWAYKEY_USE_OPENSSL=1 -Isrc/waykey -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon libsystemd libcrypto)"; \
+	BUILD_CFLAGS="$(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -DWAYKEY_USE_OPENSSL=1 -Isrc/waykey -Isrc/compositor -Isrc/common $$("$(PKG_CONFIG)" --cflags wayland-client pangocairo cairo xkbcommon libsystemd libcrypto)"; \
 	LIBS="$$("$(PKG_CONFIG)" --libs wayland-client pangocairo cairo xkbcommon libsystemd libcrypto) -lm"; \
 	echo "[modernwm] Compiling unified Polkit & Secret Service daemon (waykeyd)..."; \
 	"$(CC)" $$BUILD_CFLAGS -o "$(WAYKEYD_BIN)" $(WAYKEYD_SRC) "$(PROTO_C)" "$(LAYER_PROTO_C)" $(HARDEN_LDFLAGS) $$LIBS
@@ -458,7 +459,7 @@ $(WAYKEY_BIN): $(WAYKEY_SRC)
 		SD_LIBS="$$("$(PKG_CONFIG)" --libs libsystemd)"; \
 	fi; \
 	echo "[modernwm] Compiling waykey CLI (waykey)..."; \
-	"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/waykey $$SD_CFLAGS -o "$(WAYKEY_BIN)" $(WAYKEY_SRC) $(HARDEN_LDFLAGS) $$SD_LIBS
+	"$(CC)" $(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter -Isrc/waykey $$SD_CFLAGS -o "$(WAYKEY_BIN)" $(WAYKEY_SRC) $(HARDEN_LDFLAGS) $$SD_LIBS
 
 pam-waykey: $(PAM_WAYKEY_SO)
 
@@ -466,7 +467,7 @@ $(PAM_WAYKEY_SO): $(PAM_WAYKEY_SRC)
 	@command -v "$(CC)" >/dev/null 2>&1 || { echo "[modernwm:error] $(CC) not found. Run 'make deps' first."; exit 1; }
 	mkdir -p build
 	@echo "[modernwm] Compiling Fedora PAM auto-unlock module (pam_waykey.so)..."
-	"$(CC)" $(CPPFLAGS) $(CFLAGS) -std=c11 -O2 -U_FORTIFY_SOURCE -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIC -shared -Wall -Wextra -Wno-unused-parameter -Isrc/waykey -o "$(PAM_WAYKEY_SO)" $(PAM_WAYKEY_SRC) $(LDFLAGS) -Wl,-z,relro,-z,now -lpam
+	"$(CC)" $(CPPFLAGS) $(CFLAGS) $(C_STD) -O2 -U_FORTIFY_SOURCE -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fPIC -shared -Wall -Wextra -Wno-unused-parameter -Isrc/waykey -o "$(PAM_WAYKEY_SO)" $(PAM_WAYKEY_SRC) $(LDFLAGS) -Wl,-z,relro,-z,now -lpam
 
 waykey: waykeyd waykey-cli pam-waykey
 
@@ -489,7 +490,7 @@ $(CFG_BIN): $(CFG_SRC) $(CFG_GUI_SRC)
 			GUI_LIBS="$$GUI_LIBS $$("$(PKG_CONFIG)" --libs libjpeg)"; \
 		fi; \
 		echo "[modernwm] Compiling native Wayland configurator (mwm-config-cli)..."; \
-		"$(CC)" -std=c11 -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter $$GUI_CFLAGS -o "$(CFG_BIN)" $(CFG_SRC) $(CFG_GUI_SRC) "$(PROTO_C)" $(HARDEN_LDFLAGS) $$GUI_LIBS; \
+		"$(CC)" $(C_STD) -O2 $(HARDEN_CFLAGS) -Wall -Wextra -Wno-unused-parameter $$GUI_CFLAGS -o "$(CFG_BIN)" $(CFG_SRC) $(CFG_GUI_SRC) "$(PROTO_C)" $(HARDEN_LDFLAGS) $$GUI_LIBS; \
 	else \
 		echo "[modernwm:error] mwm-config-cli requires Wayland GUI dependencies."; \
 		echo "  Install wayland-client, wayland-protocols, pangocairo, cairo, xkbcommon (try 'make deps')."; \
@@ -678,17 +679,17 @@ test:
 	if printf 'int main(void){return 0;}\n' | "$(CC)" -x c -fsanitize=address,undefined -o build/.asan_probe - >/dev/null 2>&1; then \
 		rm -f build/.asan_probe; \
 		SAN_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"; \
-		echo "[modernwm] Running C11 unit & fault-injection suite (ASan + UBSan + LSan)..."; \
+		echo "[modernwm] Running C23 unit & fault-injection suite (ASan + UBSan + LSan)..."; \
 	else \
 		rm -f build/.asan_probe; \
-		echo "[modernwm:warn] libasan/libubsan not installed; running C11 unit suite without sanitizers (install via: sudo dnf install libasan libubsan)"; \
+		echo "[modernwm:warn] libasan/libubsan not installed; running C23 unit suite without sanitizers (install via: sudo dnf install libasan libubsan)"; \
 	fi; \
 	CRYPTO_CFLAGS="-DWAYKEY_ALLOW_TEST_CRYPTO=1 -DWAYKEY_BUILD_TEST=1"; CRYPTO_LIBS=""; \
 	if command -v "$(PKG_CONFIG)" >/dev/null 2>&1 && "$(PKG_CONFIG)" --exists libcrypto 2>/dev/null; then \
 		CRYPTO_CFLAGS="-DWAYKEY_USE_OPENSSL=1 $$("$(PKG_CONFIG)" --cflags libcrypto)"; \
 		CRYPTO_LIBS="$$("$(PKG_CONFIG)" --libs libcrypto)"; \
 	fi; \
-	"$(CC)" -std=c11 -O1 $$SAN_FLAGS -Wall -Wextra -Wno-unused-parameter -Werror $$CRYPTO_CFLAGS -Isrc/common -Isrc/compositor -Isrc/waykey \
+	"$(CC)" $(C_STD) -O1 $$SAN_FLAGS -Wall -Wextra -Wno-unused-parameter -Werror $$CRYPTO_CFLAGS -Isrc/common -Isrc/compositor -Isrc/waykey \
 		tests/test_modernwm.c src/common/modernwm-img.c $(COMMON_SRC) \
 		src/waykey/waykey_common.c src/waykey/waykey_policy.c src/waykey/waykey_vault.c $$CRYPTO_LIBS -lm -o build/test_modernwm && \
 	if [ -n "$$SAN_FLAGS" ]; then \

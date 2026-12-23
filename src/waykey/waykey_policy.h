@@ -6,7 +6,6 @@
 #ifndef WAYKEY_POLICY_H
 #define WAYKEY_POLICY_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 

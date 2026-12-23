@@ -2,7 +2,7 @@
  * waykeyd.c — Unified ModernWM Native Polkit Authentication Agent &
  * Freedesktop Secret Service (org.freedesktop.secrets) Daemon.
  *
- * One memory-hardened C11 process (PR_SET_DUMPABLE=0) multiplexing:
+ * One memory-hardened C23 process (PR_SET_DUMPABLE=0) multiplexing:
  *   1. System sd-bus: org.freedesktop.PolicyKit1.AuthenticationAgent
  *      (with setuid polkit-agent-helper-1 PAM pipe + JSON policy risk guard)
  *   2. Session sd-bus: org.freedesktop.secrets
@@ -33,7 +33,6 @@
 #include <poll.h>
 #include <pwd.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

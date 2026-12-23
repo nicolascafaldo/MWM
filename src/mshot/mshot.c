@@ -1,7 +1,7 @@
 /*
  * mshot — ModernWM Native Wayland Screenshot & Region Capture Utility
  *
- * Replaces grim + slurp with a single first-party C11 binary:
+ * Replaces grim + slurp with a single first-party C23 binary:
  *   - Full-output, active-window (--window), and interactive region (--region)
  *     capture via wlr-screencopy-unstable-v1 (supporting 8-bit and 10-bit/HDR formats)
  *   - Interactive crosshair + live W x H badge + tiled-window hover-snap overlay
@@ -33,7 +33,6 @@
 #include <poll.h>
 #include <stdarg.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

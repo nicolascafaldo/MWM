@@ -6,7 +6,6 @@
 #define WAYKEY_UI_H
 
 #include "waykey_policy.h"
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 

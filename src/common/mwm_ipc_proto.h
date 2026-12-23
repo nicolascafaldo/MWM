@@ -3,7 +3,6 @@
 
 #include "mwm_error.h"
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
@@ -62,7 +61,7 @@ void mwm_jb_kv_int(MwmJsonBuf *jb, bool *first, const char *k, int v);
 void mwm_jb_kv_u32(MwmJsonBuf *jb, bool *first, const char *k, uint32_t v);
 void mwm_jb_kv_double(MwmJsonBuf *jb, bool *first, const char *k, double v);
 
-/* Request validation & parsing (pure C11, rejects control chars & oversized payloads) */
+/* Request validation & parsing (pure C23, rejects control chars & oversized payloads) */
 MwmErr mwm_ipc_parse_request(const char *raw, size_t raw_len, MwmIpcRequest *out);
 
 /* Hardened UNIX socket peer-credential & bounded I/O helpers */

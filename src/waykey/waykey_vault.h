@@ -9,7 +9,6 @@
 #ifndef WAYKEY_VAULT_H
 #define WAYKEY_VAULT_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 

@@ -692,11 +692,11 @@ bool waykey_policy_load_string(WaykeyPolicyEngine *eng, const char *json, size_t
         const WkJsonNode *vn = wk_obj_get(in, "value");
         if (!kn || kn->tag != WK_JSON_STRING || !on || on->tag != WK_JSON_STRING ||
             !valid_op(on->v.str) || !vn) {
-          free_rules(&tmp);
-          wk_json_free(root);
           if (err_out && err_sz) {
             snprintf(err_out, err_sz, "Invalid match item %zu in action %s", j, r->id);
           }
+          free_rules(&tmp);
+          wk_json_free(root);
           return false;
         }
         r->items[j].key = wk_strdup(kn->v.str);

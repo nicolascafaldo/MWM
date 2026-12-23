@@ -33,7 +33,7 @@ static inline uint32_t img_make_argb(uint8_t a, uint8_t r, uint8_t g, uint8_t b)
   return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
 }
 
-_Static_assert(MODERNWM_IMG_MAX_PIXELS <= (uint64_t)(SIZE_MAX / sizeof(uint32_t)),
+static_assert(MODERNWM_IMG_MAX_PIXELS <= (uint64_t)(SIZE_MAX / sizeof(uint32_t)),
                "MODERNWM_IMG_MAX_PIXELS exceeds size_t byte capacity");
 
 static bool img_dims_safe(int w, int h, size_t *out_bytes) {

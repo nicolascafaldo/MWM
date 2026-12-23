@@ -5,7 +5,6 @@
 #ifndef WAYKEY_COMMON_H
 #define WAYKEY_COMMON_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>

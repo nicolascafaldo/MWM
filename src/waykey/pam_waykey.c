@@ -34,7 +34,6 @@
 #include <dirent.h>
 #include <security/pam_ext.h>
 #include <security/pam_modules.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

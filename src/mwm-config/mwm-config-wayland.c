@@ -15,7 +15,6 @@
 #include <fcntl.h>
 #include <math.h>
 #include <poll.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

@@ -1,7 +1,6 @@
 #ifndef MWM_LAYOUT_H
 #define MWM_LAYOUT_H
 
-#include <stdbool.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -45,7 +44,7 @@ typedef struct {
 MwmLayoutKind mwm_layout_parse(const char *name);
 const char *mwm_layout_name(MwmLayoutKind kind);
 
-/* Pure-C11 geometry solver for all 7 layouts; returns number of solved rects or -1 on error */
+/* Pure-C23 geometry solver for all 7 layouts; returns number of solved rects or -1 on error */
 int mwm_layout_solve(const MwmLayoutSpec *spec, int count, MwmRect *out_rects);
 
 /* Bounded atomic transaction deadline coalescing (eliminates close/spawn tearing without stalling).

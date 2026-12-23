@@ -1,7 +1,6 @@
 #ifndef MWM_CONFIG_ENGINE_H
 #define MWM_CONFIG_ENGINE_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>

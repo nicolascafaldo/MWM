@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Source-level Mutation Testing Harness for ModernWM Native C11 Core Modules.
+Source-level Mutation Testing Harness for ModernWM Native C23 Core Modules.
 
-Generates targeted single-site mutations across all pure-C11 core modules in
-src/common/, compiles each mutant with GCC (-std=c11 -O1
--fsanitize=address,undefined), executes the C11 fault-injection test suite
+Generates targeted single-site mutations across all pure-C23 core modules in
+src/common/, compiles each mutant with GCC (-std=c23/-std=c2x -O1
+-fsanitize=address,undefined), executes the C23 fault-injection test suite
 (tests/test_modernwm.c) inside an isolated process group, and reports the
 per-module and overall mutation kill score.
 """
@@ -91,7 +91,7 @@ def is_skip_line(line: str) -> bool:
 def is_equivalent_clamp(line: str, op: str) -> bool:
     """Filter provably equivalent identity mutations like `if (x < C) x = C` -> `<=`."""
     s = line.strip()
-    if "_Static_assert(" in s:
+    if "_Static_assert(" in s or "static_assert(" in s:
         return True
     if op == "rel_ge_to_gt" and (
         "focused_idx >= 0" in s
@@ -174,12 +174,14 @@ def collect_mutants(path: pathlib.Path) -> list[Mutant]:
             if line.startswith("}"):
                 in_destructive_fn = False
             continue
-        if stripped.startswith("#ifdef MODERNWM_HAS_"):
+        if stripped.startswith("#ifdef MODERNWM_HAS_") or stripped.startswith("#ifdef WAYKEY_USE_OPENSSL"):
             ifdef_skip += 1
             continue
         if ifdef_skip > 0:
             if stripped.startswith("#if"):
                 ifdef_skip += 1
+            elif stripped.startswith("#else") and ifdef_skip == 1:
+                ifdef_skip = 0
             elif stripped.startswith("#endif"):
                 ifdef_skip -= 1
             continue
@@ -233,9 +235,23 @@ def collect_mutants(path: pathlib.Path) -> list[Mutant]:
     return mutants
 
 
+def _c23_std_flag() -> str:
+    p = subprocess.run(
+        ["gcc", "-std=c23", "-x", "c", "-", "-o", "/dev/null"],
+        input="int main(void){return 0;}\n",
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return "-std=c23" if p.returncode == 0 else "-std=c2x"
+
+
+_C_STD_FLAG = _c23_std_flag()
+
+
 def _base_cflags(use_asan: bool) -> list[str]:
     flags = [
-        "-std=c11",
+        _C_STD_FLAG,
         "-O1",
         "-Wall",
         "-Wextra",
@@ -382,7 +398,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="modernwm-mut-") as td:
         tmp = pathlib.Path(td)
         use_asan = probe_asan_support(tmp)
-        mode_label = "ASan+UBSan+LSan" if use_asan else "standard C11"
+        mode_label = "ASan+UBSan+LSan" if use_asan else "standard C23"
         if not use_asan:
             print(
                 "[mutate:warn] libasan/libubsan not installed; running without sanitizers "

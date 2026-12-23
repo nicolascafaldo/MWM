@@ -28,7 +28,6 @@
 #include <math.h>
 #include <net/if.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -193,7 +192,7 @@
 #define M_PI 3.14159265358979323846
 #endif
 
-static const float COL_VOID[4] __attribute__((unused)) = {0.110f, 0.125f, 0.153f, 1.0f};
+[[maybe_unused]] static const float COL_VOID[4] = {0.110f, 0.125f, 0.153f, 1.0f};
 
 static inline void modernwm_xdg_surface_get_geometry(struct wlr_xdg_surface *xdg_surface,
                                             struct wlr_box *box) {

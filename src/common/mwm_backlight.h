@@ -3,7 +3,6 @@
 
 #include "mwm_error.h"
 
-#include <stdbool.h>
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -18,7 +17,7 @@ typedef struct {
   int percent;
 } MwmBacklightInfo;
 
-/* Pure-C11 perceptual logarithmic brightness curve math (replaces brightnessctl).
+/* Pure-C23 perceptual logarithmic brightness curve math (replaces brightnessctl).
  * Guarantees monotonic stepping on high-res panels and a safe minimum floor (>= 1%). */
 long mwm_backlight_step_raw(long current, long max, int delta_pct);
 int mwm_backlight_pct_from_raw(long current, long max);

@@ -6,7 +6,6 @@
 #include "mwm_ipc_proto.h"
 #include "mwm_sandbox_policy.h"
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>

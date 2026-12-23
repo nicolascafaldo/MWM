@@ -1,7 +1,6 @@
 #ifndef MODERNWM_ICONS_H
 #define MODERNWM_ICONS_H
 
-#include <stdbool.h>
 #include <stdint.h>
 
 enum modernwm_icon_kind {

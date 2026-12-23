@@ -1,7 +1,6 @@
 #ifndef MWM_KEYBIND_H
 #define MWM_KEYBIND_H
 
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -22,7 +21,7 @@ typedef struct {
   bool valid;
 } MwmKeybindSpec;
 
-/* Pure-C11 keybind parser & matcher (works with XKB keysym constants without linking libxkbcommon) */
+/* Pure-C23 keybind parser & matcher (works with XKB keysym constants without linking libxkbcommon) */
 bool mwm_keybind_parse(const char *raw, MwmKeybindSpec *out);
 bool mwm_keybind_matches(uint32_t active_mods, uint32_t sym, const MwmKeybindSpec *spec);
 bool mwm_keybind_format(const MwmKeybindSpec *spec, char *out, size_t cap);

@@ -1,7 +1,7 @@
 /*
  * mclip — ModernWM Native Wayland Clipboard Persistence & History Manager
  *
- * Replaces wl-clipboard + cliphist with a single first-party C11 tool:
+ * Replaces wl-clipboard + cliphist with a single first-party C23 tool:
  *   - Uses wlr-data-control-unstable-v1 to observe and serve clipboard selections
  *   - Stores bounded text history in $XDG_STATE_HOME/modernwm/clipboard.db (0600)
  *   - Respects ModernWM workspace sandbox clipboard isolation (skips saving
@@ -28,7 +28,6 @@
 #include <pwd.h>
 #include <poll.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

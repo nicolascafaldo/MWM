@@ -6,7 +6,7 @@ License:        MIT
 URL:            https://github.com/nicolascafaldo/ModernWM
 Source0:        %{name}-%{version}.tar.gz
 
-# Native C11 wlroots-0.20 compositor validated on Fedora 44 and Fedora 45 (Kernel >= 7.1.0)
+# Native C23 wlroots-0.20 compositor validated on Fedora 44 and Fedora 45 (Kernel >= 7.1.0)
 ExclusiveArch:  x86_64 aarch64
 Provides:       modernwm-main = %{version}-%{release}
 
@@ -76,7 +76,7 @@ Recommends:     mwm-menu = %{version}-%{release}
 Recommends:     mwm-config-cli = %{version}-%{release}
 
 %description
-ModernWM (modernwm-main v0.1.0) is a foundation-free native C11 Wayland compositor
+ModernWM (modernwm-main v0.1.0) is a foundation-free native C23 Wayland compositor
 (wlroots 0.20) targeted at Fedora 44 / 45 featuring a built-in wallpaper engine and
 image loader (PNG/JPEG/BMP/PNM), numbered workspaces with zero-dependency Linux
 namespaces + Landlock LSM sandboxing (msandbox), 7 autotiling layouts, chromatic
@@ -89,7 +89,7 @@ history (mclip), and native sysfs backlight & D-Bus MPRIS media controls.
 Summary:        ModernWM Launcher — CLI fuzzy application launcher for ModernWM (v0.1.0)
 
 %description -n modernwm-launcher
-Zero-dependency C11 fuzzy application launcher scanning XDG .desktop entries
+Zero-dependency C23 fuzzy application launcher scanning XDG .desktop entries
 and $PATH executables with interactive raw-termios UI and one-shot CLI mode.
 
 %package -n mwm-menu
@@ -192,5 +192,5 @@ fi
 
 %changelog
 * Tue Dec 01 2026 ModernWM Contributors <nicolascafaldo@gmail.com> - 0.1.0-1
-- Modularize multi-package C11 codebase under src/, add compiler hardening and SO_PEERCRED IPC verification, ship foundation-free native tools (mshot, mclip, msandbox, mnotify --send, sysfs backlight, sd-bus MPRIS), and drop GNOME/KDE/MATE/third-party desktop utilities from hard Requires
+- Modularize multi-package C23 codebase under src/, add compiler hardening and SO_PEERCRED IPC verification, ship foundation-free native tools (mshot, mclip, msandbox, mnotify --send, sysfs backlight, sd-bus MPRIS), and drop GNOME/KDE/MATE/third-party desktop utilities from hard Requires
 

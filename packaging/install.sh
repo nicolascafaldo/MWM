@@ -56,7 +56,7 @@ while [ $# -gt 0 ]; do
 Usage: bash ./packaging/install.sh [OPTIONS]
 
 Cleans any previous ModernWM installations and stale build outputs,
-installs minimal native Fedora OS/build dependencies, compiles a fresh native C11 build
+installs minimal native Fedora OS/build dependencies, compiles a fresh native C23 build
 (modernwm-compositor, modernwm-launcher, mmenu, mlock, mnotify, mshot, mclip, msandbox, waykeyd, waykey, pam_waykey.so, mwm-config-cli),
 and installs ModernWM v0.1.0.
 (User config in ~/.config/modernwm is preserved unless --purge-config is passed.)
@@ -819,7 +819,7 @@ main() {
   fi
   check_hardware_permissions
 
-  info "Installation complete (pure native C11)."
+  info "Installation complete (pure native C23)."
   info "Select 'ModernWM (Wayland)' on your login screen (reboot or log out so GDM/SDDM picks up the new session)."
   info "Launch ModernWM compositor with: modernwm (or 'make run')"
   info "Set wallpaper with: modernwm --wallpaper /path/to/image.png fill"

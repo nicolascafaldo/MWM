@@ -10,7 +10,7 @@
 
 /*
  * mnotify — Native Wayland wlr-layer-shell + sd-bus Notification Daemon for ModernWM.
- * Replaces external mako with first-party C11 code implementing Desktop Notifications v1.2
+ * Replaces external mako with first-party C23 code implementing Desktop Notifications v1.2
  * (org.freedesktop.Notifications) over libsystemd sd-bus + Cairo/PangoCairo.
  * Automatically inherits palette, rounding, and border styling from modernwm.config
  * and supports live reload via SIGUSR2.
@@ -24,7 +24,6 @@
 #include <math.h>
 #include <poll.h>
 #include <signal.h>
-#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
