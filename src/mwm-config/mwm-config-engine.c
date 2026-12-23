@@ -282,9 +282,36 @@ static void parse_rule_line(const char *raw, DecoRule *rule) {
   }
 }
 
+/* Keywords that identify each palette (case-insensitive) for config value
+ * matching; must stay in sync with the compositor's apply_palette_preset. */
+static const char *const PALETTE_KEYWORDS[][4] = {
+  {NULL},                              /* astral-cyan (default/fallback) */
+  {"amber", "phosphor", NULL, NULL}, /* phosphor-amber */
+  {"emerald", "jade", "pc98", NULL}, /* pc98-emerald */
+  {"crimson", "solaris", NULL, NULL},/* solaris-crimson */
+  {"nordic", "mono", NULL, NULL},    /* nordic-mono */
+};
+
+/* case-insensitive substring search (NULL-safe) */
+static bool ci_str_contains(const char *hay, const char *needle) {
+  if (!hay || !needle || !*needle || !*hay) return false;
+  size_t nl = strlen(needle);
+  for (size_t i = 0; i + nl <= strlen(hay); i++) {
+    if (strncasecmp(hay + i, needle, nl) == 0) return true;
+  }
+  return false;
+}
+
 static const MwmPalette *find_palette(const char *id) {
   for (int i = 0; i < PALETTE_COUNT; i++) {
-    if (strcmp(PALETTES[i].id, id) == 0) return &PALETTES[i];
+    if (id && strcmp(PALETTES[i].id, id) == 0) return &PALETTES[i];
+  }
+  if (id) {
+    for (int i = 0; i < PALETTE_COUNT; i++) {
+      for (int k = 0; PALETTE_KEYWORDS[i][k]; k++) {
+        if (ci_str_contains(id, PALETTE_KEYWORDS[i][k])) return &PALETTES[i];
+      }
+    }
   }
   return &PALETTES[0];
 }
@@ -584,7 +611,7 @@ static bool is_known_section(const char *sec) {
   static const char *known[] = {
     "wallpaper","workspaces","renderer","decoration","outputs","includes","palette",
     "tiling","status_bar","menu","stable_black_hole","idle","lock","lock_screen","mlock",
-    "session","sandbox","keybinds",
+    "session","sandbox","keybinds","apps","default_apps",
   };
   for (size_t i = 0; i < sizeof(known)/sizeof(known[0]); i++)
     if (strcmp(sec, known[i]) == 0) return true;
@@ -611,11 +638,6 @@ static bool load_config(ModernwmConfigState *s) {
   while (fgets(line, sizeof(line), fp)) {
     char raw[1024];
     snprintf(raw, sizeof(raw), "%s", line);   /* keep original for preservation */
-    /* preserve standalone comment lines (not inside unknown blocks; those are verbatim) */
-    {
-      char *t = trim_inplace(raw);
-      if (t[0] == '#' && !in_unknown) { preserve_append(s, t); preserve_append(s, "\n"); }
-    }
     /* strip '#' comments only outside double-quoted string literals */
     {
       bool in_quote = false;
@@ -945,12 +967,12 @@ static bool load_config(ModernwmConfigState *s) {
       } else {
         preserve_key(s, "keybinds", trim_inplace(raw));   /* no known match -> preserve verbatim */
       }
-    } else if (strcmp(sec, "apps") == 0) {
+    } else if (strcmp(sec, "apps") == 0 || strcmp(sec, "default_apps") == 0) {
       if (strcmp(key, "terminal") == 0) safe_copy(s->default_terminal, sizeof(s->default_terminal), val);
       else if (strcmp(key, "browser") == 0) safe_copy(s->default_browser, sizeof(s->default_browser), val);
       else if (strcmp(key, "file_manager") == 0) safe_copy(s->default_file_manager, sizeof(s->default_file_manager), val);
       else {
-        preserve_key(s, "apps", trim_inplace(raw));   /* no known match -> preserve verbatim */
+        preserve_key(s, sec, trim_inplace(raw));   /* no known match -> preserve verbatim */
       }
     }
   }
@@ -1219,6 +1241,11 @@ static void write_full_config(FILE *fp, const ModernwmConfigState *s) {
   kv_quoted(fp, "file_manager", s->default_file_manager[0] ? s->default_file_manager : "");
   preserve_key_section(s, "apps", fp);   /* known first, then unknown inside section */
   fprintf(fp, "\n");
+  if (has_preserved_key_section(s, "default_apps")) {   /* alias section keeps its own unknown keys */
+    fprintf(fp, "[default_apps]\n");
+    preserve_key_section(s, "default_apps", fp);
+    fprintf(fp, "\n");
+  }
 
   if (s->outputs_line_count > 0) {
     fprintf(fp, "[outputs]\n");

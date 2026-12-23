@@ -195,7 +195,26 @@ static bool parse_hex_rgb(const char *raw, MlockRgb *out) {
   return true;
 }
 
+/* case-insensitive substring search (NULL-safe) */
+static bool ci_str_contains(const char *hay, const char *needle) {
+  if (!hay || !needle || !*needle || !*hay) return false;
+  size_t nl = strlen(needle);
+  size_t hl = strlen(hay);
+  for (size_t i = 0; i + nl <= hl; i++) {
+    if (strncasecmp(hay + i, needle, nl) == 0) return true;
+  }
+  return false;
+}
+
 static void apply_palette_preset(MlockConfig *c, const char *name) {
+  /* Accept canonical ids and keyword aliases (see compositor apply_palette_preset) */
+  if (name) {
+    if (ci_str_contains(name, "amber") || ci_str_contains(name, "phosphor")) name = "phosphor-amber";
+    else if (ci_str_contains(name, "emerald") || ci_str_contains(name, "jade") || ci_str_contains(name, "pc98")) name = "pc98-emerald";
+    else if (ci_str_contains(name, "crimson") || ci_str_contains(name, "solaris")) name = "solaris-crimson";
+    else if (ci_str_contains(name, "nordic") || ci_str_contains(name, "mono")) name = "nordic-mono";
+    else name = "astral-cyan";
+  }
   if (strcasecmp(name, "phosphor-amber") == 0) {
     parse_hex_rgb("#1f1d1b", &c->void_bg);
     parse_hex_rgb("#282522", &c->surface_bg);
