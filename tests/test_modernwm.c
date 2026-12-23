@@ -2963,7 +2963,11 @@ static void test_mutation_kill_boost_common(const char *tmp_root) {
   CHECK(mwm_ipc_verify_authed_request(auth_buf, &auth_len, tok1) == MWM_OK);
   CHECK(strcmp(auth_buf, "status\n") == 0 && auth_len == 7);
 
-  /* Socket discovery via MODERNWM_IPC_SOCK */
+  /* Socket discovery via MODERNWM_IPC_SOCK (isolate XDG_RUNTIME_DIR from live session) */
+  const char *saved_xrd = getenv("XDG_RUNTIME_DIR");
+  char saved_xrd_buf[512] = "";
+  if (saved_xrd) modernwm_safe_copy(saved_xrd_buf, sizeof(saved_xrd_buf), saved_xrd);
+  setenv("XDG_RUNTIME_DIR", tmp_root, 1);
   char fake_sock[512];
   snprintf(fake_sock, sizeof(fake_sock), "%s/not_a_sock", tmp_root);
   CHECK(write_bytes(fake_sock, "x", 1));
@@ -2984,6 +2988,8 @@ static void test_mutation_kill_boost_common(const char *tmp_root) {
     close(lsock);
   }
   unsetenv("MODERNWM_IPC_SOCK");
+  if (saved_xrd_buf[0]) setenv("XDG_RUNTIME_DIR", saved_xrd_buf, 1);
+  else unsetenv("XDG_RUNTIME_DIR");
 
   /* --- mwm_sandbox_policy.c path, vault resolve, wipe, and rule bounds --- */
   CHECK(mwm_sandbox_is_forbidden_host_path(NULL));
@@ -4108,15 +4114,29 @@ static void test_boost_75_round2(const char *tmp_root) {
         if (lstat(wk_sock, &st_s) == 0 && S_ISSOCK(st_s.st_mode)) break;
         nanosleep(&ts_wait, NULL);
       }
-      CHECK(waykey_ctrl_lock(getuid()) == WAYKEY_CTRL_OK);
-      CHECK(waykey_ctrl_unlock(getuid(), "login", "secret", 6) == WAYKEY_CTRL_OK);
-      CHECK(waykey_ctrl_passwd(getuid(), "old", 3, "new", 3) == WAYKEY_CTRL_OK);
-      CHECK(waykey_ctrl_sync_env(getuid(), "wayland-0", "unix:path=/tmp/bus", "1") == WAYKEY_CTRL_OK);
-      uint8_t *rbuf = NULL;
-      size_t rlen = 0;
-      CHECK(waykey_ctrl_request(getuid(), WAYKEY_CTRL_PING, "hi", 2, &rbuf, &rlen, 1000) == WAYKEY_CTRL_ERR_LOCKED);
-      CHECK(rbuf != NULL && rlen == 2 && memcmp(rbuf, "NO", 2) == 0);
-      free(rbuf);
+      bool waykeyd_installed =
+          (access("/usr/bin/waykeyd", F_OK) == 0 || access("/usr/local/bin/waykeyd", F_OK) == 0);
+      if (waykeyd_installed) {
+        /* Installed /usr/bin/waykeyd exists: peer_is_waykeyd must reject mismatched inode */
+        CHECK(waykey_ctrl_lock(getuid()) == WAYKEY_CTRL_ERR_DENIED);
+        CHECK(waykey_ctrl_unlock(getuid(), "login", "secret", 6) == WAYKEY_CTRL_ERR_DENIED);
+        CHECK(waykey_ctrl_passwd(getuid(), "old", 3, "new", 3) == WAYKEY_CTRL_ERR_DENIED);
+        CHECK(waykey_ctrl_sync_env(getuid(), "wayland-0", "unix:path=/tmp/bus", "1") == WAYKEY_CTRL_ERR_DENIED);
+        uint8_t *rbuf = NULL;
+        size_t rlen = 0;
+        CHECK(waykey_ctrl_request(getuid(), WAYKEY_CTRL_PING, "hi", 2, &rbuf, &rlen, 1000) == WAYKEY_CTRL_ERR_DENIED);
+        CHECK(rbuf == NULL && rlen == 0);
+      } else {
+        CHECK(waykey_ctrl_lock(getuid()) == WAYKEY_CTRL_OK);
+        CHECK(waykey_ctrl_unlock(getuid(), "login", "secret", 6) == WAYKEY_CTRL_OK);
+        CHECK(waykey_ctrl_passwd(getuid(), "old", 3, "new", 3) == WAYKEY_CTRL_OK);
+        CHECK(waykey_ctrl_sync_env(getuid(), "wayland-0", "unix:path=/tmp/bus", "1") == WAYKEY_CTRL_OK);
+        uint8_t *rbuf = NULL;
+        size_t rlen = 0;
+        CHECK(waykey_ctrl_request(getuid(), WAYKEY_CTRL_PING, "hi", 2, &rbuf, &rlen, 1000) == WAYKEY_CTRL_ERR_LOCKED);
+        CHECK(rbuf != NULL && rlen == 2 && memcmp(rbuf, "NO", 2) == 0);
+        free(rbuf);
+      }
       int wst = 0;
       waitpid(pid, &wst, 0);
     }
