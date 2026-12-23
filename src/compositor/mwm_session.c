@@ -1483,8 +1483,8 @@ static const char *find_default_terminal(struct modernwm_server *server) {
   return "foot";
 }
 
-void spawn_default_terminal(void) {
-  const char *term = find_default_terminal(NULL);
+void spawn_default_terminal(struct modernwm_server *server) {
+  const char *term = find_default_terminal(server);
   pid_t pid = fork();
   if (pid < 0) return;
   if (pid == 0) {
@@ -1504,9 +1504,9 @@ void spawn_default_terminal(void) {
   waitpid_retry(pid, NULL, 0);
 }
 
-static void spawn_in_terminal(const char *inner_cmd) {
+static void spawn_in_terminal(const char *inner_cmd, struct modernwm_server *server) {
   if (!inner_cmd || !inner_cmd[0]) return;
-  const char *term = find_default_terminal(NULL);
+  const char *term = find_default_terminal(server);
   pid_t pid = fork();
   if (pid < 0) return;
   if (pid == 0) {
@@ -1533,7 +1533,7 @@ void spawn_default_terminal_ws(struct modernwm_server *server) {
     spawn_in_active_workspace(server, find_default_terminal(server));
     return;
   }
-  spawn_default_terminal();
+  spawn_default_terminal(server);
 }
 
 void launch_config_tui(void) {
@@ -1547,25 +1547,25 @@ void launch_config_tui(void) {
 void launch_network_applet(bool prefer_tui) {
   (void)prefer_tui;
   if (command_exists_in_path("nmtui")) {
-    spawn_in_terminal("nmtui");
+    spawn_in_terminal("nmtui", NULL);
   } else {
-    spawn_in_terminal("nmcli device wifi list; echo ''; echo 'Press Enter...'; read -r _");
+    spawn_in_terminal("nmcli device wifi list; echo ''; echo 'Press Enter...'; read -r _", NULL);
   }
 }
 
 void launch_bluetooth_applet(void) {
   if (command_exists_in_path("bluetui")) {
-    spawn_in_terminal("bluetui");
+    spawn_in_terminal("bluetui", NULL);
   } else if (command_exists_in_path("bluetoothctl")) {
-    spawn_in_terminal("bluetoothctl");
+    spawn_in_terminal("bluetoothctl", NULL);
   }
 }
 
 void launch_audio_mixer(void) {
   if (command_exists_in_path("pulsemixer")) {
-    spawn_in_terminal("pulsemixer");
+    spawn_in_terminal("pulsemixer", NULL);
   } else if (command_exists_in_path("alsamixer")) {
-    spawn_in_terminal("alsamixer");
+    spawn_in_terminal("alsamixer", NULL);
   } else if (command_exists_in_path("pwvucontrol")) {
     spawn_command("pwvucontrol");
   }
@@ -1573,21 +1573,21 @@ void launch_audio_mixer(void) {
 
 void launch_system_monitor(void) {
   if (command_exists_in_path("btop")) {
-    spawn_in_terminal("btop");
+    spawn_in_terminal("btop", NULL);
   } else if (command_exists_in_path("htop")) {
-    spawn_in_terminal("htop");
+    spawn_in_terminal("htop", NULL);
   } else {
-    spawn_in_terminal("top");
+    spawn_in_terminal("top", NULL);
   }
 }
 
 void launch_gpu_monitor(void) {
   if (command_exists_in_path("nvtop")) {
-    spawn_in_terminal("nvtop");
+    spawn_in_terminal("nvtop", NULL);
   } else if (command_exists_in_path("amdgpu_top")) {
-    spawn_in_terminal("amdgpu_top");
+    spawn_in_terminal("amdgpu_top", NULL);
   } else if (command_exists_in_path("radeontop")) {
-    spawn_in_terminal("radeontop");
+    spawn_in_terminal("radeontop", NULL);
   } else {
     launch_system_monitor();
   }
@@ -1595,9 +1595,9 @@ void launch_gpu_monitor(void) {
 
 void launch_battery_monitor(void) {
   if (command_exists_in_path("powertop")) {
-    spawn_in_terminal("powertop");
+    spawn_in_terminal("powertop", NULL);
   } else if (command_exists_in_path("upower")) {
-    spawn_in_terminal("upower -d | less");
+    spawn_in_terminal("upower -d | less", NULL);
   } else {
     launch_system_monitor();
   }
@@ -1628,8 +1628,8 @@ static const char *find_default_browser(struct modernwm_server *server) {
   return "firefox";
 }
 
-void spawn_default_browser(void) {
-  const char *br = find_default_browser(NULL);
+void spawn_default_browser(struct modernwm_server *server) {
+  const char *br = find_default_browser(server);
   pid_t pid = fork();
   if (pid < 0) return;
   if (pid == 0) {
@@ -1652,7 +1652,7 @@ void spawn_default_browser_ws(struct modernwm_server *server) {
     spawn_in_active_workspace(server, find_default_browser(server));
     return;
   }
-  spawn_default_browser();
+  spawn_default_browser(server);
 }
 
 static bool is_tui_file_manager(const char *fm) {
@@ -1723,11 +1723,11 @@ static const char *find_default_file_manager(struct modernwm_server *server) {
   return NULL;
 }
 
-void spawn_default_file_manager(void) {
-  const char *fm = find_default_file_manager(NULL);
+void spawn_default_file_manager(struct modernwm_server *server) {
+  const char *fm = find_default_file_manager(server);
   if (fm) {
     if (is_tui_file_manager(fm)) {
-      spawn_in_terminal(fm);
+      spawn_in_terminal(fm, server);
       return;
     }
     pid_t pid = fork();
@@ -1751,7 +1751,7 @@ void spawn_default_file_manager(void) {
   }
   mwm_notify_send("File Manager",
                   "No file manager found (install yazi, ranger, or thunar); opened terminal in ~.");
-  spawn_default_terminal();
+  spawn_default_terminal(server);
 }
 
 void spawn_default_file_manager_ws(struct modernwm_server *server) {
@@ -1775,7 +1775,7 @@ void spawn_default_file_manager_ws(struct modernwm_server *server) {
     spawn_in_active_workspace(server, term);
     return;
   }
-  spawn_default_file_manager();
+  spawn_default_file_manager(server);
 }
 
 bool schedule_all_outputs_frame(struct modernwm_server *server) {
@@ -2141,7 +2141,7 @@ void launch_app_entry(struct modernwm_server *server,
       snprintf(cmd, sizeof(cmd), "%s %s %s", lt, terminal_cmd_flag(lt), app->exec);
       spawn_in_active_workspace(server, cmd);
     } else {
-      spawn_in_terminal(app->exec);
+      spawn_in_terminal(app->exec, server);
     }
   } else {
     spawn_in_active_workspace(server, app->exec);
