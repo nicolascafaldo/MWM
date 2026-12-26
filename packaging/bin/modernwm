@@ -269,7 +269,7 @@ check_kernel() {
   ver_major="$(printf '%s' "$raw" | cut -d. -f1)"
   ver_minor="$(printf '%s' "$raw" | cut -d. -f2 | sed 's/[^0-9].*//')"
   if [ "${ver_major:-0}" -lt 7 ] || { [ "${ver_major:-0}" -eq 7 ] && [ "${ver_minor:-0}" -lt 1 ]; }; then
-    printf '[modernwm:warn] Kernel %s detected (ModernWM targets >= 7.1.0, tested on Fedora 45 kernel 7.3.4)\n' "$raw" >&2
+    printf '[modernwm:warn] Kernel %s detected (ModernWM targets >= 7.1.0, tested on Fedora 45 kernel 7.3.11 / 7.4)\n' "$raw" >&2
   else
     printf '[modernwm] Kernel %s verified (>= 7.1.0)\n' "$raw"
   fi

@@ -6,7 +6,7 @@ License:        MIT
 URL:            https://github.com/nicolascafaldo/ModernWM
 Source0:        %{name}-%{version}.tar.gz
 
-# Native C23 wlroots-0.20 compositor validated on Fedora 44 and Fedora 45 (Kernel >= 7.1.0)
+# Native C23 wlroots-0.20 compositor validated on Fedora 44 and Fedora 45 (Kernel >= 7.1.0; 7.3.11 / 7.4-ready)
 ExclusiveArch:  x86_64 aarch64
 Provides:       modernwm-main = %{version}-%{release}
 
@@ -55,7 +55,7 @@ Requires:       systemd-libs
 Requires:       openssl-libs
 Requires:       fontconfig
 Requires:       libdrm
-Requires:       dbus-daemon
+Requires:       (dbus-broker or dbus-daemon)
 Requires:       dbus-tools
 Requires:       xdg-desktop-portal
 Requires:       xdg-desktop-portal-wlr

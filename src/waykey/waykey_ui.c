@@ -751,9 +751,9 @@ static void kb_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     return;
   }
 
-  char utf8[16];
+  char utf8[16] = "";
   int n = xkb_state_key_get_utf8(ui->xkb_state, kc, utf8, sizeof(utf8));
-  if (n > 0 && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7F) {
+  if (n > 0 && n < (int)sizeof(utf8) && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7F) {
     if (ui->secret_len + (size_t)n <= WAYKEY_MAX_PASS_LEN) {
       memcpy(ui->secret + ui->secret_len, utf8, (size_t)n);
       ui->secret_len += (size_t)n;

@@ -3628,10 +3628,13 @@ static void process_key_press(WaylandGui *app, uint32_t keycode) {
                 (size_t)(len - nxt + 1));
       }
     } else if (!ctrl) {
-      char utf8[32];
+      char utf8[32] = "";
       int ulen = xkb_state_key_get_utf8(app->xkb_state, keycode, utf8, sizeof(utf8));
-      if (ulen > 0 && (unsigned char)utf8[0] >= 0x20 && (unsigned char)utf8[0] != 0x7f) {
+      if (ulen > 0 && ulen < (int)sizeof(utf8) &&
+          (unsigned char)utf8[0] >= 0x20 && (unsigned char)utf8[0] != 0x7f) {
         size_t len = strlen(app->edit_buf);
+        if (app->edit_cursor < 0) app->edit_cursor = 0;
+        if ((size_t)app->edit_cursor > len) app->edit_cursor = (int)len;
         size_t maxc = (f->kind == GW_INPUT_BOX && f->scap > 0) ? f->scap : sizeof(app->edit_buf);
         if (len + (size_t)ulen < maxc && len + (size_t)ulen < sizeof(app->edit_buf)) {
           memmove(app->edit_buf + app->edit_cursor + ulen,

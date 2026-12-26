@@ -13,7 +13,7 @@ fi
 
 # ModernWM Wayland Desktop Environment Installer
 # Supported distribution: Fedora 44 - 45 (dnf / dnf5)
-# Minimum Linux kernel: 7.1.0 (validated on Fedora 45 kernel 7.3.4)
+# Minimum Linux kernel: 7.1.0 (validated on Fedora 45 kernel 7.3.11 / 7.4-ready)
 
 TARGET_USER="${SUDO_USER:-$USER}"
 TARGET_HOME="$HOME"
@@ -127,7 +127,7 @@ check_kernel() {
   ver_major="$(printf '%s' "$raw" | cut -d. -f1)"
   ver_minor="$(printf '%s' "$raw" | cut -d. -f2 | sed 's/[^0-9].*//')"
   if [ "${ver_major:-0}" -lt 7 ] || { [ "${ver_major:-0}" -eq 7 ] && [ "${ver_minor:-0}" -lt 1 ]; }; then
-    warn "Detected Linux kernel $raw; ModernWM targets >= 7.1.0 (validated on Fedora 45 kernel 7.3.4)."
+    warn "Detected Linux kernel $raw; ModernWM targets >= 7.1.0 (validated on Fedora 45 kernel 7.3.11 / 7.4)."
   else
     info "Kernel check passed: $raw (>= 7.1.0)"
   fi
@@ -415,8 +415,8 @@ install_fedora_deps() {
     pango-devel cairo-devel libjpeg-turbo-devel lcms2-devel \
     pam-devel systemd-devel openssl-devel vulkan-headers \
     libxcb-devel xcb-util-wm-devel xcb-util-errors-devel xorg-x11-server-Xwayland \
-    mesa-dri-drivers mesa-libEGL mesa-libGLES vulkan-loader "${extra_mesa[@]}" \
-    fontconfig dbus-daemon dbus-tools xdg-desktop-portal xdg-desktop-portal-wlr xdg-desktop-portal-gtk \
+    mesa-dri-drivers mesa-libEGL libglvnd-gles vulkan-loader "${extra_mesa[@]}" \
+    fontconfig dbus-broker dbus-tools xdg-desktop-portal xdg-desktop-portal-wlr xdg-desktop-portal-gtk \
     shared-mime-info pipewire wireplumber polkit rtkit xrdb xhost \
     xdg-user-dirs xdg-utils desktop-file-utils policycoreutils
 }
